@@ -19,6 +19,9 @@
 //!     them, so set `minSdk` to at least 26 in your app.
 //! * **iOS**: file picking use [`UIDocumentPickerViewController`], while
 //!   media picking uses `PHPickerViewController`.
+//!   * Saving to Downloads puts files in the app's own `Documents/Downloads` folder,
+//!     which is shown in the Files app if the app's `Info.plist` allows it;
+//!     see [`FileDialog::save_data_to_downloads`].
 //!
 //! On Android, picked files are returned as `content://` URIs (there's no other real option),
 //! and as regular filesystem paths on all other platforms (desktop and iOS).
@@ -44,7 +47,10 @@
 mod error;
 mod sys;
 
-use std::{path::{Path, PathBuf}, sync::Arc};
+use std::{
+    path::{Path, PathBuf},
+    sync::{atomic::{AtomicU64, Ordering}, Arc},
+};
 
 pub use error::{Error, Result};
 use robius_common::FileLocation;
@@ -275,7 +281,11 @@ impl FileDialog {
         sys::save_data(self.options, Box::new(data), Box::new(on_completion))
     }
 
-    /// Saves a file to the user's Downloads location.
+    /// Copies the file at `source_path` into the user's Downloads directory.
+    ///
+    /// The copy is named after [`FileDialog::set_file_name`] if set, otherwise after the source file.
+    /// See [`save_data_to_downloads`](Self::save_data_to_downloads) for how this handles
+    /// naming conflicts and how it behaves on each platform.
     pub fn save_to_downloads<P, F>(self, source_path: P, on_completion: F) -> Result<()>
     where
         P: AsRef<Path>,
@@ -286,6 +296,38 @@ impl FileDialog {
             source_path.as_ref().to_owned(),
             Box::new(on_completion),
         )
+    }
+
+    /// Saves the given `data` bytes as a new file in the user's Downloads directory,
+    /// without asking the user where to save it (except on the platforms noted below).
+    ///
+    /// You should first set a file name via [`FileDialog::set_file_name`],
+    /// otherwise this will return [`Error::InvalidFileName`].
+    /// If a file with that name already exists, the data is saved under a unique name instead,
+    /// e.g., `photo (1).jpg`. Use [`PickedFile::file_name`] to get the name it was saved as.
+    ///
+    /// Platform behavior:
+    /// * Desktop: writes the data into the Downloads folder. On Linux, that's `~/Downloads`
+    ///   if the user hasn't configured an XDG download directory.
+    /// * Android 10 and up: adds the file to `MediaStore.Downloads`.
+    ///   * On Android 8 and 9, this writes it into the public Downloads folder if the app was
+    ///     granted the legacy external storage write permission. Otherwise, it shows the
+    ///     system's document picker (starting in Downloads) so the user can choose where to save it.
+    /// * iOS: there's no shared Downloads folder that apps can write to, so this saves the file
+    ///   into a `Downloads` folder within the app's own `Documents` directory, which users can
+    ///   browse in the Files app (under "On My iPhone" or "On My iPad", then the app's name).
+    ///   * That only works if your app's `Info.plist` sets both `UIFileSharingEnabled` and
+    ///     `LSSupportsOpeningDocumentsInPlace` to `true`, which makes its `Documents` directory
+    ///     visible in the Files app. Otherwise, this shows the system's document export picker,
+    ///     just like [`save_data`](Self::save_data).
+    ///
+    /// The callback is called with `Ok(None)` if the user cancels one of those pickers.
+    pub fn save_data_to_downloads<D, F>(self, data: D, on_completion: F) -> Result<()>
+    where
+        D: AsRef<[u8]> + Send + 'static,
+        F: FnOnce(Result<Option<PickedFile>>) + Send + 'static,
+    {
+        sys::save_data_to_downloads(self.options, Box::new(data), Box::new(on_completion))
     }
 }
 
@@ -565,14 +607,7 @@ impl PickedFile {
                     .or_else(|| uri_file_name(&uri))
                     .unwrap_or("attachment")
                     .to_owned();
-                let now = std::time::SystemTime::now()
-                    .duration_since(std::time::UNIX_EPOCH)
-                    .unwrap_or_default()
-                    .as_nanos();
-                let dir = sys::app_temp_dir()?
-                    .join(format!("robius-file-picker-{}-{now}", std::process::id()));
-                std::fs::create_dir_all(&dir)?;
-                let path = dir.join(file_name);
+                let path = unique_temp_dir()?.join(file_name);
                 // Stream the URI's contents straight to disk on the backend.
                 sys::copy_uri_to_path(&uri, &path)?;
                 Ok(LocalFile {
@@ -646,4 +681,19 @@ impl Drop for TempPathCleanup {
             let _ = std::fs::remove_dir(parent);
         }
     }
+}
+
+/// Creates a new, uniquely-named directory within the app's temp/cache directory.
+pub(crate) fn unique_temp_dir() -> Result<PathBuf> {
+    // This counter distinguishes between multiple calls made at the same instant.
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos();
+    let count = COUNTER.fetch_add(1, Ordering::Relaxed);
+    let dir = sys::app_temp_dir()?
+        .join(format!("robius-file-picker-{}-{now}-{count}", std::process::id()));
+    std::fs::create_dir_all(&dir)?;
+    Ok(dir)
 }

@@ -1,8 +1,11 @@
 mod callback;
 
-use std::{collections::BTreeSet, path::{Path, PathBuf}};
+use std::{collections::BTreeSet, fs, path::{Path, PathBuf}};
 use jni::{objects::{JByteArray, JObject, JObjectArray, JString, JValueGen}, JNIEnv};
-use crate::{DialogCallback, DialogData, DialogOptions, Error, MediaKind, Result, StartLocation};
+use crate::{
+    DialogCallback, DialogData, DialogOptions, Error, MediaKind, Result, StartLocation,
+    TempPathCleanup,
+};
 
 /// Maps a well-known folder to its external-storage directory name.
 ///
@@ -222,39 +225,84 @@ pub(crate) fn save_to_downloads(
 ) -> Result<()> {
     let file_name = options.output_file_name(&source_path)?;
     let mime_type = save_mime_type(&options, &source_path);
-    let source_path = source_path
-        .to_str()
-        .ok_or(Error::InvalidFileName)?
-        .to_owned();
+    let source_path = source_path.to_str().ok_or(Error::InvalidFileName)?;
+    start_save_to_downloads(&file_name, &mime_type, source_path, on_completion)
+        .map_err(|(error, _on_completion)| error)
+}
 
+pub(crate) fn save_data_to_downloads(
+    options: DialogOptions,
+    data: DialogData,
+    on_completion: DialogCallback,
+) -> Result<()> {
+    let file_name = options.output_file_name_only()?;
+    let mime_type = save_data_mime_type(&options, &file_name);
+
+    // The Java side streams a file's contents into Downloads, so we first write the data
+    // into a temp file. That avoids copying all of it into a Java byte array,
+    // which could exhaust the Java heap for a large file.
+    // Writing that temp file is blocking I/O, so we do it on a background thread.
+    std::thread::spawn(move || {
+        let staged = match stage_temp_file(&file_name, (*data).as_ref()) {
+            Ok(staged) => staged,
+            Err(e) => return on_completion(Err(e)),
+        };
+        drop(data);
+        let Some(staged_path) = staged.path.to_str().map(str::to_owned) else {
+            return on_completion(Err(Error::InvalidFileName));
+        };
+        // Java reads the temp file until it invokes this callback,
+        // so the callback owns the temp file and deletes it afterwards.
+        let on_completion: DialogCallback = Box::new(move |result| {
+            drop(staged);
+            on_completion(result);
+        });
+        if let Err((error, on_completion)) =
+            start_save_to_downloads(&file_name, &mime_type, &staged_path, on_completion)
+        {
+            on_completion(Err(error));
+        }
+    });
+    Ok(())
+}
+
+/// Writes `data` into a new temp file named `file_name`,
+/// which is deleted when the returned value is dropped.
+fn stage_temp_file(file_name: &str, data: &[u8]) -> Result<TempPathCleanup> {
+    let staged = TempPathCleanup { path: crate::unique_temp_dir()?.join(file_name) };
+    fs::write(&staged.path, data)?;
+    Ok(staged)
+}
+
+/// Asks the Java side to save the file at `source_path` into Downloads,
+/// which takes ownership of `on_completion` and invokes it once that's done.
+///
+/// Upon failure, Java never received `on_completion`, so it's returned along with the error.
+fn start_save_to_downloads(
+    file_name: &str,
+    mime_type: &str,
+    source_path: &str,
+    on_completion: DialogCallback,
+) -> std::result::Result<(), (Error, DialogCallback)> {
     let callback_ptr = Box::into_raw(Box::new(on_completion));
 
-    let res = robius_android_env::with_activity(|env, activity| {
-        let result = save_to_downloads_inner(
-            env,
-            activity,
-            callback_ptr,
-            &file_name,
-            &mime_type,
-            &source_path,
-        );
+    let result = robius_android_env::with_activity(|env, activity| {
+        let result = save_to_downloads_inner(env, activity, callback_ptr, file_name, mime_type, source_path);
         if result.is_err() {
-            // SAFETY: Java will not receive this pointer if
-            // `save_to_downloads_inner` fails.
-            let _ = unsafe { Box::from_raw(callback_ptr) };
+            // Don't leave a Java exception pending, as this thread may make more JNI calls,
+            // e.g., if `on_completion` falls back to showing a save dialog.
+            let _ = env.exception_clear();
         }
         result
-    });
+    })
+    .unwrap_or(Err(Error::AndroidEnvironment));
 
-    match res {
-        Ok(result) => result,
-        Err(_) => {
-            // SAFETY: Java will not receive this pointer if we failed to get
-            // the Android environment.
-            let _ = unsafe { Box::from_raw(callback_ptr) };
-            Err(Error::AndroidEnvironment)
-        }
-    }
+    result.map_err(|error| {
+        // SAFETY: Java will not receive this pointer if `save_to_downloads_inner` fails
+        // or if we failed to get the Android environment.
+        let on_completion = unsafe { Box::from_raw(callback_ptr) };
+        (error, *on_completion)
+    })
 }
 
 fn show(

@@ -128,11 +128,35 @@ The `save_data` function is a clean abstraction that behaves differently under t
 
 You don't really need to worry about those details, they're just here to explain why the function signature is the way it is. 
 
-Finally, there's a convenience function for saving bytes directly to the user's Downloads directory.
-Note that on iOS, `save_to_downloads` falls back to the system document export picker because there is no real Downloads dir.
+Finally, there are convenience functions for saving directly to the user's Downloads directory
+without showing a dialog: `save_data_to_downloads` saves bytes, and `save_to_downloads` copies an existing file.
+If a file with that name already exists, the new file is given a unique name like `image (1).png`.
+* Desktop: on Linux, this uses `~/Downloads` if no XDG download directory is configured.
+* Android: Android 8 and 9 fall back to the system document picker unless the legacy external storage
+  write permission has been granted.
+* iOS: there is no shared Downloads dir that apps can write to, so these save into a `Downloads` folder
+  within the app's own `Documents` dir, which users can browse in the Files app ("On My iPhone" › your app).
+  For that to work, add these keys to your app's `Info.plist` to show its `Documents` dir in the Files app;
+  without them, these fall back to the system document export picker.
+  ```xml
+  <key>UIFileSharingEnabled</key>
+  <true/>
+  <key>LSSupportsOpeningDocumentsInPlace</key>
+  <true/>
+  ```
 
 ```rust
 use robius_file_picker::FileDialog;
+
+let bytes: Vec<u8> = b"report contents".to_vec();
+FileDialog::new()
+    .set_file_name("report.txt")
+    .save_data_to_downloads(bytes, |result| {
+        if let Ok(Some(file)) = result {
+            println!("saved to Downloads as {:?}", file.file_name());
+        }
+    })
+    .expect("failed to save to Downloads");
 
 FileDialog::new()
     .set_file_name("image.png")
