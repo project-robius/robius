@@ -13,6 +13,11 @@ pub enum Error {
     MalformedUri,
     /// No handler was available to open the URI.
     NoHandler,
+    /// The URI is for a local file that doesn't exist, e.g., because it was moved or deleted.
+    ///
+    /// This is returned for `file:` URIs, and on Android, for `content:` URIs of files
+    /// in the media store (such as the Downloads collection) or from a documents provider.
+    NotFound,
     /// The URI was not opened because it must be called on the main UI thread.
     NotMainThread,
     /// An unknown error occurred.
