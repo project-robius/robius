@@ -45,3 +45,11 @@ pub(crate) fn save_to_downloads(
     on_completion(Err(Error::Unsupported));
     Err(Error::Unsupported)
 }
+
+pub(crate) fn save_data_to_downloads(
+    _: DialogOptions,
+    _: DialogData,
+    _: DialogCallback,
+) -> Result<()> {
+    Err(Error::Unsupported)
+}

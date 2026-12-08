@@ -179,12 +179,14 @@ public class FilePickerFragment extends Fragment {
             String mimeType,
             String sourcePath) {
         if (!canWriteDownloadsDirectly(activity)) {
-            return show(activity, callbackPtr, true, null, fileName, sourcePath, mimeType, null, null);
+            // Let the user choose where to save it, starting in the Downloads folder.
+            return show(activity, callbackPtr, true, null, fileName, sourcePath, mimeType, null, "Download");
         }
 
         new Thread(() -> {
             int resultCode = Activity.RESULT_OK;
             String uri = null;
+            String displayName = null;
 
             try {
                 uri = saveToDownloadsInner(activity, fileName, mimeType, sourcePath);
@@ -194,8 +196,11 @@ public class FilePickerFragment extends Fragment {
             } catch (Throwable e) {
                 resultCode = RESULT_ERROR;
             }
+            if (resultCode == Activity.RESULT_OK) {
+                displayName = savedDisplayName(activity.getContentResolver(), Uri.parse(uri), fileName);
+            }
 
-            rustCallback(callbackPtr, resultCode, uri, null, null, -1);
+            rustCallback(callbackPtr, resultCode, uri, displayName, null, -1);
         }, "robius-file-picker-save-to-downloads").start();
         return true;
     }
@@ -333,7 +338,7 @@ public class FilePickerFragment extends Fragment {
                             callback,
                             ok ? okCode : RESULT_ERROR,
                             ok ? uriString : null,
-                            null,
+                            ok ? savedDisplayName(resolver, dataUri, fileName) : null,
                             null,
                             -1);
                     callbackActivity.runOnUiThread(this::removeSelf);
@@ -516,6 +521,19 @@ public class FilePickerFragment extends Fragment {
 
     private static String queryDisplayName(ContentResolver resolver, Uri uri) {
         return queryString(resolver, uri, OpenableColumns.DISPLAY_NAME);
+    }
+
+    /**
+     * Returns the name of the file that was just saved to the given URI,
+     * which can differ from the requested `fileName` if that name was already taken
+     * (or if the user renamed it in the picker).
+     */
+    private static String savedDisplayName(ContentResolver resolver, Uri uri, String fileName) {
+        // A legacy save to Downloads returns a `file://` URI, which ends with the file's name.
+        String name = ContentResolver.SCHEME_FILE.equals(uri.getScheme())
+                ? uri.getLastPathSegment()
+                : queryDisplayName(resolver, uri);
+        return name != null ? name : fileName;
     }
 
     private static String queryString(ContentResolver resolver, Uri uri, String column) {

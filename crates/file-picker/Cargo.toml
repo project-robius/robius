@@ -42,6 +42,7 @@ dispatch2 = { workspace = true, features = ["objc2"] }
 objc2.workspace = true
 objc2-foundation = { workspace = true, features = [
     "NSArray",
+    "NSBundle",
     "NSError",
     "NSItemProvider",
     "NSEnumerator",
@@ -49,6 +50,7 @@ objc2-foundation = { workspace = true, features = [
     "NSProgress",
     "NSString",
     "NSURL",
+    "NSValue",
     "block2",
 ] }
 objc2-photos-ui = { workspace = true, features = ["PHPicker"] }

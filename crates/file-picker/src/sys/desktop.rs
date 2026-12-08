@@ -1,8 +1,9 @@
-use std::{fs, path::{Path, PathBuf}};
+use std::{fs, io::{self, Write}, path::{Path, PathBuf}};
 use crate::{
     DialogCallback, DialogData, DialogOptions, Error, PickedFile, MediaKind, Result, StartLocation,
     DEFAULT_IMAGE_EXTENSIONS, DEFAULT_VIDEO_EXTENSIONS,
 };
+use super::new_file::save_new_file;
 
 // Desktop dialogs always return filesystem paths, so most of these are no-ops.
 
@@ -101,53 +102,39 @@ pub(crate) fn save_to_downloads(
 }
 
 fn save_to_downloads_inner(options: DialogOptions, source_path: PathBuf) -> Result<PickedFile> {
-    let downloads = robius_directories::UserDirs::new()
-        .and_then(|user_dirs| user_dirs.download_dir().map(Path::to_owned))
-        .ok_or(Error::Unsupported)?;
-    fs::create_dir_all(&downloads)?;
-
     let file_name = options.output_file_name(&source_path)?;
-    let destination = unique_path(downloads.join(file_name));
-    copy_file(&source_path, &destination)?;
-
-    Ok(PickedFile::from_path(destination))
+    let mut source = fs::File::open(&source_path)?;
+    save_new_file(&downloads_dir()?, &file_name, |file| io::copy(&mut source, file).map(drop))
 }
 
-fn copy_file(source_path: &Path, destination: &Path) -> Result<()> {
-    if source_path == destination {
-        return Ok(());
-    }
-    fs::copy(source_path, destination)?;
+pub(crate) fn save_data_to_downloads(
+    options: DialogOptions,
+    data: DialogData,
+    on_completion: DialogCallback,
+) -> Result<()> {
+    let file_name = options.output_file_name_only()?;
+    std::thread::spawn(move || {
+        let result = downloads_dir().and_then(|downloads| {
+            save_new_file(&downloads, &file_name, |file| file.write_all((*data).as_ref()))
+        });
+        on_completion(result.map(Some));
+    });
     Ok(())
 }
 
-fn unique_path(path: PathBuf) -> PathBuf {
-    if !path.exists() {
-        return path;
-    }
-
-    let parent = path.parent().map(Path::to_owned).unwrap_or_default();
-    let stem = path
-        .file_stem()
-        .and_then(|stem| stem.to_str())
-        .filter(|stem| !stem.is_empty())
-        .unwrap_or("Untitled");
-    let extension = path.extension().and_then(|extension| extension.to_str());
-
-    for index in 1.. {
-        let mut file_name = format!("{stem} ({index})");
-        if let Some(extension) = extension {
-            file_name.push('.');
-            file_name.push_str(extension);
-        }
-
-        let candidate = parent.join(file_name);
-        if !candidate.exists() {
-            return candidate;
-        }
-    }
-
-    unreachable!()
+/// Returns the user's Downloads directory.
+///
+/// This falls back to `~/Downloads` if the platform doesn't define one,
+/// e.g., on Linux when no XDG download directory is configured.
+fn downloads_dir() -> Result<PathBuf> {
+    let user_dirs = robius_directories::UserDirs::new().ok_or_else(|| io::Error::new(
+        io::ErrorKind::NotFound,
+        "couldn't find the Downloads directory",
+    ))?;
+    Ok(user_dirs.download_dir().map_or_else(
+        || user_dirs.home_dir().join("Downloads"),
+        Path::to_owned,
+    ))
 }
 
 fn dialog(options: DialogOptions) -> rfd::FileDialog {

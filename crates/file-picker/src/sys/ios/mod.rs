@@ -2,9 +2,9 @@ use std::{
     cell::Cell,
     ffi::{CStr, OsStr},
     fs,
+    io::{self, Write},
     path::{Path, PathBuf},
     ptr,
-    time::{SystemTime, UNIX_EPOCH},
 };
 use block2::RcBlock;
 use dispatch2::run_on_main;
@@ -15,7 +15,8 @@ use objc2::{
     AnyThread, ClassType, DeclaredClass, MainThreadMarker, MainThreadOnly,
 };
 use objc2_foundation::{
-    NSArray, NSError, NSItemProvider, NSObject, NSObjectProtocol, NSString, NSURL,
+    NSArray, NSBundle, NSError, NSItemProvider, NSNumber, NSObject, NSObjectProtocol, NSString,
+    NSURL,
 };
 use objc2_photos_ui::{
     PHPickerConfiguration, PHPickerConfigurationAssetRepresentationMode, PHPickerFilter,
@@ -33,6 +34,7 @@ use crate::{
     MediaRepresentation, Result,
     StartLocation, DEFAULT_IMAGE_EXTENSIONS, DEFAULT_VIDEO_EXTENSIONS,
 };
+use super::new_file::save_new_file;
 
 extern_protocol!(
     pub unsafe trait PHPickerViewControllerDelegate:
@@ -114,9 +116,17 @@ pub(crate) fn save_to_downloads(
     source_path: PathBuf,
     on_completion: DialogCallback,
 ) -> Result<()> {
-    // iOS has no Downloads directory that's accessible to apps,
-    // so we simply show the system document export picker.
-    show(options, DialogKind::Save { source_path }, on_completion)
+    let Some(downloads) = files_app_downloads_dir() else {
+        return show(options, DialogKind::Save { source_path }, on_completion);
+    };
+    std::thread::spawn(move || {
+        let result = options.output_file_name(&source_path).and_then(|file_name| {
+            let mut source = fs::File::open(&source_path)?;
+            save_new_file(&downloads, &file_name, |file| io::copy(&mut source, file).map(drop))
+        });
+        on_completion(result.map(Some));
+    });
+    Ok(())
 }
 
 pub(crate) fn save_data(
@@ -143,6 +153,48 @@ pub(crate) fn save_data(
         }
     }
     result
+}
+
+pub(crate) fn save_data_to_downloads(
+    options: DialogOptions,
+    data: DialogData,
+    on_completion: DialogCallback,
+) -> Result<()> {
+    let Some(downloads) = files_app_downloads_dir() else {
+        return save_data(options, data, on_completion);
+    };
+    let file_name = options.output_file_name_only()?;
+    std::thread::spawn(move || {
+        let result = save_new_file(&downloads, &file_name, |file| file.write_all((*data).as_ref()));
+        on_completion(result.map(Some));
+    });
+    Ok(())
+}
+
+/// Returns the `Downloads` folder within this app's `Documents` directory,
+/// but only if the app has made that `Documents` directory visible in the Files app.
+///
+/// iOS has no shared Downloads folder that apps can save files into.
+/// Instead, an app can show its own `Documents` directory as a folder in the Files app
+/// (under "On My iPhone" or "On My iPad") by setting both `UIFileSharingEnabled` and
+/// `LSSupportsOpeningDocumentsInPlace` to `true` in its `Info.plist`.
+/// Without those, users could never find the files saved there, so this returns `None`.
+fn files_app_downloads_dir() -> Option<PathBuf> {
+    let visible_in_files_app = info_plist_flag("UIFileSharingEnabled")
+        && info_plist_flag("LSSupportsOpeningDocumentsInPlace");
+    if !visible_in_files_app {
+        return None;
+    }
+    let home = std::env::var_os("HOME")?;
+    Some(PathBuf::from(home).join("Documents").join("Downloads"))
+}
+
+/// Returns whether the given Boolean key is set to `true` in the app's `Info.plist`.
+fn info_plist_flag(key: &str) -> bool {
+    NSBundle::mainBundle()
+        .objectForInfoDictionaryKey(&NSString::from_str(key))
+        .and_then(|value| value.downcast_ref::<NSNumber>().map(NSNumber::as_bool))
+        .unwrap_or(false)
 }
 
 pub(crate) fn pick_media(
@@ -786,7 +838,7 @@ fn export_source_path(
 }
 
 fn create_temporary_copy(file_name: &str, source_path: &Path) -> Result<PathBuf> {
-    let directory = unique_temp_directory()?;
+    let directory = crate::unique_temp_dir()?;
     let path = directory.join(file_name);
     fs::copy(source_path, &path)?;
     Ok(path)
@@ -838,21 +890,10 @@ fn file_type_priority(path: &Path) -> u8 {
 }
 
 fn create_temporary_file(file_name: &str, data: &[u8]) -> Result<PathBuf> {
-    let directory = unique_temp_directory()?;
+    let directory = crate::unique_temp_dir()?;
     let path = directory.join(file_name);
     fs::write(&path, data)?;
     Ok(path)
-}
-
-fn unique_temp_directory() -> Result<PathBuf> {
-    let now = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_nanos();
-    let directory =
-        std::env::temp_dir().join(format!("robius-file-picker-{}-{now}", std::process::id()));
-    fs::create_dir_all(&directory)?;
-    Ok(directory)
 }
 
 fn file_url(path: &Path) -> Result<Retained<NSURL>> {
