@@ -29,15 +29,31 @@ robius-android-env.workspace = true
 block2.workspace = true
 dispatch2 = { workspace = true, features = ["objc2"] }
 objc2.workspace = true
-objc2-foundation = { workspace = true, features = ["alloc", "NSDictionary", "NSObject", "NSString", "NSURL"] }
-objc2-ui-kit     = { workspace = true, features = ["alloc", "block2", "UIApplication", "UIResponder"] }
+objc2-foundation = { workspace = true, features = ["alloc", "NSArray", "NSDictionary", "NSEnumerator", "NSObject", "NSString", "NSURL"] }
+objc2-ui-kit     = { workspace = true, features = [
+    "alloc",
+    "block2",
+    "objc2-core-foundation",
+    "UIApplication",
+    "UIDocumentInteractionController",
+    "UIResponder",
+    "UIView",
+    "UIViewController",
+    "UIWindow",
+] }
 
 [target.'cfg(target_os = "macos")'.dependencies]
 objc2-app-kit    = { workspace = true, features = ["NSWorkspace"] }
 objc2-foundation = { workspace = true, features = ["NSString", "NSURL"] }
 
 [target.'cfg(target_os = "windows")'.dependencies]
-windows = { workspace = true, features = [ "Foundation", "System" ] }
+windows = { workspace = true, features = [
+    "Foundation",
+    "System",
+    "Win32_Foundation",
+    "Win32_UI_Shell",
+    "Win32_UI_WindowsAndMessaging",
+] }
 
 [features]
 log = ["dep:log"]
