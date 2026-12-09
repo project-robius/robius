@@ -29,11 +29,12 @@ ShareSheet::new()
   platform app chooser/default handler.
 
 Android `content://` attachments are shared directly. Filesystem path
-attachments are copied to a shareable MediaStore item on Android 10 and newer.
-On Android 8 and 9, API 26 through 28, they are copied into the app's cache and
-shared through the host app's `ContentProvider`, if it declares one (see
-below). Without one, text files are shared as text content, and arbitrary binary
-path attachments can't be shared.
+attachments are copied into the app's cache and shared through the host app's
+`ContentProvider`, if it declares one (see below). Without one, they're copied
+to a shareable MediaStore item in the user's Downloads folder on Android 10 and
+newer, where those copies stay. On Android 8 and 9, API 26 through 28, text
+files are shared as text content instead, and arbitrary binary path attachments
+can't be shared.
 
 The **minimum supported Android API level is 26 (Android 8.0)**: the bundled Java
 helper is loaded via `InMemoryDexClassLoader`, which requires API 26, so set
@@ -58,15 +59,16 @@ install time. The authority also has to appear in the final Android manifest;
 it cannot be registered after the app starts, so the host app has to declare
 the provider.
 
-A provider is only needed on Android 8 and 9, API 26 through 28, to share
-filesystem path attachments (`add_file(path)`). It is not needed for
-`content://` URIs, such as those returned by `robius-file-picker`, because those
-URIs already come from a provider. It is also not needed for `add_file(path)` on
-Android 10 and newer, because `robius-share` copies the file to a shareable
-MediaStore item before opening the Android Sharesheet.
+A provider is needed on Android 8 and 9, API 26 through 28, to share filesystem
+path attachments (`add_file(path)`). It is not needed for `content://` URIs,
+such as those returned by `robius-file-picker`, because those URIs already come
+from a provider. On Android 10 and newer, `add_file(path)` works without one by
+copying the file to a shareable MediaStore item in the user's
+`Download/Robius Share` folder, but each share then leaves a copy there that the
+user has to delete. A provider keeps those copies private to the app instead.
 
-On Android 8 and 9, `add_file(path)` uses the provider whose authority is the
-app's package name followed by `.robius.share`, if the app declares one:
+`add_file(path)` uses the provider whose authority is the app's package name
+followed by `.robius.share`, if the app declares one:
 
 - it copies the file to `<cache dir>/robius-share/<uuid>/<file name>`, where
   `<cache dir>` is the app's `Context.getCacheDir()` and `<uuid>` is a new
