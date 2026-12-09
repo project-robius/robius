@@ -23,6 +23,7 @@ import android.os.Looper;
 import android.provider.DocumentsContract;
 import android.provider.OpenableColumns;
 import android.os.Environment;
+import android.webkit.MimeTypeMap;
 
 import java.io.File;
 import java.io.FileInputStream;
@@ -31,6 +32,7 @@ import java.io.InputStream;
 import java.io.IOException;
 import java.io.OutputStream;
 import java.util.List;
+import java.util.Locale;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.atomic.AtomicBoolean;
 
@@ -367,7 +369,8 @@ public class FilePickerFragment extends Fragment {
         intent.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION
                 | Intent.FLAG_GRANT_WRITE_URI_PERMISSION
                 | Intent.FLAG_GRANT_PERSISTABLE_URI_PERMISSION);
-        intent.setType(mimeType != null && !mimeType.isEmpty() ? mimeType : "*/*");
+        String type = save ? newFileMimeType(fileName, mimeType) : mimeType;
+        intent.setType(type != null && !type.isEmpty() ? type : "*/*");
 
         if (mimeTypes != null && mimeTypes.length > 0) {
             intent.putExtra(Intent.EXTRA_MIME_TYPES, mimeTypes);
@@ -666,7 +669,7 @@ public class FilePickerFragment extends Fragment {
         ContentResolver resolver = activity.getContentResolver();
         ContentValues values = new ContentValues();
         values.put(COLUMN_DISPLAY_NAME, fileName);
-        values.put(COLUMN_MIME_TYPE, mimeType);
+        values.put(COLUMN_MIME_TYPE, newFileMimeType(fileName, mimeType));
         values.put(COLUMN_RELATIVE_PATH, Environment.DIRECTORY_DOWNLOADS);
         values.put(COLUMN_IS_PENDING, 1);
 
@@ -763,5 +766,27 @@ public class FilePickerFragment extends Fragment {
                 return file;
             }
         }
+    }
+
+    /**
+     * Returns the MIME type to give Android when it creates a new file named `fileName`
+     * whose contents have the given `mimeType`.
+     *
+     * Android keeps the name's extension only if the MIME type it's given matches that extension
+     * in Android's own MIME type map. Otherwise, it treats the extension as part of the base name,
+     * so if the name is already taken, the new file gets a name like "photo.heic (1)"
+     * instead of "photo (1).heic". It also appends the given MIME type's extension, if it has one,
+     * e.g., "photo.heic.jpg" for "image/jpeg".
+     */
+    private static String newFileMimeType(String fileName, String mimeType) {
+        int dot = fileName == null ? -1 : fileName.lastIndexOf('.');
+        if (dot <= 0) {
+            // There's no extension to keep, so let Android add the one for `mimeType`, if any.
+            return mimeType;
+        }
+        String extension = fileName.substring(dot + 1).toLowerCase(Locale.ROOT);
+        String extensionMimeType = MimeTypeMap.getSingleton().getMimeTypeFromExtension(extension);
+        // Android considers an extension that it doesn't know to match this MIME type.
+        return extensionMimeType != null ? extensionMimeType : "application/octet-stream";
     }
 }
