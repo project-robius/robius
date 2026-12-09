@@ -30,6 +30,7 @@ import java.nio.file.Files;
 import java.nio.file.LinkOption;
 import java.nio.file.attribute.BasicFileAttributes;
 import java.util.ArrayList;
+import java.util.Locale;
 import java.util.UUID;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.atomic.AtomicInteger;
@@ -319,7 +320,7 @@ public class ShareSheet {
         try {
             ContentValues values = new ContentValues();
             values.put(MediaStore.MediaColumns.DISPLAY_NAME, file.getName());
-            values.put(MediaStore.MediaColumns.MIME_TYPE, mimeType);
+            values.put(MediaStore.MediaColumns.MIME_TYPE, newFileMimeType(file.getName(), mimeType));
             values.put(
                     MediaStore.MediaColumns.RELATIVE_PATH,
                     Environment.DIRECTORY_DOWNLOADS + "/Robius Share");
@@ -534,6 +535,28 @@ public class ShareSheet {
         }
 
         return "application/octet-stream";
+    }
+
+    /**
+     * Returns the MIME type to give Android when it creates a new file named `fileName`
+     * whose contents have the given `mimeType`.
+     *
+     * Android keeps the name's extension only if the MIME type it's given matches that extension
+     * in Android's own MIME type map. Otherwise, it treats the extension as part of the base name,
+     * so if the name is already taken, the new file gets a name like "photo.heic (1)"
+     * instead of "photo (1).heic". It also appends the given MIME type's extension, if it has one,
+     * e.g., "photo.heic.jpg" for "image/jpeg".
+     */
+    private static String newFileMimeType(String fileName, String mimeType) {
+        int dot = fileName == null ? -1 : fileName.lastIndexOf('.');
+        if (dot <= 0) {
+            // There's no extension to keep, so let Android add the one for `mimeType`, if any.
+            return mimeType;
+        }
+        String extension = fileName.substring(dot + 1).toLowerCase(Locale.ROOT);
+        String extensionMimeType = MimeTypeMap.getSingleton().getMimeTypeFromExtension(extension);
+        // Android considers an extension that it doesn't know to match this MIME type.
+        return extensionMimeType != null ? extensionMimeType : "application/octet-stream";
     }
 
     private static String normalizedContentMimeType(Activity activity, Uri uri, String mimeType) {
