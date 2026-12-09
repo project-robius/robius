@@ -1,8 +1,35 @@
 # `robius-location`
 
-A Rust library to access system-provided location/GPS data across multiple platforms.
+A Rust library to access system-provided location/GPS data across Linux, Android, iOS, macOS, and
+Windows.
 
-Currently supports iOS, macOS, Windows, and Android, with Linux support coming soon.
+## Location "freshness": cached vs live locations
+
+The `update_once()` function will typically invoke your handler callback twice:
+1. First, it'll provide a cached location that the OS already had, if one was available.
+2. Then, it'll provide a new fresh location value that was just obtained.
+
+To know which type of location value you got, use `Location::freshness()` or `is_cached()` for short.
+
+* A cached location is never more than one hour old, on any platform. 
+* `Location::time()` tells you how old it is. Every platform reports that as the same type of time value, the wall-clock UTC since the Unix epoch.
+
+
+## Usage on Linux
+
+Linux picks one of two paths automatically, and needs no setup from you:
+* [XDG Desktop Portal Location API][location-portal] (v1), always preferred.
+  Works sandboxed or not, and the desktop handles the permission prompt.
+* [GeoClue] directly, only if the session bus, portal, or Location interface is missing at startup.
+  * Never used after a portal denial, and never for Flatpak/Snap apps.
+
+There's no C library or `-dev` package to link against. You just need a running GeoClue service,
+which is already handled by the majority of distros.
+* If you ship a `.deb`/`.rpm`, add a dependency on `geoclue-2.0` (Debian/Ubuntu), `geoclue2` (Fedora/RHEL),
+  or `geoclue` (Arch/Alpine). Flatpaks don't need that, just use the host portal.
+
+[GeoClue]: https://gitlab.freedesktop.org/geoclue/geoclue
+[location-portal]: https://flatpak.github.io/xdg-desktop-portal/docs/doc-org.freedesktop.portal.Location.html
 
 ## Usage on iOS
 To use this crate on iOS, you must add the following to your app's `Info.plist`:
