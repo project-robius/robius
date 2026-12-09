@@ -45,10 +45,6 @@ pub fn project_dirs_from_path(project_path: PathBuf) -> Option<ProjectDirs> {
 }
 
 fn get_path_from_fn(env: &mut JNIEnv, context: &JObject, fn_name: &'static str) -> Option<PathBuf> {
-    // A pending exception is the caller's, and we can't make JNI calls on top of it.
-    if env.exception_check().unwrap_or(true) {
-        return None;
-    }
     let path = env.with_local_frame(16, |env| -> JniResult<String> {
         let file = env.call_method(context, fn_name, "()Ljava/io/File;", &[])?.l()?;
         let path = env.call_method(&file, "getAbsolutePath", "()Ljava/lang/String;", &[])?.l()?;
