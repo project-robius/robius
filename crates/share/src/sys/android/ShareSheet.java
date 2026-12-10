@@ -285,21 +285,14 @@ public class ShareSheet {
         }
 
         String normalizedMimeType = normalizedMimeType(file, mimeType);
-        if (Build.VERSION.SDK_INT >= 29) {
-            Uri uri = copyFileToMediaStore(activity, file, normalizedMimeType);
-            if (uri != null) {
-                return new ShareableFile(uri, normalizedMimeType);
-            }
-        }
-
-        // Before Android 10 there is no MediaStore Downloads collection to copy into, so a
-        // private file can only be shared through a provider that the host app declares.
+        // A copy shared through the host app's provider stays private to the app, and a later
+        // share deletes it, whereas a copy in MediaStore stays in the user's Downloads folder.
+        // Before Android 10, there's no MediaStore Downloads collection to copy into at all.
         Uri uri = copyFileToHostProvider(activity, file);
-        if (uri != null) {
-            return new ShareableFile(uri, normalizedMimeType);
+        if (uri == null && Build.VERSION.SDK_INT >= 29) {
+            uri = copyFileToMediaStore(activity, file, normalizedMimeType);
         }
-
-        return null;
+        return uri != null ? new ShareableFile(uri, normalizedMimeType) : null;
     }
 
     private static File fileFromLocation(String location, Uri parsed) {
@@ -417,10 +410,13 @@ public class ShareSheet {
                 || !provider.grantUriPermissions) {
             return false;
         }
-        if (provider.uriPermissionPatterns == null) {
+        // A provider without patterns can grant access to any of its URIs. Some Android versions,
+        // like Android 16, report that as an empty array rather than as null.
+        PatternMatcher[] patterns = provider.uriPermissionPatterns;
+        if (patterns == null || patterns.length == 0) {
             return true;
         }
-        for (PatternMatcher pattern : provider.uriPermissionPatterns) {
+        for (PatternMatcher pattern : patterns) {
             if (pattern != null && pattern.match(uri.getPath())) {
                 return true;
             }

@@ -7,11 +7,13 @@
 //!   wrapped in the Android Sharesheet via `Intent.createChooser`.
 //!   * Text, URLs, `content://` attachments, and filesystem path attachments
 //!     are supported.
-//!   * Filesystem path attachments are copied to a shareable MediaStore item on
-//!     Android 10 and newer. On older Android versions, they are shared through
-//!     the app's `<package name>.robius.share` `ContentProvider` if it declares
-//!     one (see the crate README). Without one, text files are shared as text
-//!     content, and arbitrary binary path attachments can't be shared.
+//!   * Filesystem path attachments are copied into the app's cache and shared
+//!     through the app's `<package name>.robius.share` `ContentProvider`, if it
+//!     declares one (see the crate README). Without one, they're copied to a
+//!     shareable MediaStore item in the user's Downloads folder on Android 10
+//!     and newer, where those copies stay. On older Android versions, text files
+//!     are shared as text content instead, and arbitrary binary path attachments
+//!     can't be shared.
 //!   * **Minimum API level: 26 (Android 8.0).** The bundled Java helper is loaded
 //!     via `InMemoryDexClassLoader`, which requires API 26. Set `minSdk` to at
 //!     least 26 in your app.
@@ -108,12 +110,13 @@ impl ShareSheet {
 
     /// Adds a filesystem path attachment.
     ///
-    /// On Android 10 and newer, this copies the file to a shareable MediaStore
-    /// item before launching the chooser. On older Android versions, it copies
-    /// the file into the app's cache and shares it through the host app's
-    /// `<package name>.robius.share` `ContentProvider`, if the app declares one
-    /// (see the crate README). Without one, text files are shared as text
-    /// content, while arbitrary binary path attachments can't be shared.
+    /// On Android, this copies the file into the app's cache and shares it
+    /// through the host app's `<package name>.robius.share` `ContentProvider`,
+    /// if the app declares one (see the crate README). Without one, on Android 10
+    /// and newer, it copies the file to a shareable MediaStore item in the user's
+    /// Downloads folder instead, where that copy stays. On older Android versions,
+    /// text files are shared as text content instead, while arbitrary binary
+    /// path attachments can't be shared.
     #[must_use]
     pub fn add_file<P: AsRef<Path>>(mut self, path: P) -> Self {
         self.options.items.push(ShareItem::File(SharedFile::from_path(path)));
@@ -137,8 +140,8 @@ impl ShareSheet {
     ///
     /// This is primarily for Android `content://` URIs that your app already
     /// owns or received from another platform API. Local `file://` URIs are
-    /// accepted on Android and are copied to a shareable MediaStore item where
-    /// supported.
+    /// accepted on Android, where they're copied like filesystem path attachments
+    /// (see [`ShareSheet::add_file`]).
     #[must_use]
     pub fn add_file_uri(mut self, uri: impl Into<String>) -> Self {
         self.options.items.push(ShareItem::File(SharedFile::from_uri(uri)));
