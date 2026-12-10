@@ -14,13 +14,16 @@ import android.net.Uri;
 import android.os.Build;
 import android.os.Environment;
 import android.os.Looper;
+import android.os.ParcelFileDescriptor;
 import android.os.PatternMatcher;
+import android.provider.DocumentsContract;
 import android.provider.MediaStore;
 import android.webkit.MimeTypeMap;
 
 import java.io.ByteArrayOutputStream;
 import java.io.File;
 import java.io.FileInputStream;
+import java.io.FileNotFoundException;
 import java.io.FileOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
@@ -39,6 +42,7 @@ public class ShareSheet {
     private static final int RESULT_OK = 0;
     private static final int RESULT_NO_HANDLER = 1;
     private static final int RESULT_ERROR = 2;
+    private static final int RESULT_NOT_FOUND = 3;
 
     // The host app's provider authority is `<package name>` plus this suffix (see the README).
     private static final String PROVIDER_AUTHORITY_SUFFIX = ".robius.share";
@@ -79,11 +83,16 @@ public class ShareSheet {
             String[] mimeTypes) {
         try {
             new Thread(() -> {
-                PreparedSharePayload payload = prepareSharePayload(
-                        activity,
-                        text,
-                        fileLocations,
-                        mimeTypes);
+                PreparedSharePayload payload;
+                try {
+                    payload = prepareSharePayload(
+                            activity,
+                            text,
+                            fileLocations,
+                            mimeTypes);
+                } catch (FileNotFoundException e) {
+                    return;
+                }
                 if (payload == null) {
                     return;
                 }
@@ -106,11 +115,16 @@ public class ShareSheet {
             String text,
             String[] fileLocations,
             String[] mimeTypes) {
-        PreparedSharePayload payload = prepareSharePayload(
-                activity,
-                text,
-                fileLocations,
-                mimeTypes);
+        PreparedSharePayload payload;
+        try {
+            payload = prepareSharePayload(
+                    activity,
+                    text,
+                    fileLocations,
+                    mimeTypes);
+        } catch (FileNotFoundException e) {
+            return RESULT_NOT_FOUND;
+        }
         if (payload == null) {
             return RESULT_ERROR;
         }
@@ -152,11 +166,12 @@ public class ShareSheet {
         return result.get();
     }
 
+    /** @throws FileNotFoundException if a file to share doesn't exist. */
     private static PreparedSharePayload prepareSharePayload(
             Activity activity,
             String text,
             String[] fileLocations,
-            String[] mimeTypes) {
+            String[] mimeTypes) throws FileNotFoundException {
         if (activity == null) {
             return null;
         }
@@ -269,17 +284,23 @@ public class ShareSheet {
         }
     }
 
-    private static ShareableFile resolveShareableFile(Activity activity, String location, String mimeType) {
+    /** @throws FileNotFoundException if the file at `location` doesn't exist. */
+    private static ShareableFile resolveShareableFile(Activity activity, String location, String mimeType)
+            throws FileNotFoundException {
         if (location == null || location.isEmpty()) {
             return null;
         }
 
         Uri parsed = Uri.parse(location);
         if ("content".equals(parsed.getScheme())) {
+            checkContentExists(activity, parsed);
             return new ShareableFile(parsed, normalizedContentMimeType(activity, parsed, mimeType));
         }
 
         File file = fileFromLocation(location, parsed);
+        if (file != null && !file.exists()) {
+            throw new FileNotFoundException(location);
+        }
         if (file == null || !file.isFile()) {
             return null;
         }
@@ -293,6 +314,27 @@ public class ShareSheet {
             uri = copyFileToMediaStore(activity, file, normalizedMimeType);
         }
         return uri != null ? new ShareableFile(uri, normalizedMimeType) : null;
+    }
+
+    /**
+     * Throws a `FileNotFoundException` if the given `content://` URI is for a MediaStore item or
+     * a document that no longer exists, e.g., because the user deleted it. Any other problem
+     * is left for the receiving app to report, as are other providers' URIs.
+     */
+    private static void checkContentExists(Activity activity, Uri uri) throws FileNotFoundException {
+        if (!MediaStore.AUTHORITY.equals(uri.getAuthority())
+                && !DocumentsContract.isDocumentUri(activity, uri)) {
+            return;
+        }
+        try {
+            ParcelFileDescriptor descriptor = activity.getContentResolver().openFileDescriptor(uri, "r");
+            if (descriptor != null) {
+                descriptor.close();
+            }
+        } catch (FileNotFoundException e) {
+            throw e;
+        } catch (IOException | RuntimeException ignored) {
+        }
     }
 
     private static File fileFromLocation(String location, Uri parsed) {
