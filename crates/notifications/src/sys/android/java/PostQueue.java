@@ -1,0 +1,780 @@
+/* This file is compiled by build.rs. */
+
+package robius.notifications;
+
+import android.app.Notification;
+import android.app.NotificationManager;
+import android.app.Person;
+import android.content.Context;
+import android.os.Build;
+import android.os.Handler;
+import android.os.HandlerThread;
+import android.os.Looper;
+import android.os.SystemClock;
+import android.service.notification.StatusBarNotification;
+import android.text.TextUtils;
+import android.util.Log;
+
+import java.util.ArrayDeque;
+import java.util.ArrayList;
+import java.util.Collection;
+import java.util.HashMap;
+import java.util.HashSet;
+import java.util.Iterator;
+import java.util.List;
+import java.util.Map;
+import java.util.concurrent.ConcurrentHashMap;
+
+/*
+ * Hands notifications to NotificationManager on one thread, in the order the app made its calls,
+ * spaced under Android's limit of 5 a second, and making room at its cap of 50 showing.
+ */
+final class PostQueue {
+    /* NMS's rate limit is 5 per second: 200 ms apart, plus 50 ms for binder jitter. */
+    private static final long NOTIFY_SPACING_MS = 250;
+    /* NMS's MAX_PACKAGE_NOTIFICATIONS, minus one for the summary the system groups ours under. */
+    private static final int MAX_RECORDS = 50 - 1;
+    /*
+     * NMS applies posts and cancels on its own thread, holding posts up to 200 ms for its
+     * assistant, so for a while its list can miss what we just did.
+     */
+    private static final long NMS_LAG_MS = 1_000;
+
+    private static final Object lock = new Object();
+    /* Guarded by `lock`. */
+    private static final ArrayList<Entry> entries = new ArrayList<Entry>();
+    /* The waiting post for each key that a newer post for the same key can still merge into. */
+    private static final HashMap<String, PostEntry> mergeable = new HashMap<String, PostEntry>();
+    private static Handler handler;
+    private static Context context;
+    /*
+     * What's showing by key, as far as we know: null until first read. Only changed on the queue's
+     * thread, while a removal notice checks it from another.
+     */
+    private static volatile ConcurrentHashMap<String, Record> records;
+
+    /* Only used on the queue's thread. */
+    private static long lastNotifyAt = Long.MIN_VALUE / 2;
+    /* Our own changes that NMS may not have applied yet, oldest first. */
+    private static final ArrayDeque<Change> changes = new ArrayDeque<Change>();
+    /* Whether one of our group summaries may be showing; false spares the prune its binder call. */
+    private static boolean summariesMayExist = true;
+    private static final Runnable drain = PostQueue::drain;
+    private static final Runnable delayedPrune = () -> runCaught(() -> prune(manager()));
+
+    private PostQueue() {}
+
+    static void start(Context appContext) {
+        synchronized (lock) {
+            if (handler != null) {
+                return;
+            }
+            context = appContext;
+            HandlerThread thread = new HandlerThread("robius-notifications-posts");
+            thread.start();
+            handler = new Handler(thread.getLooper());
+        }
+    }
+
+    /* Queues `post`, or merges it into a waiting post for the same notification, in its place. */
+    static void post(Post post) {
+        synchronized (lock) {
+            requireStarted();
+            PostEntry waiting = mergeable.get(post.key());
+            if (waiting != null) {
+                waiting.post = waiting.post.merge(post);
+                return;
+            }
+            PostEntry entry = new PostEntry(post);
+            entries.add(entry);
+            mergeable.put(post.key(), entry);
+            wake();
+        }
+    }
+
+    /* Re-posts notification `tag` with the reply and status, or shows `notice` if it's gone. */
+    static void updateAfterReply(String tag, String reply, String status, Post notice) {
+        synchronized (lock) {
+            requireStarted();
+            entries.add(new StatusEntry(tag, reply, status, notice));
+            stopMerging(tag, notice);
+            wake();
+        }
+    }
+
+    /*
+     * Like `updateAfterReply`, for the unfinished notice when the OS takes the app's time back. It
+     * goes ahead of anything that doesn't concern it, so it's out before the process is frozen.
+     */
+    static void postUnfinished(String tag, String status, Post notice) {
+        synchronized (lock) {
+            requireStarted();
+            int at = 0;
+            for (int i = 0; i < entries.size(); i++) {
+                Entry entry = entries.get(i);
+                boolean concernsTag = tag != null && entry.concerns(tag);
+                if (concernsTag || (notice != null && entry.concerns(notice.tag))) {
+                    at = i + 1;
+                }
+            }
+            entries.add(at, new StatusEntry(tag, null, status, notice));
+            stopMerging(tag, notice);
+            wake();
+        }
+    }
+
+    /*
+     * Cancels notification `tag` right away, without waiting for the posts ahead of it. It only
+     * waits for a status update of the same notification, which has to land first.
+     */
+    static void cancel(String tag) {
+        synchronized (lock) {
+            requireStarted();
+            int at = 0;
+            for (int i = 0; i < entries.size(); i++) {
+                if (entries.get(i) instanceof StatusEntry && entries.get(i).concerns(tag)) {
+                    at = i + 1;
+                }
+            }
+            // A waiting post after that point would only be taken back by this cancel.
+            String key = Post.key(Post.NOTIFICATION_ID, tag);
+            for (int i = entries.size() - 1; i >= at; i--) {
+                Entry entry = entries.get(i);
+                if (entry instanceof PostEntry && ((PostEntry) entry).post.key().equals(key)) {
+                    entries.remove(i);
+                }
+            }
+            mergeable.remove(key);
+            entries.add(at, new CancelEntry(tag));
+            wake();
+        }
+    }
+
+    /* Like `cancel`, for every notification. */
+    static void cancelAll() {
+        synchronized (lock) {
+            requireStarted();
+            int at = 0;
+            for (int i = 0; i < entries.size(); i++) {
+                if (entries.get(i) instanceof StatusEntry) {
+                    at = i + 1;
+                }
+            }
+            for (int i = entries.size() - 1; i >= at; i--) {
+                if (entries.get(i) instanceof PostEntry) {
+                    entries.remove(i);
+                }
+            }
+            mergeable.clear();
+            entries.add(at, new CancelAllEntry());
+            wake();
+        }
+    }
+
+    /*
+     * A tap or dismissal removed post `postNumber` of notification `tag`. Returns false if a newer
+     * post of ours replaced that one, so the notification still shows.
+     */
+    static boolean handleRemoval(String tag, long postNumber) {
+        String key = Post.key(Post.NOTIFICATION_ID, tag);
+        boolean isLatest = isLatestPost(key, postNumber);
+        synchronized (lock) {
+            requireStarted();
+            handler.post(() -> runCaught(() -> {
+                // Checked again here, since a newer post may have gone out in the meantime.
+                if (isLatestPost(key, postNumber)) {
+                    if (records != null) {
+                        records.remove(key);
+                    }
+                    addChange(new Change(key, null, null));
+                }
+                prune(manager());
+            }));
+            // Once our own recent posts have aged out of the overlay, NMS's list has the last word.
+            pruneLater();
+        }
+        return isLatest;
+    }
+
+    /* Runs `task` on the queue's thread soon, outside the queue's order. */
+    static void runInBackground(Runnable task) {
+        synchronized (lock) {
+            requireStarted();
+            handler.post(() -> runCaught(task));
+        }
+    }
+
+    /* Removes a conversation's shortcuts and channels, or every conversation's for a null id. */
+    static void removeConversation(String conversationId) {
+        synchronized (lock) {
+            requireStarted();
+            entries.add(new RemoveConversationEntry(conversationId));
+            // Later posts go after it, so one that shows the conversation again can't go out first.
+            mergeable.clear();
+            wake();
+        }
+    }
+
+    /* Runs the Rust `callback` once everything queued before it was handed to NMS. */
+    static void runAfterQueued(long callback) {
+        synchronized (lock) {
+            requireStarted();
+            entries.add(new BarrierEntry(callback));
+            wake();
+        }
+    }
+
+    /*
+     * The ids of the app's notifications that are showing. On the queue's thread, behind a barrier,
+     * that counts every post and cancel made before it.
+     */
+    static String[] getActiveNotificationIds() {
+        boolean isQueueThread;
+        synchronized (lock) {
+            isQueueThread = handler != null && handler.getLooper() == Looper.myLooper();
+        }
+        Collection<Record> showing;
+        if (isQueueThread) {
+            readRecords(manager());
+            showing = records.values();
+        } else {
+            showing = new ArrayList<Record>();
+            StatusBarNotification[] active = manager().getActiveNotifications();
+            if (active != null) {
+                for (StatusBarNotification sbn : active) {
+                    showing.add(Record.of(sbn));
+                }
+            }
+        }
+        ArrayList<String> ids = new ArrayList<String>();
+        for (Record record : showing) {
+            if (record.isAppNotification()) {
+                ids.add(record.tag);
+            }
+        }
+        return ids.toArray(new String[0]);
+    }
+
+    private static void stopMerging(String tag, Post notice) {
+        // A later post goes after this one, so it lands on what this one left.
+        if (tag != null) {
+            mergeable.remove(Post.key(Post.NOTIFICATION_ID, tag));
+        }
+        if (notice != null) {
+            mergeable.remove(notice.key());
+        }
+    }
+
+    /* Throws before anything is queued, so a caller seeing it still owns what it passed. */
+    private static void requireStarted() {
+        if (handler == null) {
+            throw new IllegalStateException("the notification queue hasn't started");
+        }
+    }
+
+    private static void wake() {
+        handler.removeCallbacks(drain);
+        handler.post(drain);
+    }
+
+    private static void drain() {
+        while (true) {
+            Entry entry;
+            synchronized (lock) {
+                if (entries.isEmpty()) {
+                    return;
+                }
+                entry = entries.get(0);
+                long readyAt = lastNotifyAt + NOTIFY_SPACING_MS;
+                if (entry.mayNotify() && SystemClock.uptimeMillis() < readyAt) {
+                    handler.removeCallbacks(drain);
+                    handler.postAtTime(drain, readyAt);
+                    return;
+                }
+                entries.remove(0);
+                if (entry instanceof PostEntry) {
+                    mergeable.remove(((PostEntry) entry).post.key(), entry);
+                }
+            }
+            runCaught(entry::run);
+        }
+    }
+
+    private static void runCaught(Runnable task) {
+        try {
+            task.run();
+        } catch (Throwable e) {
+            Log.w(Notifications.TAG, "A notification call failed", e);
+        }
+    }
+
+    private static NotificationManager manager() {
+        return context.getSystemService(NotificationManager.class);
+    }
+
+    private static void show(Post post) {
+        NotificationManager manager = manager();
+        if (post.replacesOnly) {
+            // Fresh, since the user may have swiped it away.
+            readRecords(manager);
+        } else if (records == null) {
+            readRecords(manager);
+        }
+        // A summary whose group emptied while it waited would be an empty notification.
+        if (post.isSummary) {
+            boolean hasMembers = false;
+            for (Record record : records.values()) {
+                hasMembers |= !record.isSummary && post.group.equals(record.group);
+            }
+            if (!hasMembers) {
+                return;
+            }
+        }
+        Record previous = records.get(post.key());
+        if (previous == null) {
+            if (post.replacesOnly) {
+                return;
+            }
+            makeRoom(manager);
+        }
+        // Right before the post, so a queued removal of the conversation can't come between them.
+        if (post.conversation != null && Build.VERSION.SDK_INT >= 30) {
+            Shortcuts.publish(
+                    context, post.conversation[0], post.conversation[1], post.conversation[2]);
+        }
+        Notification notification = post.build(context);
+        notifyNow(manager, post.tag, post.id, notification);
+        if (post.isSummary) {
+            summariesMayExist = true;
+            return;
+        }
+        // Moving to another group can leave the old group's summary with nothing to stack, once
+        // NMS has applied the move.
+        if (previous != null && hasSummary(previous.group)
+                && !previous.group.equals(notification.getGroup())) {
+            pruneLater();
+        }
+        if (post.group == null) {
+            return;
+        }
+        // Queues the group's summary next, unless it's showing or queued already.
+        String summaryKey = Post.key(Post.SUMMARY_ID, Post.SUMMARY_TAG_PREFIX + post.group);
+        if (records.containsKey(summaryKey)) {
+            return;
+        }
+        synchronized (lock) {
+            if (!mergeable.containsKey(summaryKey)) {
+                PostEntry summary =
+                        new PostEntry(Post.summary(context, post.group, post.channelId));
+                entries.add(0, summary);
+                mergeable.put(summaryKey, summary);
+            }
+        }
+    }
+
+    /* Prunes once NMS's own list has caught up with everything we and the user did until now. */
+    private static void pruneLater() {
+        handler.removeCallbacks(delayedPrune);
+        handler.postAtTime(delayedPrune, SystemClock.uptimeMillis() + NMS_LAG_MS);
+    }
+
+    private static void showStatus(
+            String tag, CharSequence reply, CharSequence status, Post notice) {
+        NotificationManager manager = manager();
+        Notification showing = tag != null ? findShowing(manager, tag) : null;
+        if (showing == null) {
+            // The status has nowhere to go, so the notice says it instead.
+            if (notice != null) {
+                show(notice);
+            }
+            return;
+        }
+        Notification.Builder builder = Notification.Builder.recoverBuilder(context, showing);
+        if (reply != null) {
+            addReply(builder, reply);
+        }
+        builder.setSubText(status);
+        builder.setOnlyAlertOnce(true);
+        // NMS counts a timeout from each post, so this keeps it ending when the delete intent says.
+        long timeoutAt = showing.extras.getLong(InteractionIntents.EXTRA_TIMEOUT_AT, -1);
+        if (timeoutAt >= 0) {
+            builder.setTimeoutAfter(Math.max(1, timeoutAt - SystemClock.elapsedRealtime()));
+        }
+        notifyNow(manager, tag, Post.NOTIFICATION_ID, builder.build());
+    }
+
+    /* Adds the user's reply as their own message, unless it's already the newest one. */
+    private static void addReply(Notification.Builder builder, CharSequence reply) {
+        if (Build.VERSION.SDK_INT >= 28) {
+            Notification.Style style = builder.getStyle();
+            if (style instanceof Notification.MessagingStyle) {
+                Notification.MessagingStyle messaging = (Notification.MessagingStyle) style;
+                List<Notification.MessagingStyle.Message> messages = messaging.getMessages();
+                Notification.MessagingStyle.Message newest =
+                        messages.isEmpty() ? null : messages.get(messages.size() - 1);
+                // The app passes the reply again after a failed send.
+                boolean isNewest = newest != null && newest.getSenderPerson() == null
+                        && TextUtils.equals(newest.getText(), reply);
+                if (!isNewest) {
+                    messaging.addMessage(reply, System.currentTimeMillis(), (Person) null);
+                }
+                return;
+            }
+        }
+        // Android 8.x can't read the recovered style back, and other styles have no messages.
+        builder.setRemoteInputHistory(new CharSequence[] { reply });
+    }
+
+    /* The notification showing with this tag, counting our own changes NMS may not have applied. */
+    private static Notification findShowing(NotificationManager manager, String tag) {
+        String key = Post.key(Post.NOTIFICATION_ID, tag);
+        long now = SystemClock.uptimeMillis();
+        for (Iterator<Change> recent = changes.descendingIterator(); recent.hasNext(); ) {
+            Change change = recent.next();
+            if (now - change.at > NMS_LAG_MS) {
+                break;
+            }
+            if (change.key == null || change.key.equals(key)) {
+                return change.notification;
+            }
+        }
+        StatusBarNotification[] active = manager.getActiveNotifications();
+        if (active != null) {
+            for (StatusBarNotification sbn : active) {
+                if (sbn.getId() == Post.NOTIFICATION_ID && tag.equals(sbn.getTag())) {
+                    return sbn.getNotification();
+                }
+            }
+        }
+        return null;
+    }
+
+    /* Whether `postNumber` is the latest post with this key that we know of, or we know of none. */
+    private static boolean isLatestPost(String key, long postNumber) {
+        Map<String, Record> known = records;
+        Record record = known != null ? known.get(key) : null;
+        return record == null || record.postNumber == postNumber;
+    }
+
+    private static void notifyNow(
+            NotificationManager manager, String tag, int id, Notification notification) {
+        manager.notify(tag, id, notification);
+        lastNotifyAt = SystemClock.uptimeMillis();
+        Record record = new Record(tag, id, notification, System.currentTimeMillis());
+        if (records != null) {
+            records.put(record.key(), record);
+        }
+        addChange(new Change(record.key(), record, notification));
+    }
+
+    /* At the cap, takes away the least recently posted notification that isn't persistent. */
+    private static void makeRoom(NotificationManager manager) {
+        if (records.size() < MAX_RECORDS) {
+            return;
+        }
+        // What the user swiped away is still in our count, so look before taking anything away.
+        readRecords(manager);
+        boolean wasGrouped = false;
+        while (records.size() >= MAX_RECORDS) {
+            Record oldest = null;
+            for (Record record : records.values()) {
+                if (record.isAppNotification() && !record.isPersistent
+                        && (oldest == null || record.postTime < oldest.postTime)) {
+                    oldest = record;
+                }
+            }
+            if (oldest == null) {
+                return;
+            }
+            manager.cancel(oldest.tag, Post.NOTIFICATION_ID);
+            records.remove(oldest.key());
+            addChange(new Change(oldest.key(), null, null));
+            wasGrouped |= hasSummary(oldest.group);
+        }
+        if (wasGrouped) {
+            prune(manager);
+        }
+    }
+
+    /* Cancels our group summaries that have nothing left to stack. */
+    private static void prune(NotificationManager manager) {
+        if (!summariesMayExist) {
+            return;
+        }
+        StatusBarNotification[] active = readRecords(manager);
+        HashSet<String> liveGroups = new HashSet<String>();
+        for (Record record : records.values()) {
+            if (!record.isSummary && record.group != null) {
+                liveGroups.add(record.group);
+            }
+        }
+        // NMS may not have applied a move out of a group yet, and cancelling that group's summary
+        // would cancel the moved notification with it.
+        if (active != null) {
+            for (StatusBarNotification sbn : active) {
+                Record shown = Record.of(sbn);
+                Record latest = records.get(shown.key());
+                if (!shown.isSummary && shown.group != null && latest != null
+                        && !shown.group.equals(latest.group)) {
+                    liveGroups.add(shown.group);
+                }
+            }
+        }
+        boolean isAnyLeft = false;
+        for (Record record : new ArrayList<Record>(records.values())) {
+            boolean isOurSummary = record.id == Post.SUMMARY_ID && record.tag != null
+                    && record.tag.startsWith(Post.SUMMARY_TAG_PREFIX);
+            if (!isOurSummary) {
+                continue;
+            }
+            if (liveGroups.contains(record.tag.substring(Post.SUMMARY_TAG_PREFIX.length()))) {
+                isAnyLeft = true;
+                continue;
+            }
+            manager.cancel(record.tag, Post.SUMMARY_ID);
+            records.remove(record.key());
+            addChange(new Change(record.key(), null, null));
+        }
+        summariesMayExist = isAnyLeft;
+    }
+
+    private static boolean hasSummary(String group) {
+        return group != null && !group.equals(Post.SILENT_GROUP);
+    }
+
+    /*
+     * Reads what's showing, with our own latest changes on top, since NMS may lag behind them.
+     * Returns NMS's own list, or null.
+     */
+    private static StatusBarNotification[] readRecords(NotificationManager manager) {
+        StatusBarNotification[] active = manager.getActiveNotifications();
+        ConcurrentHashMap<String, Record> fresh = new ConcurrentHashMap<String, Record>();
+        if (active != null) {
+            for (StatusBarNotification sbn : active) {
+                Record record = Record.of(sbn);
+                fresh.put(record.key(), record);
+            }
+        }
+        dropOldChanges();
+        for (Change change : changes) {
+            if (change.key == null) {
+                fresh.clear();
+            } else if (change.record == null) {
+                fresh.remove(change.key);
+            } else {
+                fresh.put(change.key, change.record);
+            }
+        }
+        records = fresh;
+        return active;
+    }
+
+    private static void addChange(Change change) {
+        dropOldChanges();
+        changes.addLast(change);
+    }
+
+    private static void dropOldChanges() {
+        long now = SystemClock.uptimeMillis();
+        while (!changes.isEmpty() && now - changes.peekFirst().at > NMS_LAG_MS) {
+            changes.removeFirst();
+        }
+    }
+
+    /* One notification of the app's, as NMS or our own posts describe it. */
+    private static final class Record {
+        final String tag;
+        final int id;
+        final String group;
+        final boolean isPersistent;
+        final boolean isSummary;
+        /* Wall-clock ms of the latest post. */
+        final long postTime;
+        /* The number the latest post's tap and delete intents carry, or 0 for none. */
+        final long postNumber;
+
+        Record(String tag, int id, Notification notification, long postTime) {
+            int flags = notification.flags;
+            int persistentFlags =
+                    Notification.FLAG_ONGOING_EVENT | Notification.FLAG_FOREGROUND_SERVICE;
+            this.tag = tag;
+            this.id = id;
+            this.group = notification.getGroup();
+            this.isPersistent = (flags & persistentFlags) != 0;
+            this.isSummary = (flags & Notification.FLAG_GROUP_SUMMARY) != 0;
+            this.postTime = postTime;
+            this.postNumber = notification.extras.getLong(InteractionIntents.EXTRA_POST_NUMBER, 0);
+        }
+
+        static Record of(StatusBarNotification sbn) {
+            return new Record(sbn.getTag(), sbn.getId(), sbn.getNotification(), sbn.getPostTime());
+        }
+
+        String key() {
+            return Post.key(id, tag);
+        }
+
+        /* One the app showed, rather than a summary, ours or the system's. */
+        boolean isAppNotification() {
+            return id == Post.NOTIFICATION_ID && tag != null && !isSummary;
+        }
+    }
+
+    /* A post or removal of ours, or a cancel of everything for a null key. */
+    private static final class Change {
+        final long at = SystemClock.uptimeMillis();
+        final String key;
+        /* What's showing after the change: null when it removed. */
+        final Record record;
+        final Notification notification;
+
+        Change(String key, Record record, Notification notification) {
+            this.key = key;
+            this.record = record;
+            this.notification = notification;
+        }
+    }
+
+    private abstract static class Entry {
+        /* Whether it may call notify(), so it waits its turn under the rate limit. */
+        boolean mayNotify() {
+            return false;
+        }
+
+        /* Whether it shows or removes the app's notification with this tag. */
+        boolean concerns(String tag) {
+            return false;
+        }
+
+        abstract void run();
+    }
+
+    private static final class PostEntry extends Entry {
+        /* Merged into while it waits, under `lock`. */
+        Post post;
+
+        PostEntry(Post post) {
+            this.post = post;
+        }
+
+        @Override
+        boolean mayNotify() {
+            return true;
+        }
+
+        @Override
+        boolean concerns(String tag) {
+            Post current = post;
+            return current.id == Post.NOTIFICATION_ID && current.tag.equals(tag);
+        }
+
+        @Override
+        void run() {
+            Post current;
+            synchronized (lock) {
+                current = post;
+            }
+            show(current);
+        }
+    }
+
+    private static final class StatusEntry extends Entry {
+        final String tag;
+        final String reply;
+        final String status;
+        final Post notice;
+
+        StatusEntry(String tag, String reply, String status, Post notice) {
+            this.tag = tag;
+            this.reply = reply;
+            this.status = status;
+            this.notice = notice;
+        }
+
+        @Override
+        boolean mayNotify() {
+            return true;
+        }
+
+        @Override
+        boolean concerns(String other) {
+            return other.equals(tag) || (notice != null && other.equals(notice.tag));
+        }
+
+        @Override
+        void run() {
+            showStatus(tag, reply, status, notice);
+        }
+    }
+
+    private static final class CancelEntry extends Entry {
+        final String tag;
+
+        CancelEntry(String tag) {
+            this.tag = tag;
+        }
+
+        @Override
+        boolean concerns(String other) {
+            return other.equals(tag);
+        }
+
+        /* Cancels the notification, then its group's summary if it was the last one in it. */
+        @Override
+        void run() {
+            NotificationManager manager = manager();
+            manager.cancel(tag, Post.NOTIFICATION_ID);
+            if (records == null) {
+                readRecords(manager);
+            }
+            String key = Post.key(Post.NOTIFICATION_ID, tag);
+            Record record = records.remove(key);
+            addChange(new Change(key, null, null));
+            // One we don't know of may have been in a group too.
+            if (record == null || hasSummary(record.group)) {
+                prune(manager);
+            }
+        }
+    }
+
+    private static final class CancelAllEntry extends Entry {
+        @Override
+        boolean concerns(String tag) {
+            return true;
+        }
+
+        @Override
+        void run() {
+            manager().cancelAll();
+            records = new ConcurrentHashMap<String, Record>();
+            addChange(new Change(null, null, null));
+            summariesMayExist = false;
+        }
+    }
+
+    private static final class RemoveConversationEntry extends Entry {
+        final String conversationId;
+
+        RemoveConversationEntry(String conversationId) {
+            this.conversationId = conversationId;
+        }
+
+        @Override
+        void run() {
+            Shortcuts.remove(context, conversationId);
+        }
+    }
+
+    private static final class BarrierEntry extends Entry {
+        final long callback;
+
+        BarrierEntry(long callback) {
+            this.callback = callback;
+        }
+
+        @Override
+        void run() {
+            Notifications.rustRunCallback(callback);
+        }
+    }
+}

@@ -1,0 +1,405 @@
+//! What an Apple `Completion` holds until the app is done: UN's completion handler, on iOS some
+//! background time or the pending-work task, and the unfinished notice.
+
+use std::sync::{Arc, Mutex};
+#[cfg(target_os = "ios")]
+use std::{
+    panic::{catch_unwind, AssertUnwindSafe},
+    sync::Weak,
+    time::Duration,
+};
+
+use block2::{DynBlock, RcBlock};
+use dispatch2::DispatchQueue;
+#[cfg(target_os = "ios")]
+use dispatch2::{DispatchQoS, DispatchTime, GlobalQueueIdentifier};
+#[cfg(target_os = "ios")]
+use objc2::rc::Retained;
+use objc2::{rc::autoreleasepool, MainThreadMarker};
+#[cfg(target_os = "ios")]
+use objc2_background_tasks::BGTask;
+#[cfg(target_os = "ios")]
+use objc2_foundation::{ns_string, NSString};
+#[cfg(target_os = "ios")]
+use objc2_ui_kit::{UIBackgroundTaskIdentifier, UIBackgroundTaskInvalid};
+#[cfg(target_os = "ios")]
+use objc2_user_notifications::{UNNotificationRequest, UNTimeIntervalNotificationTrigger};
+
+#[cfg(target_os = "ios")]
+use crate::{dispatch, lifetime, split};
+use crate::{interaction::InteractionKind, lock, notification::NotificationOptions};
+
+/// How long after iOS stops the app its unfinished notice shows.
+#[cfg(target_os = "ios")]
+const NOTICE_DELAY: Duration = Duration::from_secs(10);
+/// How often work that's still running pushes its notice back.
+#[cfg(target_os = "ios")]
+const NOTICE_PUSH_BACK_INTERVAL: Duration = Duration::from_secs(5);
+
+/// What a `Completion` holds here; dropping it releases the hold.
+#[derive(Default)]
+pub(crate) struct CompletionInner {
+    state: Arc<Mutex<State>>,
+}
+
+/// Shared with the expiration handlers and the notice's push-backs.
+#[derive(Default)]
+struct State {
+    response_handler: Option<ResponseHandler>,
+    #[cfg(target_os = "ios")]
+    background_task: Option<UIBackgroundTaskIdentifier>,
+    #[cfg(target_os = "ios")]
+    pending_work_task: Option<PendingWorkTask>,
+    /// Its calls to UN are all made under the lock, so a wait after locking covers them.
+    #[cfg(target_os = "ios")]
+    notice: Option<Notice>,
+    /// Counts the notices set, so a replaced notice's push-backs stop.
+    #[cfg(target_os = "ios")]
+    notice_count: u64,
+    /// The app dropped its `Completion`, so the notice mustn't show any more.
+    #[cfg(target_os = "ios")]
+    is_notice_stopped: bool,
+    /// iOS took the time back before the app was done.
+    #[cfg(target_os = "ios")]
+    is_expired: bool,
+    is_finished: bool,
+}
+
+impl CompletionInner {
+    /// Holds UN's handler for a response, plus some background time on iOS for buttons and replies.
+    pub(super) fn for_response(handler: &DynBlock<dyn Fn()>, kind: &InteractionKind) -> Self {
+        let inner = Self::default();
+        lock(&inner.state).response_handler = Some(ResponseHandler(handler.copy()));
+        if matches!(
+            kind,
+            InteractionKind::Reply { .. } | InteractionKind::Action { .. }
+        ) {
+            inner.begin_background_task();
+        }
+        inner
+    }
+
+    // Desktop apps aren't suspended, so there's no time to ask for.
+    #[cfg(not(target_os = "ios"))]
+    fn begin_background_task(&self) {}
+
+    // Desktop apps keep running, so the notice never shows.
+    #[cfg(not(target_os = "ios"))]
+    pub(crate) fn set_unfinished_notice(&self, _notice: NotificationOptions) {}
+
+    #[cfg(not(target_os = "ios"))]
+    pub(crate) fn clear_unfinished_notice(&self) {}
+
+    #[cfg(not(target_os = "ios"))]
+    pub(crate) fn stop_unfinished_notice(&self) {}
+}
+
+impl Drop for CompletionInner {
+    fn drop(&mut self) {
+        autoreleasepool(|_| {
+            if !finish_work(&self.state) {
+                return;
+            }
+            let state = Arc::clone(&self.state);
+            let end = move || end_hold(&state);
+            if MainThreadMarker::new().is_some() {
+                end();
+            } else {
+                DispatchQueue::main().exec_async(end);
+            }
+        });
+    }
+}
+
+/// Marks the work as done; false if it already was.
+#[cfg(not(target_os = "ios"))]
+fn finish_work(state: &Mutex<State>) -> bool {
+    !std::mem::replace(&mut lock(state).is_finished, true)
+}
+
+/// Marks the work as done, unless iOS already took the time back; false if it did.
+///
+/// A notice that hasn't shown is gone before this returns, so it can't fire once iOS suspends us.
+#[cfg(target_os = "ios")]
+fn finish_work(state: &Mutex<State>) -> bool {
+    let (was_notice_set, has_task) = {
+        let mut guard = lock(state);
+        if guard.is_finished {
+            return false;
+        }
+        guard.is_finished = true;
+        if let (Some(notice), Ok(center)) = (guard.notice.take(), super::get_notification_center())
+        {
+            center.removePendingNotificationRequestsWithIdentifiers(&super::build_id_list([
+                &notice.id,
+            ]));
+        }
+        (guard.notice_count > 0, guard.pending_work_task.is_some())
+    };
+    // `clear_unfinished_notice` doesn't wait for its removal to reach UN, so this waits for it too.
+    if was_notice_set {
+        if let Ok(center) = super::get_notification_center() {
+            super::wait_until_sent(center);
+        }
+    }
+    if has_task && lifetime::has_pending_work() {
+        schedule_pending_work_task();
+    }
+    true
+}
+
+/// Gives the OS its time back: calls UN's handler, then ends whatever time iOS gave.
+fn end_hold(state: &Mutex<State>) {
+    let mut guard = lock(state);
+    let handler = guard.response_handler.take();
+    #[cfg(target_os = "ios")]
+    let (background_task, pending_work_task, is_expired) = (
+        guard.background_task.take(),
+        guard.pending_work_task.take(),
+        guard.is_expired,
+    );
+    drop(guard);
+    if let Some(handler) = handler {
+        handler.0.call(());
+    }
+    #[cfg(target_os = "ios")]
+    {
+        if let Some(id) = background_task {
+            if let Some(app) = super::get_shared_application() {
+                app.endBackgroundTask(id);
+            }
+        }
+        if let Some(task) = pending_work_task {
+            // SAFETY: a task may be completed from any thread.
+            unsafe { task.0.setTaskCompletedWithSuccess(!is_expired) };
+        }
+    }
+}
+
+/// UN's completion handler for a response.
+struct ResponseHandler(RcBlock<dyn Fn()>);
+// SAFETY: UN's handler may be called and released on any thread.
+unsafe impl Send for ResponseHandler {}
+
+#[cfg(target_os = "ios")]
+impl CompletionInner {
+    /// Holds a pending-work task until the app is done, or until iOS stops it.
+    pub(super) fn for_task(task: Retained<BGTask>) -> Self {
+        let inner = Self::default();
+        lock(&inner.state).pending_work_task = Some(PendingWorkTask(task.clone()));
+        let state = Arc::clone(&inner.state);
+        let on_expiry = RcBlock::new(move || expire(&state));
+        // SAFETY: the task calls the block at most once, then lets it go.
+        unsafe { task.setExpirationHandler(Some(&on_expiry)) };
+        inner
+    }
+
+    /// Asks iOS for time to finish, since it suspends the app as soon as UN's handler runs.
+    fn begin_background_task(&self) {
+        let Some(app) = super::get_shared_application() else {
+            return;
+        };
+        let state = Arc::clone(&self.state);
+        let on_expiry = RcBlock::new(move || expire(&state));
+        // UIKit allows this from any thread.
+        let id = app.beginBackgroundTaskWithName_expirationHandler(
+            Some(ns_string!("robius-notifications")),
+            Some(&on_expiry),
+        );
+        if id == unsafe { UIBackgroundTaskInvalid } {
+            return;
+        }
+        let mut state = lock(&self.state);
+        if state.is_finished {
+            // iOS took the time back while we asked for it.
+            drop(state);
+            app.endBackgroundTask(id);
+        } else {
+            state.background_task = Some(id);
+        }
+    }
+
+    /// On the OS thread: shows `notice` about 10 s after iOS stops the app before this drops.
+    pub(crate) fn set_unfinished_notice(&self, notice: NotificationOptions) {
+        autoreleasepool(|_| {
+            let Ok(center) = super::get_notification_center() else {
+                return;
+            };
+            // Without the image, since UN takes an image's file away at the first add.
+            let content = super::build_content(center, &notice, false, None);
+            let id = NSString::from_str(&notice.id);
+            let trigger = UNTimeIntervalNotificationTrigger::triggerWithTimeInterval_repeats(
+                NOTICE_DELAY.as_secs_f64(),
+                false,
+            );
+            let notice = Notice {
+                id: notice.id,
+                later: UNNotificationRequest::requestWithIdentifier_content_trigger(
+                    &id,
+                    &content,
+                    Some(&trigger),
+                ),
+                now: UNNotificationRequest::requestWithIdentifier_content_trigger(
+                    &id, &content, None,
+                ),
+            };
+            let count = {
+                let mut state = lock(&self.state);
+                if state.is_finished || state.is_notice_stopped {
+                    return;
+                }
+                if let Some(earlier) = state
+                    .notice
+                    .take()
+                    .filter(|earlier| earlier.id != notice.id)
+                {
+                    center.removePendingNotificationRequestsWithIdentifiers(&super::build_id_list(
+                        [&earlier.id],
+                    ));
+                }
+                center.addNotificationRequest_withCompletionHandler(&notice.later, None);
+                state.notice = Some(notice);
+                state.notice_count += 1;
+                state.notice_count
+            };
+            push_back_notice_later(Arc::downgrade(&self.state), count);
+        });
+    }
+
+    pub(crate) fn clear_unfinished_notice(&self) {
+        autoreleasepool(|_| {
+            let mut state = lock(&self.state);
+            let Some(notice) = state.notice.take() else {
+                return;
+            };
+            if let Ok(center) = super::get_notification_center() {
+                center.removePendingNotificationRequestsWithIdentifiers(&super::build_id_list([
+                    &notice.id,
+                ]));
+            }
+        });
+    }
+
+    /// On the thread that drops the `Completion`: takes the notice back for good without waiting,
+    /// while the hold itself still waits for the app's earlier calls.
+    pub(crate) fn stop_unfinished_notice(&self) {
+        lock(&self.state).is_notice_stopped = true;
+        self.clear_unfinished_notice();
+    }
+}
+
+/// Adding the notice again pushes its trigger back, so it only fires once iOS stops the app.
+// Off the OS thread, so a slow job there can't hold a push-back up until the notice fires.
+#[cfg(target_os = "ios")]
+fn push_back_notice_later(state: Weak<Mutex<State>>, count: u64) {
+    let Ok(when) = DispatchTime::try_from(NOTICE_PUSH_BACK_INTERVAL) else {
+        return;
+    };
+    let queue = DispatchQueue::global_queue(GlobalQueueIdentifier::QualityOfService(
+        DispatchQoS::Default,
+    ));
+    let _ = queue.after(when, move || {
+        let Some(shared) = state.upgrade() else {
+            return;
+        };
+        let is_pushed_back = autoreleasepool(|_| {
+            let guard = lock(&shared);
+            let is_current = !guard.is_finished && guard.notice_count == count;
+            let (Some(notice), Ok(center)) = (
+                guard.notice.as_ref().filter(|_| is_current),
+                super::get_notification_center(),
+            ) else {
+                return false;
+            };
+            center.addNotificationRequest_withCompletionHandler(&notice.later, None);
+            true
+        });
+        if is_pushed_back {
+            push_back_notice_later(state, count);
+        }
+    });
+}
+
+/// iOS takes the time back: shows the notice now, and lets the OS go before this returns.
+#[cfg(target_os = "ios")]
+fn expire(state: &Mutex<State>) {
+    // Nothing may unwind into the OS, which calls this.
+    let _ = catch_unwind(AssertUnwindSafe(|| {
+        autoreleasepool(|_| {
+            let (shown_id, was_notice_set, needs_another_run) = {
+                let mut guard = lock(state);
+                let was_finished = std::mem::replace(&mut guard.is_finished, true);
+                let mut shown_id = None;
+                if !was_finished {
+                    guard.is_expired = true;
+                    if let (Some(notice), Ok(center)) =
+                        (guard.notice.take(), super::get_notification_center())
+                    {
+                        // Same id, so it replaces the pending one and shows now.
+                        center.addNotificationRequest_withCompletionHandler(&notice.now, None);
+                        shown_id = Some(notice.id);
+                    }
+                }
+                (
+                    shown_id,
+                    guard.notice_count > 0,
+                    !was_finished
+                        && guard.pending_work_task.is_some()
+                        && lifetime::has_pending_work(),
+                )
+            };
+            // Like a combined show of its id, the notice replaces that id's message notifications.
+            let shown_id = shown_id.filter(|_| super::splits_messages());
+            if let (Some(id), Ok(center)) = (shown_id, super::get_notification_center()) {
+                match super::list_notifications_of(center, &id) {
+                    Ok(listed) => {
+                        super::remove_message_notifications(center, &id, &listed);
+                        // Their tracking lives on the OS thread, so we forget it there.
+                        dispatch::submit(move || split::remove_tracked(&id));
+                    }
+                    Err(error) => {
+                        log_warn!(
+                            "couldn't list the message notifications the notice replaces: {error}"
+                        );
+                    }
+                }
+            }
+            // So every notice call reaches UN before iOS suspends us.
+            if was_notice_set {
+                if let Ok(center) = super::get_notification_center() {
+                    super::wait_until_sent(center);
+                }
+            }
+            if needs_another_run {
+                schedule_pending_work_task();
+            }
+            end_hold(state);
+        })
+    }));
+}
+
+#[cfg(target_os = "ios")]
+fn schedule_pending_work_task() {
+    if let Err(error) = super::pending_work::schedule_task() {
+        log_error!("couldn't ask iOS to finish the pending notification work later: {error}");
+    }
+}
+
+#[cfg(target_os = "ios")]
+struct PendingWorkTask(Retained<BGTask>);
+// SAFETY: a task may be used from any thread.
+#[cfg(target_os = "ios")]
+unsafe impl Send for PendingWorkTask {}
+
+/// A notice for when iOS stops the app before the work is done.
+#[cfg(target_os = "ios")]
+struct Notice {
+    id: String,
+    /// Shows the notice unless it's pushed back again.
+    later: Retained<UNNotificationRequest>,
+    /// Shows it right away.
+    now: Retained<UNNotificationRequest>,
+}
+// SAFETY: requests can't change once made, so any thread may use them.
+#[cfg(target_os = "ios")]
+unsafe impl Send for Notice {}

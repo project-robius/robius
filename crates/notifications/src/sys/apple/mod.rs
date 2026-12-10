@@ -1,0 +1,933 @@
+mod categories;
+#[cfg(feature = "apple-communication")]
+mod communication;
+mod completion;
+mod delegate;
+#[cfg(target_os = "macos")]
+mod launch;
+#[cfg(target_os = "ios")]
+mod pending_work;
+
+use std::{
+    iter,
+    path::{Path, PathBuf},
+    ptr::NonNull,
+    sync::{
+        atomic::{AtomicU32, Ordering},
+        mpsc, Mutex, OnceLock,
+    },
+    time::{Duration, SystemTime},
+};
+
+use block2::{DynBlock, RcBlock};
+use delegate::RobiusNotificationsDelegate as Delegate;
+use dispatch2::DispatchQueue;
+use objc2::{
+    encode::EncodeArgument,
+    msg_send,
+    rc::{autoreleasepool, Retained},
+    runtime::{Bool, ProtocolObject},
+    sel, ClassType,
+};
+use objc2_foundation::{
+    ns_string, NSArray, NSBundle, NSDictionary, NSError, NSInteger, NSNumber, NSObject,
+    NSObjectProtocol, NSString, NSURL,
+};
+use objc2_user_notifications::{
+    UNAuthorizationOptions, UNAuthorizationStatus, UNErrorCode, UNErrorDomain,
+    UNMutableNotificationContent, UNNotification, UNNotificationAttachment, UNNotificationContent,
+    UNNotificationInterruptionLevel, UNNotificationRequest, UNNotificationSetting,
+    UNNotificationSettings, UNNotificationSound, UNTimeIntervalNotificationTrigger,
+    UNUserNotificationCenter, UNUserNotificationCenterDelegate,
+};
+
+pub(crate) use completion::CompletionInner;
+
+use super::Scheduling;
+use crate::{
+    callback::Callback,
+    dispatch,
+    error::build_never_answered_error,
+    identity::{AppIdentity, Launch},
+    lifetime::Pause,
+    lock,
+    notification::NotificationOptions,
+    read_image_extension,
+    show::ReplyUpdateOptions,
+    split::{self, Step},
+    Error, NotificationSettings, PermissionOptions, Result, SettingsScope, Sound, Urgency,
+};
+
+/// The userInfo key our metadata pairs are nested under.
+const METADATA_KEY: &str = "robius.metadata";
+/// The userInfo key that marks a passive notification, for systems without interruption levels.
+const PASSIVE_KEY: &str = "robius.passive";
+/// The userInfo key a message's own notification keeps its fingerprint under.
+const FINGERPRINT_KEY: &str = "robius.fingerprint";
+
+pub(crate) const SUPPORTED: bool = true;
+/// The OS fires scheduled requests itself, even after the app exits.
+pub(crate) const SCHEDULING: Scheduling = Scheduling::Os;
+/// An iOS app's UI can go while its process stays.
+pub(crate) const EXITS_WITH_UI: bool = cfg!(target_os = "macos");
+pub(crate) const OPENS_SETTINGS: bool = cfg!(any(target_os = "ios", target_os = "macos"));
+
+pub(crate) fn get_unavailable_error() -> Option<Error> {
+    // The main bundle can't change while the process runs.
+    static IS_APP_BUNDLE: OnceLock<bool> = OnceLock::new();
+    let is_app_bundle =
+        *IS_APP_BUNDLE.get_or_init(|| autoreleasepool(|_| ensure_app_bundle().is_ok()));
+    (!is_app_bundle).then_some(Error::NoAppBundle)
+}
+
+/// Older messages repost without a banner, which takes passive delivery (iOS 15, macOS 12).
+pub(crate) fn splits_messages() -> bool {
+    objc2::available!(ios = 15.0, macos = 12.0)
+}
+
+pub(crate) fn register_app(_identity: &AppIdentity) -> Result<Launch> {
+    autoreleasepool(|_| {
+        #[cfg(target_os = "macos")]
+        launch::observe_launch();
+        #[cfg(target_os = "ios")]
+        pending_work::register();
+    });
+    // On macOS this becomes `Notification` once launch finishes, if it was for a button or reply.
+    Ok(Launch::Normal)
+}
+
+pub(crate) fn run_exit_steps() {}
+
+pub(crate) fn init_os_thread() {}
+
+pub(crate) fn show(options: &NotificationOptions) -> Result<()> {
+    autoreleasepool(|_| {
+        let center = get_notification_center()?;
+        // Without our delegate installed, a foregrounded app shows nothing.
+        ensure_delegate(center);
+        // Where messages split, even a combined show takes the place of its message notifications.
+        let listed = if splits_messages() || options.replace_only || options.alerts_once() {
+            list_notifications_of(center, &options.id)?
+        } else {
+            Vec::new()
+        };
+        if options.splits_messages() {
+            let mut removed_any = false;
+            let result = split::plan_show(options, &listed).run(|step| match step {
+                Step::Remove(id) => {
+                    remove_requests(center, [id]);
+                    removed_any = true;
+                    Ok(())
+                }
+                Step::Post(post) => {
+                    add_request(center, &post.options, post.is_quiet, Some(post.fingerprint))
+                }
+            });
+            if removed_any {
+                wait_until_sent(center);
+            }
+            return result;
+        }
+        if options.replace_only && listed.is_empty() {
+            return Ok(());
+        }
+        remove_message_notifications(center, &options.id, &listed);
+        split::remove_tracked(&options.id);
+        let is_showing = listed.iter().any(|listed| listed.is_delivered);
+        add_request(center, options, is_showing && options.alerts_once(), None)
+    })
+}
+
+/// Hands UN the request for `options`, with a message notification's `fingerprint` in it.
+fn add_request(
+    center: &UNUserNotificationCenter,
+    options: &NotificationOptions,
+    is_quiet: bool,
+    fingerprint: Option<u64>,
+) -> Result<()> {
+    let content = build_content(center, options, is_quiet, fingerprint);
+    let image_copy = match &options.image {
+        Some(image) => attach_image(&content, image)?,
+        None => None,
+    };
+    // Conversation notifications get the full communication treatment
+    // (sender avatar, Focus integration) when the feature is enabled.
+    let content = enrich_content(content, options);
+    // A scheduled time becomes an OS-side trigger; no trigger = deliver right
+    // away. Reusing an id replaces the older notification either way, and
+    // cancel() also removes still-pending scheduled requests.
+    let trigger = options.scheduled_time.map(|time| {
+        // Core only passes a future time, but the interval must be > 0,
+        // so we clamp it in case the deadline just passed.
+        let seconds = time
+            .duration_since(SystemTime::now())
+            .unwrap_or(Duration::ZERO)
+            .as_secs_f64()
+            .max(0.001);
+        Retained::into_super(
+            UNTimeIntervalNotificationTrigger::triggerWithTimeInterval_repeats(seconds, false),
+        )
+    });
+    let request = UNNotificationRequest::requestWithIdentifier_content_trigger(
+        &NSString::from_str(&options.id),
+        &content,
+        trigger.as_deref(),
+    );
+    let result = wait_for_answer(
+        |block| center.addNotificationRequest_withCompletionHandler(&request, Some(block)),
+        |error| check_error(error, "adding the notification"),
+    )
+    .unwrap_or_else(|| Err(build_never_answered_error()));
+    // UN only takes the copy away when it accepts the request.
+    if let (Err(_), Some(copy)) = (&result, image_copy) {
+        let _ = std::fs::remove_file(copy);
+    }
+    result
+}
+
+/// Upgrades a conversation notification to a communication notification, falling back to
+/// the plain content when that isn't possible (feature off, no messages, or an old OS).
+#[cfg(feature = "apple-communication")]
+fn enrich_content(
+    content: Retained<UNMutableNotificationContent>,
+    options: &NotificationOptions,
+) -> Retained<UNNotificationContent> {
+    communication::enrich(&content, options).unwrap_or_else(|| Retained::into_super(content))
+}
+
+#[cfg(not(feature = "apple-communication"))]
+fn enrich_content(
+    content: Retained<UNMutableNotificationContent>,
+    _options: &NotificationOptions,
+) -> Retained<UNNotificationContent> {
+    Retained::into_super(content)
+}
+
+// Nothing to update: these platforms don't render notification progress,
+// so show() drew no bar in the first place.
+pub(crate) fn update_progress(_options: &NotificationOptions) -> Result<()> {
+    Ok(())
+}
+
+pub(crate) fn cancel(id: &str) -> Result<()> {
+    autoreleasepool(|_| {
+        let center = get_notification_center()?;
+        // Its message notifications go with it, though it still goes if UN won't list them.
+        let listed = list_notifications_of(center, id);
+        let listed_ids = listed.iter().flatten().map(|listed| listed.id.as_str());
+        remove_requests(center, iter::once(id).chain(listed_ids));
+        wait_until_sent(center);
+        listed.map(drop)
+    })
+}
+
+pub(crate) fn cancel_all() -> Result<()> {
+    autoreleasepool(|_| {
+        let center = get_notification_center()?;
+        center.removeAllPendingNotificationRequests();
+        center.removeAllDeliveredNotifications();
+        wait_until_sent(center);
+        Ok(())
+    })
+}
+
+pub(crate) fn request_permission(options: PermissionOptions, callback: Callback<bool>) {
+    autoreleasepool(|_| {
+        let center = match get_notification_center() {
+            Ok(center) => center,
+            Err(error) => return callback.send(Err(error)),
+        };
+        // Install the delegate now, so an OpenSettings event can reach us
+        // even if the app never shows a notification first.
+        ensure_delegate(center);
+        categories::seed(center);
+        let mut authorization = UNAuthorizationOptions::Alert
+            | UNAuthorizationOptions::Sound
+            | UNAuthorizationOptions::Badge;
+        if options.provides_app_settings {
+            // Makes the system's notification settings UI link back to the app.
+            authorization |= UNAuthorizationOptions::ProvidesAppNotificationSettings;
+        }
+        if options.provisional {
+            // Quiet delivery with no prompt; the OS grants this immediately.
+            authorization |= UNAuthorizationOptions::Provisional;
+        }
+        // Critical-alert authorization shows a prompt, which a provisional request promises not to.
+        if options.critical_alerts && !options.provisional {
+            authorization |= UNAuthorizationOptions::CriticalAlert;
+        }
+        // The block must be a `Fn`, but our callback is `FnOnce`: park it for the one call.
+        let callback = Mutex::new(Some(callback));
+        let block = RcBlock::new(move |granted: Bool, error: *mut NSError| {
+            let Some(callback) = lock(&callback).take() else {
+                return;
+            };
+            if granted.as_bool() {
+                return callback.send(Ok(true));
+            }
+            callback.send(match check_error(error, "the permission request") {
+                Ok(()) | Err(Error::PermissionDenied) => Ok(false),
+                Err(error) => Err(error),
+            });
+        });
+        center.requestAuthorizationWithOptions_completionHandler(authorization, &block);
+    })
+}
+
+pub(crate) fn init_interaction_listener() -> Result<()> {
+    autoreleasepool(|_| {
+        // UN only hands a launch's response to a delegate that's set before launch finishes.
+        ensure_delegate(get_notification_center()?);
+        // Also here, so a macOS launch for a button or reply is seen even without `register_app`.
+        #[cfg(target_os = "macos")]
+        launch::observe_launch();
+        dispatch::submit(|| {
+            autoreleasepool(|_| {
+                if let Ok(center) = get_notification_center() {
+                    categories::seed(center);
+                }
+            })
+        });
+        Ok(())
+    })
+}
+
+// Every scope reports app-level settings; that's all the OS exposes to apps here.
+pub(crate) fn get_notification_settings(
+    _scope: SettingsScope,
+    callback: Callback<NotificationSettings>,
+) {
+    autoreleasepool(|_| {
+        let center = match get_notification_center() {
+            Ok(center) => center,
+            Err(error) => return callback.send(Err(error)),
+        };
+        // The block must be a `Fn`, but our callback is `FnOnce`: park it for the one call.
+        let callback = Mutex::new(Some(callback));
+        let block = RcBlock::new(move |settings: NonNull<UNNotificationSettings>| {
+            let Some(callback) = lock(&callback).take() else {
+                return;
+            };
+            let settings = unsafe { settings.as_ref() };
+            // Provisional/Ephemeral are limited grants, but notifications do get shown.
+            let enabled = matches!(
+                settings.authorizationStatus(),
+                UNAuthorizationStatus::Authorized
+                    | UNAuthorizationStatus::Provisional
+                    | UNAuthorizationStatus::Ephemeral
+            );
+            callback.send(Ok(NotificationSettings {
+                enabled,
+                urgency: None,
+                sound_enabled: map_setting(settings.soundSetting()),
+                badge_enabled: map_setting(settings.badgeSetting()),
+                customized_by_user: None,
+                priority_conversation: None,
+            }));
+        });
+        center.getNotificationSettingsWithCompletionHandler(&block);
+    })
+}
+
+pub(crate) fn set_app_badge(count: u32) -> Result<()> {
+    autoreleasepool(|_| {
+        let center = get_notification_center()?;
+        // setBadgeCount: only exists on iOS 16+/macOS 13+.
+        if !center.respondsToSelector(sel!(setBadgeCount:withCompletionHandler:)) {
+            set_badge_on_main_queue(count);
+            return Ok(());
+        }
+        let count = NSInteger::try_from(count).unwrap_or(NSInteger::MAX);
+        wait_for_answer(
+            |block| center.setBadgeCount_withCompletionHandler(count, Some(block)),
+            |error| check_error(error, "setting the badge"),
+        )
+        .unwrap_or_else(|| Err(build_never_answered_error()))
+    })
+}
+
+/// Sets UIKit's badge number, for iOS before 16.
+#[cfg(target_os = "ios")]
+fn set_badge_on_main_queue(count: u32) {
+    DispatchQueue::main().exec_async(move || {
+        if let Some(app) = get_shared_application() {
+            #[allow(deprecated)]
+            app.setApplicationIconBadgeNumber(NSInteger::try_from(count).unwrap_or(NSInteger::MAX));
+        }
+    });
+}
+
+/// Sets the Dock tile's label, for macOS before 13.
+#[cfg(target_os = "macos")]
+fn set_badge_on_main_queue(count: u32) {
+    DispatchQueue::main().exec_async(move || {
+        let Some(mtm) = objc2::MainThreadMarker::new() else {
+            return;
+        };
+        let label = (count > 0).then(|| NSString::from_str(&count.to_string()));
+        objc2_app_kit::NSApplication::sharedApplication(mtm)
+            .dockTile()
+            .setBadgeLabel(label.as_deref());
+    });
+}
+
+#[cfg(not(any(target_os = "ios", target_os = "macos")))]
+fn set_badge_on_main_queue(_count: u32) {}
+
+pub(crate) fn get_active_notification_ids(callback: Callback<Vec<String>>) {
+    let ids = autoreleasepool(|_| {
+        let requests = get_delivered_requests(get_notification_center()?)
+            .ok_or_else(build_never_answered_error)?;
+        Ok(split::get_parent_ids(
+            requests.into_iter().map(|request| request.id),
+        ))
+    });
+    callback.send(ids);
+}
+
+// No per-channel or per-conversation pages here: every scope opens the same page.
+pub(crate) fn open_notification_settings(_scope: SettingsScope) -> Result<()> {
+    DispatchQueue::main().exec_async(open_app_settings);
+    Ok(())
+}
+
+// iOS: deep-link to our app's page in the Settings app.
+#[cfg(target_os = "ios")]
+fn open_app_settings() {
+    // "app-settings:" (iOS 8+). The notification-specific constant is
+    // iOS 15.4+ only and might not even link on older systems.
+    let Some(url) =
+        NSURL::URLWithString(unsafe { objc2_ui_kit::UIApplicationOpenSettingsURLString })
+    else {
+        return;
+    };
+    if let Some(app) = get_shared_application() {
+        // An empty options dictionary, so nothing to get the types wrong on.
+        unsafe { app.openURL_options_completionHandler(&url, &NSDictionary::new(), None) };
+    }
+}
+
+// macOS: jump to the Notifications pane of System Settings. This URL scheme
+// is undocumented, so it's best-effort; openURL tells us whether it worked.
+#[cfg(target_os = "macos")]
+fn open_app_settings() {
+    let is_opened = NSURL::URLWithString(ns_string!(
+        "x-apple.systempreferences:com.apple.preference.notifications"
+    ))
+    .is_some_and(|url| objc2_app_kit::NSWorkspace::sharedWorkspace().openURL(&url));
+    if !is_opened {
+        log_warn!("couldn't open the notification settings");
+    }
+}
+
+// Other Apple platforms have no settings page we can open.
+#[cfg(not(any(target_os = "ios", target_os = "macos")))]
+fn open_app_settings() {}
+
+// NotSupported (or anything unknown) means "can't say".
+fn map_setting(setting: UNNotificationSetting) -> Option<bool> {
+    match setting {
+        UNNotificationSetting::Enabled => Some(true),
+        UNNotificationSetting::Disabled => Some(false),
+        _ => None,
+    }
+}
+
+// Installs our delegate on the center. show() needs this too (for foreground
+// presentation); interactions wait in the crate until the app sets a handler.
+fn ensure_delegate(center: &UNUserNotificationCenter) {
+    // The center only holds its delegate weakly, so this static keeps ours alive forever.
+    static DELEGATE: OnceLock<DelegateHolder> = OnceLock::new();
+    DELEGATE.get_or_init(|| {
+        let delegate = DelegateHolder(Delegate::new());
+        let protocol: &ProtocolObject<dyn UNUserNotificationCenterDelegate> =
+            ProtocolObject::from_ref(&*delegate.0);
+        center.setDelegate(Some(protocol));
+        delegate
+    });
+}
+
+// After setup the delegate is only ever poked by ObjC callbacks, never from Rust.
+struct DelegateHolder(Retained<Delegate>);
+unsafe impl Send for DelegateHolder {}
+unsafe impl Sync for DelegateHolder {}
+
+// A bare binary can carry an embedded Info.plist with a bundle id (Makepad adds one),
+// so only a `.app` path shows the system knows the app.
+fn ensure_app_bundle() -> Result<()> {
+    let bundle = NSBundle::mainBundle();
+    let is_app_bundle = bundle.bundlePath().to_string().ends_with(".app");
+    if is_app_bundle && bundle.bundleIdentifier().is_some() {
+        Ok(())
+    } else {
+        Err(Error::NoAppBundle)
+    }
+}
+
+/// The notification center, or [`Error::NoAppBundle`] where the system won't give one.
+fn get_notification_center() -> Result<&'static UNUserNotificationCenter> {
+    // Asked only once: when UN throws here, its one-time setup stays locked and a second ask hangs.
+    static CENTER: OnceLock<Option<CenterHolder>> = OnceLock::new();
+    let center = CENTER.get_or_init(|| {
+        ensure_app_bundle().ok()?;
+        // SAFETY: `currentNotificationCenter` takes nothing and returns the center or nil.
+        let center: Option<Retained<UNUserNotificationCenter>> =
+            objc2::exception::catch(|| unsafe {
+                msg_send![UNUserNotificationCenter::class(), currentNotificationCenter]
+            })
+            .ok()
+            .flatten();
+        center.map(CenterHolder)
+    });
+    center
+        .as_ref()
+        .map(|center| &*center.0)
+        .ok_or(Error::NoAppBundle)
+}
+
+struct CenterHolder(Retained<UNUserNotificationCenter>);
+// SAFETY: the notification center may be used from any thread.
+unsafe impl Send for CenterHolder {}
+unsafe impl Sync for CenterHolder {}
+
+/// The app's `UIApplication`, or `None` before `UIApplicationMain` made it.
+#[cfg(target_os = "ios")]
+fn get_shared_application() -> Option<Retained<objc2_ui_kit::UIApplication>> {
+    // SAFETY: `sharedApplication` takes nothing and returns the app or nil.
+    unsafe { msg_send![objc2_ui_kit::UIApplication::class(), sharedApplication] }
+}
+
+/// The content for `options`. A quiet one makes no sound and doesn't light up the screen.
+fn build_content(
+    center: &UNUserNotificationCenter,
+    options: &NotificationOptions,
+    is_quiet: bool,
+    fingerprint: Option<u64>,
+) -> Retained<UNMutableNotificationContent> {
+    let content = UNMutableNotificationContent::new();
+    if let Some(title) = options.display_title() {
+        content.setTitle(&NSString::from_str(title));
+    }
+    if let Some(subtitle) = options.display_subtitle() {
+        content.setSubtitle(&NSString::from_str(subtitle));
+    }
+    if let Some(body) = options.display_body() {
+        content.setBody(&NSString::from_str(body));
+    }
+    if let Some(count) = options.badge_count {
+        content.setBadge(Some(&NSNumber::new_u32(count)));
+    }
+    // An explicit group wins; otherwise a conversation groups its notifications.
+    let thread_id = options.group.as_deref().or_else(|| {
+        options
+            .conversation
+            .as_ref()
+            .map(|conversation| conversation.id.as_str())
+    });
+    if let Some(thread_id) = thread_id {
+        content.setThreadIdentifier(&NSString::from_str(thread_id));
+    }
+    // Critical alerts need the critical sound variants to play during DND.
+    let sound = match (
+        options.sound.as_ref().unwrap_or(&Sound::Default),
+        options.bypass_dnd,
+    ) {
+        // A nil sound means silence.
+        (Sound::Silent, _) => None,
+        (Sound::Default, false) => Some(UNNotificationSound::defaultSound()),
+        (Sound::Default, true) => Some(UNNotificationSound::defaultCriticalSound()),
+        (Sound::Named(name), false) => {
+            Some(UNNotificationSound::soundNamed(&NSString::from_str(name)))
+        }
+        (Sound::Named(name), true) => Some(UNNotificationSound::criticalSoundNamed(
+            &NSString::from_str(name),
+        )),
+    };
+    if let Some(sound) = sound.filter(|_| !is_quiet) {
+        content.setSound(Some(&sound));
+    }
+    // bypass_dnd = a critical alert, which punches through DND/Focus. Without
+    // the critical-alerts entitlement the OS silently downgrades it, which is fine.
+    let level = if is_quiet {
+        Some(UNNotificationInterruptionLevel::Passive)
+    } else if options.bypass_dnd {
+        Some(UNNotificationInterruptionLevel::Critical)
+    } else {
+        options.urgency.map(|urgency| match urgency {
+            Urgency::Low => UNNotificationInterruptionLevel::Passive,
+            Urgency::Normal | Urgency::High => UNNotificationInterruptionLevel::Active,
+            Urgency::Critical => UNNotificationInterruptionLevel::TimeSensitive,
+        })
+    };
+    // interruptionLevel only exists on iOS 15+/macOS 12+; calling it on older systems would crash.
+    if let Some(level) = level.filter(|_| content.respondsToSelector(sel!(setInterruptionLevel:))) {
+        content.setInterruptionLevel(level);
+    }
+    // relevanceScore is iOS 15+/macOS 12+ too.
+    let is_urgent = matches!(options.urgency, Some(Urgency::High | Urgency::Critical));
+    if is_urgent && content.respondsToSelector(sel!(setRelevanceScore:)) {
+        content.setRelevanceScore(1.0);
+    }
+    // userInfo holds the metadata as a flat [k1, v1, ...] array, keeping order and duplicate keys
+    // like the other backends, plus the passive flag and the fingerprint.
+    let mut keys = Vec::new();
+    let mut values: Vec<Retained<NSObject>> = Vec::new();
+    if !options.metadata.is_empty() {
+        let flat: Vec<Retained<NSString>> = options
+            .metadata
+            .iter()
+            .flat_map(|(key, value)| [NSString::from_str(key), NSString::from_str(value)])
+            .collect();
+        keys.push(ns_string!(METADATA_KEY));
+        values.push(Retained::into_super(NSArray::from_retained_slice(&flat)));
+    }
+    if level == Some(UNNotificationInterruptionLevel::Passive) {
+        keys.push(ns_string!(PASSIVE_KEY));
+        values.push(Retained::into_super(Retained::into_super(
+            NSNumber::new_bool(true),
+        )));
+    }
+    if let Some(fingerprint) = fingerprint {
+        keys.push(ns_string!(FINGERPRINT_KEY));
+        values.push(Retained::into_super(NSString::from_str(
+            &split::encode_fingerprint(fingerprint),
+        )));
+    }
+    let user_info = NSDictionary::from_retained_objects(&keys, &values);
+    // All plist-safe types (strings, an array of them, and a number), which is what userInfo wants.
+    unsafe { content.setUserInfo(&Retained::cast_unchecked(user_info)) };
+    // progress, timestamp, persistent and lock_screen_visibility have no
+    // UNNotification equivalent, so they're ignored here.
+    if let Some(category_id) = categories::get_category_id(center, &options.actions) {
+        content.setCategoryIdentifier(&NSString::from_str(&category_id));
+    }
+    content
+}
+
+/// Reads back the metadata pairs that [`build_content`] stored in userInfo.
+fn get_metadata(content: &UNNotificationContent) -> Vec<(String, String)> {
+    let Some(value) = content
+        .userInfo()
+        .objectForKey(&NSString::from_str(METADATA_KEY))
+    else {
+        return Vec::new();
+    };
+    let Some(flat) = value.downcast_ref::<NSArray>() else {
+        return Vec::new();
+    };
+    let mut strings = flat
+        .iter()
+        .filter_map(|item| item.downcast::<NSString>().ok())
+        .map(|string| string.to_string());
+    let mut pairs = Vec::new();
+    while let (Some(key), Some(value)) = (strings.next(), strings.next()) {
+        pairs.push((key, value));
+    }
+    pairs
+}
+
+// The system MOVES the attached file into its own store (only bundle-internal
+// files get copied), so hand it a throwaway copy and keep the caller's file intact.
+// An image UN won't take is left out, so the notification still shows.
+fn attach_image(content: &UNMutableNotificationContent, image: &Path) -> Result<Option<PathBuf>> {
+    // UN infers the type from the extension, so if the image's own isn't one it knows,
+    // the copy gets the one its first bytes call for.
+    let extension = image.extension().and_then(|extension| extension.to_str());
+    let is_known_extension = extension.is_some_and(|extension| {
+        ["png", "jpg", "jpeg", "gif", "heic"]
+            .iter()
+            .any(|known| extension.eq_ignore_ascii_case(known))
+    });
+    let extension = if is_known_extension {
+        extension
+    } else {
+        read_image_extension(image).or(extension)
+    };
+    static COUNTER: AtomicU32 = AtomicU32::new(0);
+    let count = COUNTER.fetch_add(1, Ordering::Relaxed);
+    let mut name = format!("robius-notification-{}-{count}", std::process::id());
+    if let Some(extension) = extension {
+        name.push('.');
+        name.push_str(extension);
+    }
+    let copy = std::env::temp_dir().join(name);
+    std::fs::copy(image, &copy)?;
+    let attachment = match NSURL::from_file_path(&copy) {
+        // An empty identifier makes the system generate one.
+        Some(url) => unsafe {
+            UNNotificationAttachment::attachmentWithIdentifier_URL_options_error(
+                ns_string!(""),
+                &url,
+                None,
+            )
+        }
+        .map_err(|error| error.localizedDescription().to_string()),
+        None => Err("its copy has no file URL".to_owned()),
+    };
+    match attachment {
+        Ok(attachment) => {
+            content.setAttachments(&NSArray::from_retained_slice(&[attachment]));
+            Ok(Some(copy))
+        }
+        // e.g. an unsupported file type or an over-sized image
+        Err(reason) => {
+            log_warn!(
+                "showing a notification without its image, which the OS won't attach: {reason}"
+            );
+            let _ = std::fs::remove_file(&copy);
+            Ok(None)
+        }
+    }
+}
+
+/// Hands `call` a completion block, then waits for what `answer` makes of the block's argument.
+///
+/// `None` if the OS lets go of the block without calling it.
+fn wait_for_answer<A: EncodeArgument, T: Send + 'static>(
+    call: impl FnOnce(&DynBlock<dyn Fn(A)>),
+    answer: impl Fn(A) -> T + Send + 'static,
+) -> Option<T> {
+    let (sender, receiver) = mpsc::channel();
+    let block = RcBlock::new(move |argument: A| {
+        let _ = sender.send(answer(argument));
+    });
+    call(&block);
+    // Only the OS's copy of the block may keep the channel open.
+    drop(block);
+    receiver.recv().ok()
+}
+
+/// Waits until UN has sent the server every call made before this one.
+// UN sends calls in order and answers this query only after sending it.
+fn wait_until_sent(center: &UNUserNotificationCenter) {
+    wait_for_answer(
+        |block| center.getNotificationSettingsWithCompletionHandler(block),
+        |_: NonNull<UNNotificationSettings>| {},
+    );
+}
+
+/// The ids of a delivered or pending request and of its category.
+struct RequestIds {
+    id: String,
+    category_id: String,
+    /// The fingerprint a message notification was posted with.
+    fingerprint: Option<u64>,
+}
+
+impl RequestIds {
+    fn of(request: &UNNotificationRequest) -> Self {
+        let content = request.content();
+        let fingerprint = content
+            .userInfo()
+            .objectForKey(ns_string!(FINGERPRINT_KEY))
+            .and_then(|value| {
+                split::decode_fingerprint(&value.downcast_ref::<NSString>()?.to_string())
+            });
+        Self {
+            id: request.identifier().to_string(),
+            category_id: content.categoryIdentifier().to_string(),
+            fingerprint,
+        }
+    }
+}
+
+/// Waits for the app's delivered notifications, or `None` if UN never answers.
+fn get_delivered_requests(center: &UNUserNotificationCenter) -> Option<Vec<RequestIds>> {
+    wait_for_answer(
+        |block| center.getDeliveredNotificationsWithCompletionHandler(block),
+        |notifications: NonNull<NSArray<UNNotification>>| {
+            let notifications = unsafe { notifications.as_ref() };
+            notifications
+                .iter()
+                .map(|notification| RequestIds::of(&notification.request()))
+                .collect()
+        },
+    )
+}
+
+/// Waits for the app's scheduled notifications, or `None` if UN never answers.
+fn get_pending_requests(center: &UNUserNotificationCenter) -> Option<Vec<RequestIds>> {
+    wait_for_answer(
+        |block| center.getPendingNotificationRequestsWithCompletionHandler(block),
+        |requests: NonNull<NSArray<UNNotificationRequest>>| {
+            let requests = unsafe { requests.as_ref() };
+            requests
+                .iter()
+                .map(|request| RequestIds::of(&request))
+                .collect()
+        },
+    )
+}
+
+/// What UN has for notification `id`, delivered or pending: itself and its messages' notifications.
+fn list_notifications_of(
+    center: &UNUserNotificationCenter,
+    id: &str,
+) -> Result<Vec<split::Listed>> {
+    // Pending goes first, so a request that fires in between still shows up in one of them.
+    let pending = get_pending_requests(center).ok_or_else(build_never_answered_error)?;
+    let delivered = get_delivered_requests(center).ok_or_else(build_never_answered_error)?;
+    let requests = pending
+        .into_iter()
+        .map(|request| (request, false))
+        .chain(delivered.into_iter().map(|request| (request, true)));
+    Ok(requests
+        .filter(|(request, _)| {
+            request.id == id || split::is_message_notification_of(&request.id, id)
+        })
+        .map(|(request, is_delivered)| split::Listed {
+            id: request.id,
+            is_delivered,
+            fingerprint: request.fingerprint,
+        })
+        .collect())
+}
+
+/// Removes the delivered and pending notifications with these ids.
+fn remove_requests(
+    center: &UNUserNotificationCenter,
+    ids: impl IntoIterator<Item = impl AsRef<str>>,
+) {
+    let ids = build_id_list(ids);
+    center.removePendingNotificationRequestsWithIdentifiers(&ids);
+    center.removeDeliveredNotificationsWithIdentifiers(&ids);
+}
+
+/// Removes the message notifications in `listed` that belong to notification `id`.
+fn remove_message_notifications(
+    center: &UNUserNotificationCenter,
+    id: &str,
+    listed: &[split::Listed],
+) {
+    let children: Vec<&str> = listed
+        .iter()
+        .filter(|listed| split::is_message_notification_of(&listed.id, id))
+        .map(|listed| listed.id.as_str())
+        .collect();
+    if !children.is_empty() {
+        remove_requests(center, children);
+    }
+}
+
+fn build_id_list(ids: impl IntoIterator<Item = impl AsRef<str>>) -> Retained<NSArray<NSString>> {
+    let ids: Vec<Retained<NSString>> = ids
+        .into_iter()
+        .map(|id| NSString::from_str(id.as_ref()))
+        .collect();
+    NSArray::from_retained_slice(&ids)
+}
+
+/// The OS's answer as a result: UN's "not allowed" is the user's choice, anything else a failure.
+fn check_error(error: *mut NSError, what: &str) -> Result<()> {
+    let Some(error) = (unsafe { error.as_ref() }) else {
+        return Ok(());
+    };
+    let is_un_error = unsafe { UNErrorDomain }.is_some_and(|domain| *error.domain() == *domain);
+    if is_un_error && UNErrorCode(error.code()) == UNErrorCode::NotificationsNotAllowed {
+        return Err(Error::PermissionDenied);
+    }
+    Err(Error::Platform(format!(
+        "{what} failed: {}",
+        error.localizedDescription()
+    )))
+}
+
+pub(crate) fn remove_conversation(conversation_id: &str) -> Result<()> {
+    delete_donations(Some(conversation_id))
+}
+
+pub(crate) fn remove_all_conversations() -> Result<()> {
+    delete_donations(None)
+}
+
+#[cfg(feature = "apple-communication")]
+fn delete_donations(conversation_id: Option<&str>) -> Result<()> {
+    autoreleasepool(|_| communication::delete_donations(conversation_id))
+}
+
+// Only the `apple-communication` feature donates anything.
+#[cfg(not(feature = "apple-communication"))]
+fn delete_donations(_conversation_id: Option<&str>) -> Result<()> {
+    Ok(())
+}
+
+// There's no status line here, so the notice tells the user how the reply is going.
+pub(crate) fn update_after_reply(id: &str, update: ReplyUpdateOptions) -> Result<()> {
+    let shown = update.notice.as_ref().map_or(Ok(()), show);
+    let is_replaced = update.notice.is_some_and(|notice| notice.id == id);
+    let removed = if update.is_sent && !is_replaced {
+        autoreleasepool(|_| {
+            let center = get_notification_center()?;
+            let listed = list_notifications_of(center, id);
+            let children: Vec<&str> = listed
+                .iter()
+                .flatten()
+                .filter(|listed| listed.is_delivered && listed.id != id)
+                .map(|listed| listed.id.as_str())
+                .collect();
+            let ids = iter::once(id).chain(children.iter().copied());
+            center.removeDeliveredNotificationsWithIdentifiers(&build_id_list(ids));
+            // We forget just the ones we remove, so a message the user dismissed stays gone.
+            for child in children {
+                split::remove_tracked(child);
+            }
+            wait_until_sent(center);
+            listed.map(drop)
+        })
+    } else {
+        Ok(())
+    };
+    shown.and(removed)
+}
+
+#[cfg(target_os = "ios")]
+pub(crate) fn set_has_pending_work(has_pending_work: bool) -> Result<()> {
+    autoreleasepool(|_| pending_work::set_has_pending_work(has_pending_work))
+}
+
+// A background launch's idle check is all that pending work changes here.
+#[cfg(not(target_os = "ios"))]
+pub(crate) fn set_has_pending_work(_has_pending_work: bool) -> Result<()> {
+    Ok(())
+}
+
+pub(crate) fn unregister_app(_identity: &AppIdentity) -> Result<()> {
+    Ok(())
+}
+
+pub(crate) fn pause_activations(_reason: Pause) {}
+
+pub(crate) fn resume_activations() {}
+
+pub(crate) fn close_activations_if(is_idle: impl FnOnce() -> bool) -> bool {
+    is_idle()
+}
+
+// Jobs wait for what UN must have before a hold ends, and a hold ends on the main queue, behind
+// any work they queued there.
+pub(crate) fn run_after_os_effects(then: Box<dyn FnOnce() + Send>) {
+    then();
+}
+
+pub(crate) fn check_available() -> Result<()> {
+    Ok(())
+}
+
+pub(crate) fn wake_at(_deadline: SystemTime) -> Result<()> {
+    Ok(())
+}
+
+pub(crate) fn cancel_wake() {}
+
+#[cfg(test)]
+mod tests {
+    // A `cargo test` binary isn't a .app bundle, so the guard must say no, since touching
+    // UNUserNotificationCenter here would throw an ObjC exception and kill the process.
+    #[test]
+    fn unpackaged_binary_has_no_app_bundle() {
+        assert!(matches!(
+            super::ensure_app_bundle(),
+            Err(crate::Error::NoAppBundle)
+        ));
+    }
+}

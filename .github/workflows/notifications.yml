@@ -1,0 +1,62 @@
+name: Notifications
+
+on:
+  # Only on main: a branch pushed to this repo would otherwise also run every
+  # job a second time through its pull request.
+  push:
+    branches: [main]
+    paths:
+      - crates/notifications/**
+      - Cargo.toml
+      - Cargo.lock
+      - .github/workflows/notifications.yml
+  pull_request:
+    paths:
+      - crates/notifications/**
+      - Cargo.toml
+      - Cargo.lock
+      - .github/workflows/notifications.yml
+
+jobs:
+  # The Android backend and its Java helper are checked by android.yml, along with every other crate.
+  native:
+    name: Notifications (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-15, macos-15-intel, windows-2022, ubuntu-latest]
+    steps:
+      - uses: actions/checkout@v5
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo clippy -p robius-notifications --all-targets -- -D warnings
+      - run: cargo clippy -p robius-notifications --all-targets --all-features -- -D warnings
+      - run: cargo test -p robius-notifications --all-features
+      - name: Compile the iOS backend
+        if: matrix.os == 'macos-15'
+        run: |
+          rustup target add aarch64-apple-ios aarch64-apple-ios-sim
+          cargo clippy -p robius-notifications --all-features --target aarch64-apple-ios -- -D warnings
+          cargo clippy -p robius-notifications --all-features --target aarch64-apple-ios-sim -- -D warnings
+      - name: Compile for platforms without notifications
+        if: runner.os == 'Linux'
+        run: |
+          rustup target add wasm32-unknown-unknown aarch64-unknown-linux-ohos
+          cargo clippy -p robius-notifications --target wasm32-unknown-unknown -- -D warnings
+          cargo clippy -p robius-notifications --target aarch64-unknown-linux-ohos -- -D warnings
+
+  msrv:
+    name: MSRV (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-15, windows-2022, ubuntu-latest]
+    steps:
+      - uses: actions/checkout@v5
+      - uses: dtolnay/rust-toolchain@1.77
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo check -p robius-notifications --locked --all-features

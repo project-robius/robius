@@ -1,0 +1,639 @@
+# robius-notifications
+
+`robius-notifications` shows system notifications from an app and handles the
+user's interactions with them: tapping/clicking a notification itself,
+pressing one of its action buttons, typing a quick reply, dismissing it, etc.
+It works the same way on Android, iOS, macOS, Windows and Linux,
+and always keeps working even when the OS has to start the app just to deliver
+a response to a notification interaction.
+
+```rust,no_run
+use robius_notifications::{
+    Action, AppIdentity, Delivery, Interaction, InteractionKind, Launch, Notification,
+    PermissionOptions,
+};
+
+// Once per process, before any window (Makepad: in `AppMain::init_process`).
+let identity = AppIdentity::new("org.example.App", "Example");
+if robius_notifications::register_app(identity)? == Launch::Exit {
+    std::process::exit(0);
+}
+robius_notifications::set_interaction_handler(|interaction: Interaction, completion| {
+    match interaction.kind {
+        // Work that needs no UI happens here, and `completion` drops once it's done.
+        InteractionKind::Reply { text, .. } => {
+            std::thread::spawn(move || {
+                println!("sending {text}");
+                drop(completion);
+            });
+            Delivery::Handled
+        }
+        // Everything else waits for the UI.
+        _ => Delivery::DeferToUi(interaction),
+    }
+})?;
+
+// Once the UI exists. Dropping the guard removes this handler again.
+let _guard = robius_notifications::set_ui_interaction_handler(|interaction| {
+    println!("open the conversation of notification {:?}", interaction.notification_id);
+})?;
+
+robius_notifications::request_permission(PermissionOptions::new(), |allowed| {
+    if !matches!(allowed, Ok(true)) {
+        return;
+    }
+    let shown = Notification::new()
+        .set_id("new-message")
+        .set_title("New message")
+        .set_body("Hello from Robius!")
+        .add_action(Action::button("mark-read", "Mark as read"))
+        .add_action(Action::reply("reply", "Reply").set_placeholder("Type a reply…"))
+        .add_metadata("conversation", "robius")
+        .show();
+    if let Err(e) = shown {
+        eprintln!("{e}");
+    }
+})?;
+# Ok::<(), robius_notifications::Error>(())
+```
+
+The metadata you attach with `add_metadata` comes back with every interaction,
+so you can route it (e.g. which conversation to open) without keeping your own
+bookkeeping. Only a tap on a Windows conversation header carries none (see
+Message layout below).
+
+## Platform behavior
+
+- **Android** posts through `NotificationManager` with notification channels.
+  Buttons and quick replies go to the UI toolkit's manifest receiver, so a
+  reply typed after the app's process died still arrives, while taps and
+  foreground ones go through its non-exported router activity. The minimum
+  API level is 26 (Android 8.0).
+- **iOS and macOS** use `UNUserNotificationCenter`, with buttons and quick
+  replies through notification categories. Interactions also arrive when they
+  launched the app.
+- **Windows** uses WinRT toasts with a COM activator, so a click reaches the
+  app even after it exited: Windows starts it again, and `register_app` returns
+  `Launch::Notification`.
+- **Linux** uses the `org.freedesktop.Notifications` D-Bus service, on X11 and
+  Wayland alike. Interactions arrive while the app runs.
+
+`show()` returning `Ok` means the notification was valid and handed on, not
+that it was displayed: the OS may still hold it back (Do Not Disturb, a missing
+permission, and so on). `show_then` reports the OS's answer.
+
+## Terminology
+
+Notification APIs use overlapping words for different things, so here's how
+this crate's names map onto each platform's:
+
+| This crate | What it is | Native name |
+| ---------- | ---------- | ----------- |
+| `NotificationChannel` / `set_channel` | a kind of notification users can tune | Android "notification channel", shown to users as a notification **"category"** |
+| `NotificationChannel::set_group` | a titled **section of categories** in the system settings (e.g. one per account) | Android "notification channel group" |
+| `Notification::set_group` | visual stacking of related notifications | iOS/macOS "thread identifier", Android "notification group" |
+| `Conversation` / `set_conversation` | an ongoing chat with a person or a group | Android "conversation", the conversation id in Apple's communication notifications |
+| `Urgency` | how strongly a notification interrupts | Android channel "importance", Apple "interruption level", Linux "urgency" hint |
+
+One caution: iOS's `UNNotificationCategory` is *not* the "category" above. It's
+Apple's action-set descriptor, which this crate manages when you `add_action`;
+it never appears in this API.
+
+## Conversations
+
+Give a notification a `Conversation` and its messages, oldest first:
+
+```rust,no_run
+use std::time::SystemTime;
+use robius_notifications::{Conversation, Message, Notification, Person};
+
+let riley = Person::new("@riley:example.org", "Riley");
+Notification::new()
+    .set_id("room-42")
+    .set_conversation(Conversation::new("room-42", "Team chat").set_group_conversation(true))
+    .add_message(Message::new(riley.clone(), "Are we still on?", SystemTime::now()))
+    .add_message(Message::new(riley, "See you at 10", SystemTime::now()))
+    .show()?;
+# Ok::<(), robius_notifications::Error>(())
+```
+
+- Messages need a conversation. With at least one, the crate builds the title,
+  subtitle, body and the conversation's label from the conversation's name and
+  the newest message, and ignores `set_title`, `set_subtitle` and `set_body`,
+  so the conversation always shows.
+- `set_timestamp` defaults to the newest message's time.
+- Each notification keeps the newest `MAX_CONVERSATION_MESSAGES` (25)
+  messages, and the crate keeps no history of its own: show the messages you
+  want every time.
+- A conversation without messages shows the title and body, and still carries
+  the conversation's identity (Android's shortcut, Apple's thread).
+- Avatars (`Conversation::set_icon`, `Person::set_icon`) that can't be read are
+  left out, while an unreadable `set_image` file fails the show with
+  `Error::Io`.
+- `remove_conversation` removes what the OS keeps about a conversation (Android
+  shortcuts and per-conversation channels, Apple donations). Call it when the
+  user leaves the conversation, not when they read it, and
+  `remove_all_conversations` at logout.
+
+How a conversation looks on each platform:
+
+| | Group chat | One-to-one chat |
+| - | ---------- | --------------- |
+| Android | MessagingStyle with the conversation's title, one person per sender | MessagingStyle |
+| iOS, macOS | title = sender, subtitle = conversation name; communication rendering with the `apple-communication` feature | title = sender |
+| Windows | title = sender, the conversation name as attribution, its icon as the logo | title = sender, the conversation's or sender's icon as the logo |
+| Linux | summary = conversation name, body = "Sender: text" | summary = sender |
+
+### Message layout
+
+Messaging apps on iOS, macOS and Windows show each message as its own
+notification, stacked by conversation. `MessageLayout::Native` does the same
+there, and shows one notification elsewhere, like the default
+`MessageLayout::Combined`. Every message needs an id then, and each one can
+carry metadata of its own:
+
+```rust,no_run
+use std::time::SystemTime;
+use robius_notifications::{Conversation, Message, MessageLayout, Notification, Person};
+
+let riley = Person::new("@riley:example.org", "Riley");
+Notification::new()
+    .set_id("room-42")
+    .set_conversation(Conversation::new("room-42", "Team chat").set_group_conversation(true))
+    .set_message_layout(MessageLayout::Native)
+    .add_metadata("room", "room-42")
+    .add_message(
+        Message::new(riley.clone(), "Are we still on?", SystemTime::now())
+            .set_id("$event-1")
+            .add_metadata("event", "$event-1"),
+    )
+    .add_message(
+        Message::new(riley, "See you at 10", SystemTime::now())
+            .set_id("$event-2")
+            .add_metadata("event", "$event-2"),
+    )
+    .show()?;
+# Ok::<(), robius_notifications::Error>(())
+```
+
+- A message's metadata goes on top of the notification's, replacing its pairs
+  with the same keys. A message's own notification carries its message's, and
+  one that combines messages carries its newest message's, in either layout.
+- Interactions with a message's notification report the conversation
+  notification's id (`room-42` above), with that message's metadata, and a tap
+  on the conversation's header on Windows reports that id with no metadata.
+  `get_active_notification_ids` reports that id once, and `cancel` and
+  `update_after_reply` take it for all of the messages.
+- As with one notification, show every message you want shown each time. The
+  crate removes the notifications of messages that are gone, updates the ones
+  that changed without alerting, and posts the new ones, of which only the
+  newest alerts. One the user dismissed stays gone while the app runs.
+- `set_only_alert_once` and `set_replace_only` go by the whole conversation:
+  the newest new message doesn't alert if any of its notifications was showing,
+  and nothing shows once none of them is showing or queued.
+- Each message's notification takes its message's time, which Windows shows,
+  and otherwise the notification's options, its image included. iOS and macOS
+  show when it was posted or last updated instead, and posting or updating an
+  older message's notification updates the newer ones too, so the newest stays
+  on top. It never reports a dismissal and never has a progress bar.
+- Scheduled notifications stay combined, and so does everything before iOS 15
+  and macOS 12, which can't post an older message without a banner. A combined
+  show of an id replaces its message notifications, and a scheduled one takes
+  them down right away, not when it shows.
+- Windows stacks a conversation's toasts under a header with its name, and
+  keeps about 20 toasts per app, so a busy conversation can push out other
+  conversations' toasts.
+
+## Quiet updates
+
+Re-posting a notification the user already heard about shouldn't alert again,
+and a quiet update shouldn't bring back one the user dismissed:
+
+- `set_only_alert_once(true)` alerts only if nothing with this id is showing.
+- `set_replace_only(true)` shows it only if a notification with this id is
+  still showing or queued, and otherwise shows nothing. It needs an id set with
+  `set_id`. A scheduled one checks when it's due on Android and Linux, but when
+  `show` is called on Apple and Windows.
+
+## Progress, scheduling, and other modes
+
+Every option below is safe to use anywhere: it maps to the native feature where
+one exists, and does nothing where the platform has no such concept.
+
+```rust,no_run
+use std::time::{Duration, SystemTime};
+use robius_notifications::{Notification, Progress};
+
+// A download notification with a progress bar...
+let id = Notification::new()
+    .set_title("Downloading report.pdf")
+    .set_progress(Progress::Determinate { current: 0, total: 100 })
+    .show()?;
+// ...moved quietly in place as bytes arrive...
+robius_notifications::update_progress(&id, Progress::Determinate { current: 30, total: 100 })?;
+// ...and shown again without the bar once it's done.
+Notification::new()
+    .set_id(&id)
+    .set_title("Downloaded report.pdf")
+    .show()?;
+
+// A reminder shown 5 minutes from now:
+Notification::new()
+    .set_title("Meeting in 5 minutes")
+    .set_scheduled_time(SystemTime::now() + Duration::from_secs(300))
+    .show()?;
+# Ok::<(), robius_notifications::Error>(())
+```
+
+- **Progress** (`set_progress`, `update_progress`): real progress bars on
+  Android and Windows, updated without alerting again. Linux daemons that
+  support the `value` hint show the percentage; Apple has no progress UI.
+  An update for a notification that isn't showing (or isn't due yet) is
+  dropped. One for an id that has no progress bar, or was cancelled or closed
+  since, returns `Error::InvalidNotification`, where the crate hears of the
+  close: on Android and Linux, and on Windows for a dismissal while the app
+  runs. Once the work is done, cancel the notification or show it again
+  without progress, which frees what the crate keeps for its updates.
+- **Scheduling** (`set_scheduled_time`): Apple and Windows schedule with the OS,
+  so the notification shows even after the app exited. Android and Linux use
+  the crate's own scheduler, which dies with the process. Past times show at
+  once, and `cancel` also cancels a pending showing. Failures at the scheduled
+  time are logged (with the `log` feature) and dropped.
+- **Timeouts** (`set_timeout`): the notification is removed after that long on
+  Android, Windows and most Linux daemons (GNOME ignores it).
+- **Persistent** (`set_persistent`): Android "ongoing", a Windows reminder (which
+  Windows honors only with a button), Linux "resident"; Apple has none.
+- **Lock screen** (`set_lock_screen_visibility`): Android only; elsewhere the OS
+  decides.
+- **Do Not Disturb** (`set_bypass_do_not_disturb`): Apple critical alerts (with
+  `PermissionOptions::set_critical_alerts` and the entitlement) and Android
+  channels that bypass it (with the user's grant).
+- **Active notifications** (`get_active_notification_ids`): which of the
+  app's notifications are still showing, counting the shows and cancels made
+  before the call.
+- **Group summaries**: Android only stacks `set_group` notifications under a
+  summary, so the crate posts and removes one itself.
+
+## Handling interactions
+
+Set both handlers once:
+
+- `set_interaction_handler` at process start, before any UI (Makepad:
+  `AppMain::init_process`; on iOS it must run before launch finishes). It gets
+  every interaction together with a `Completion`, and returns
+  `Delivery::Handled` or `Delivery::DeferToUi` for the ones that need the UI.
+- `set_ui_interaction_handler` whenever a UI exists. It gets what the first
+  handler deferred, including what came before the UI did, and everything when
+  there's no first handler. Dropping its guard makes interactions queue again,
+  e.g. while an Android process has no UI.
+
+Interactions that come before a handler is set wait for one, in order, and are
+kept until one is set. So an app that shows notifications sets a handler at
+process start, even one that ignores everything. Setting the first handler
+installs the OS listeners.
+
+`OpenConversation` comes from a system surface that can outlive the
+conversation, like an Android launcher shortcut, so treat it as "open this
+conversation if it still exists".
+
+`Completion` holds whatever the OS gives the app to finish one interaction (an
+iOS background task and completion block, Android's keep-alive or job). Keep it
+until the work is done, e.g. until a quick reply was sent, then drop it.
+Dropping it lets the OS go only after every crate call made before the drop
+has reached the OS, so a final status update is never lost to a frozen
+process. If the OS might take the time back first,
+`Completion::set_unfinished_notice` sets what to show then, and
+`clear_unfinished_notice` takes it back once it no longer applies:
+
+| Platform | When the OS takes the time back |
+| -------- | ------------------------------- |
+| iOS | the notice shows about 10 s after iOS suspends or ends the app |
+| Android | the notice's first line becomes the status line of the notification the interaction came from, or the notice shows by itself |
+| macOS, Windows, Linux | never shown: nothing expires while a desktop app runs |
+
+The notice needs an id set with `set_id`, so the app can cancel it once it has
+shown.
+
+After a quick reply, call `update_after_reply` (or show or cancel that id) once
+there's news, since Android keeps the reply spinner going until the
+notification changes. Android puts the reply on the notification ("You: …")
+and shows `status` as its status line; the other platforms show `notice` as its
+own notification and remove the notification once `is_sent`.
+
+A quick reply the platform can't take text for (a Linux daemon without inline
+replies) arrives as `Activated`, so the app opens the conversation instead.
+
+## Threads and blocking
+
+- Both handlers and every callback run on the crate's callback thread
+  (`robius-notifications-callbacks`), one at a time, never on the caller's
+  thread or an OS thread. A panic in one doesn't stop the next. Long work
+  belongs on the app's own threads, together with its `Completion`.
+- OS calls run on the crate's OS thread (`robius-notifications-os`), in the
+  order the app made them, also across threads: one task's calls across
+  awaits, or a UI action handled after a task's message.
+- No call waits on the OS, except `register_app` (Windows' single-instance
+  election, bounded), `unregister_app` (for uninstallers) and `on_app_exit`
+  (at most 2 seconds). Everything else checks its arguments and returns.
+- Dropping a `UiHandlerGuard` waits for a UI handler call in progress, so no
+  interaction lands in a UI that's going away.
+- `Ok` means the call was valid and its work is queued. The OS's answer goes to
+  the call's callback (`show_then`, `request_permission`,
+  `get_notification_settings`, `get_active_notification_ids`) or, for calls
+  without one, to the log with the `log` feature.
+
+## Bringing your window forward
+
+When a tap should bring your window forward, do it in the same turn the
+interaction reaches your UI, before any other work:
+
+- **Linux**: pass `Interaction::activation_token` to your toolkit's window
+  activation (Makepad: `WindowRef::activate`). The desktop accepts a token
+  once, and only for a short while.
+- **Windows**: raise your window from the interaction. The click gives your
+  process the right to come forward, and a second launch hands that right on.
+- **Apple and Android** bring the app forward themselves for body taps and for
+  actions with `set_foreground(true)`, though a macOS launch for one starts
+  without a window (see below).
+
+## Background launches
+
+Some interactions start the app without showing it: a Windows click on a toast
+of an app that isn't running (one that calls `register_app`), or a macOS button
+or reply, even a foreground one. The process should then do its work without a
+window and end once nothing is left to do:
+
+- `get_launch()` (and `register_app`'s result) says `Launch::Notification` for
+  such a process. On macOS it can turn from `Normal` to `Notification` once
+  launch finishes, going by the notification response macOS hands the launch;
+  a launch that comes without one starts normally, with its window.
+- `set_idle_handler` runs its callback when such a process has nothing left to
+  do: no live `Completion`, nothing in a handler or waiting for the UI, no
+  pending work, and at least one interaction came (or 60 s passed). End the
+  process there; the crate has already done what `on_app_exit` does. It never
+  runs once a UI handler was set.
+- `set_has_pending_work(true)` tells the OS the app has notification work it
+  couldn't finish (e.g. a reply without a network). Android runs a job for it
+  that survives reboots, iOS a background task where the app's Info.plist
+  permits it, and a desktop background launch stays alive. On Android and iOS,
+  the OS then starts the app again with `InteractionKind::ResumeWork`.
+
+A UI toolkit must not open a window in such a launch until the app asks for
+one (Makepad does this on Windows and macOS).
+
+Call `on_app_exit()` last as the app exits. It hands new clicks to the next
+launch on Windows and removes this run's notifications on Linux, since nothing
+could click them after the exit. On Windows, dropping the UI handler's guard
+already hands new clicks to the next launch, so a click during the rest of the
+shutdown starts a fresh process instead of getting lost. On macOS and Linux, a
+click that comes during the shutdown is lost.
+
+## App identity
+
+`register_app` comes first, once, before any window, on the thread that will
+create the windows:
+
+```rust,no_run
+use robius_notifications::{AppIdentity, Launch};
+
+const STATUS_ICON: &[u8] = b"\x89PNG\r\n\x1a\n..."; // e.g. include_bytes!("status_icon.png")
+
+let identity = AppIdentity::new("org.example.App", "Example")
+    .set_status_icon(STATUS_ICON)
+    .set_single_instance(true);
+if robius_notifications::register_app(identity)? == Launch::Exit {
+    std::process::exit(0);
+}
+# Ok::<(), robius_notifications::Error>(())
+```
+
+- The id names the app where the OS has no package or bundle id: the Windows
+  AppUserModelID and the Linux desktop entry (the id of your installed
+  `.desktop` file without the suffix, e.g. `org.example.App`; an entry named
+  after your executable is found too). It's at most 128 characters, with no
+  whitespace or backslash, and isn't only dots.
+- The status icon is Android's status bar icon: a white mark on a transparent
+  background, as a 96 x 96 PNG (24 dp at the densest screens). Only its alpha
+  channel is drawn.
+- `set_single_instance(true)` makes a later launch hand off to the running one
+  (Windows), which gets `Activated` with an empty id; the later launch gets
+  `Launch::Exit`. If the running one neither takes the hand-off nor exits
+  within 30 s, the later launch starts normally beside it and takes over clicks
+  once it exits.
+- On Windows the crate also takes the app's icon from the executable.
+
+Command-line parsers must tolerate the arguments the OS and uninstallers add:
+`-ToastActivated` and `-Embedding` (or `/Embedding`) on Windows, and
+`--unregister-notifications`.
+
+## Uninstalling
+
+An uninstaller runs the app with `--unregister-notifications` before removing
+it. `register_app` then removes what it stored in the OS and this app's
+notifications, and returns `Launch::Exit`. Only Windows has anything to remove;
+elsewhere the flag just returns `Launch::Exit`. The crate declares this step in
+its `[package.metadata.uninstaller]` Cargo metadata, but packagers don't run it
+on their own, so add it to your uninstaller before it deletes the app's files.
+With NSIS, that's `ExecWait '"$INSTDIR\app.exe" --unregister-notifications'`.
+
+## Badges
+
+`set_app_badge(count)` sets the app's badge, and 0 clears it:
+
+| Platform | Badge |
+| -------- | ----- |
+| iOS, macOS | the app icon badge |
+| Windows | a packaged app's badge; for an unpackaged one, a count on the taskbar button ("1" to "9", then "9+") |
+| Linux | the launcher entry's count, on docks that show one (KDE Plasma, Ubuntu Dock, Dash to Dock) |
+| Android | nothing: launchers count notifications themselves |
+
+## Notification preferences
+
+The OS owns notification preferences, but apps can read them back and open
+them:
+
+- `get_notification_settings(scope, ..)` reports the user's settings for the
+  app, one channel, or one conversation. Android reports real per-channel and
+  per-conversation state; iOS, macOS and Windows report the app's; Linux has no
+  per-app permission, so it reports notifications as enabled, or
+  `Error::NoService` without a notification daemon.
+- `open_notification_settings(scope)` opens the OS settings: on Android down to
+  one channel or conversation, on iOS the app's page, on macOS and Windows the
+  system's notification settings. Linux has none and returns
+  `Error::Unsupported`.
+- `PermissionOptions::set_provides_app_settings(true)` tells Apple's settings
+  UI that the app has its own notification settings screen. The user choosing
+  that link arrives as `InteractionKind::OpenSettings`.
+
+## Permission
+
+Call `request_permission` before showing notifications. Android 13 and newer
+and Apple show the system prompt once, then report the user's decision;
+`PermissionOptions::set_provisional(true)` never prompts and gets Apple's quiet
+delivery instead. Older Android versions and Windows report whether
+notifications are enabled for the app, and Linux reports `Ok(true)`, or
+`Error::NoService` without a notification daemon.
+On Android, a request made while the app has no activity at all (a process
+started for a button or a job) reports whether notifications are enabled. One
+made while the app's activity is in the background prompts when that activity
+comes back, and the callback waits until then.
+
+## Metadata budget
+
+A notification carries at most 16 metadata pairs, with no NUL in keys or
+values, and at most `MAX_PORTABLE_METADATA_LEN` (512) bytes of keys and values
+together, and so does each of its messages' metadata on top of it. Every
+platform checks this, so a notification that works on one works on all. Windows
+sets the number: it copies the metadata into the toast's arguments and each
+button's, inside a 5 KB payload, and 512 bytes always fit with an id of up to
+255 bytes, up to three buttons or quick replies whose ids are at most 32 bytes
+(an `&`, `<`, `>`, `"` or `'` counts as its XML escape), and one of Windows'
+own sounds. A message's own toast (`MessageLayout::Native`) has the
+notification's id, one separator byte and the message's id as its id, and a
+conversation header that carries no metadata, so 512 bytes fit there when the
+two ids take at most 254 bytes together. The crate trims text and shortens or
+drops that header to fit, and as a last resort drops the timestamp, the longer
+banner duration, and the send button next to a quick reply's field.
+
+## App packaging requirements
+
+Most of this crate works with no app configuration. Everything that needs some
+is listed here:
+
+| Requirement | Needed for | Where |
+| ----------- | ---------- | ----- |
+| `minSdk` 26, compile SDK (`android.jar`) 33 or newer | the whole crate on Android | Android build config |
+| `POST_NOTIFICATIONS`, `RECEIVE_BOOT_COMPLETED` and `ACCESS_NETWORK_STATE` permissions, plus the toolkit's four components | notifications on Android 13+, and interactions and retries after the process died | added by cargo-makepad from this crate's `[package.metadata.android-manifest]`; other hosts add them by hand |
+| `SCHEDULE_EXACT_ALARM` permission (optional) | scheduled notifications on time on Android 12+ | Android manifest |
+| `ACCESS_NOTIFICATION_POLICY` permission, plus the user's grant | `set_bypass_do_not_disturb` on Android | Android manifest and the user |
+| `processing` in `UIBackgroundModes`, and `<bundle id>.robius-notifications.pending-work` in `BGTaskSchedulerPermittedIdentifiers` | retrying pending work in the background on iOS | added by cargo-makepad from this crate's `[package.metadata.ios-info-plist]` |
+| `com.apple.developer.usernotifications.time-sensitive` | the full `Urgency::Critical` on Apple (downgraded without it) | Apple entitlements |
+| `com.apple.developer.usernotifications.critical-alerts` (granted by Apple) | `set_bypass_do_not_disturb` on Apple | Apple entitlements |
+| `com.apple.developer.usernotifications.communication`, plus `INSendMessageIntent` in `NSUserActivityTypes` | the `apple-communication` feature (plain rendering without them) | Apple entitlements and Info.plist |
+| Running from a bundled `.app` | the whole crate on macOS (`Error::NoAppBundle` otherwise) | macOS packaging |
+| An installed `.desktop` file | the app's name, icon and badge on Linux | Linux packaging |
+| Running the app with `--unregister-notifications` before uninstalling it | removing the app's registration, icon, picture copies and notifications on Windows | the app's uninstaller |
+
+## Android integration
+
+The crate names the components it needs as roles in its Cargo metadata:
+`intent-receiver`, `intent-activity`, `keep-alive-service` and `job-service`,
+all non-exported. The UI toolkit names the classes that fill them at runtime
+(through `robius-android-env`). Without the receiver or the router, the crate
+falls back to the app's launcher activity: everything works while the process
+runs, and a reply typed after it died opens the app instead.
+
+- Every notification belongs to a channel. Without `set_channel`, each urgency
+  gets its own default channel: "Quiet notifications", "Notifications",
+  "Important notifications" and "Urgent notifications" (in English), and
+  notifications asking to bypass Do Not Disturb get their own, like
+  "Notifications that override Do Not Disturb". Android applies a channel's
+  importance only when it's created; after that, only the user can change it.
+- `Sound::Silent` silences just that notification, in its usual channel.
+- `set_bypass_do_not_disturb` applies to the whole channel, from Android 9 on
+  and only once the user gives the app Do Not Disturb access, until the user
+  edits that channel.
+- Conversations publish a long-lived launcher shortcut each, and a conversation
+  the user customized posts in its own channel.
+- A quick reply leaves the notification in place: call `update_after_reply`.
+  The reply then shows as the user's own message, labelled "You" (in English).
+- Every interaction intent carries a secret that only the app knows, so
+  another app can't fake a tap, button or reply. That matters below Android
+  13, where the receiver the crate registers at runtime is visible to other
+  apps.
+- In fallback mode, taps, quick replies and conversation shortcuts reach a
+  running activity only if it calls `setIntent()` in `onNewIntent` (Makepad's
+  does).
+- The job id `0x524E5057` belongs to this crate; don't use it for other jobs.
+- Posts are paced under Android's 5-per-second limit, and at its 50-per-app cap
+  the least recently posted notification makes room.
+
+## iOS and macOS integration
+
+- The app must run from a bundled `.app`; a bare binary (`cargo run` on macOS)
+  gets `Error::NoAppBundle` from every call that would reach the OS, while
+  setting the handlers still succeeds.
+- `Urgency::High` is more prominent (a higher relevance score) and
+  `Urgency::Critical` is time-sensitive, which needs its entitlement.
+- Dismissals are never reported, since a dismiss action would launch the app.
+- Keep action titles fixed: each set of actions becomes a notification category
+  that the system keeps.
+- Before iOS 16, clearing the badge with `set_app_badge(0)` also clears the
+  app's delivered notifications.
+- Images must be a type and size UserNotifications accepts (PNG, JPEG or GIF,
+  up to about 10 MB), or the notification shows without one. A file without an
+  extension is typed by its first bytes, and the crate attaches a copy, so your
+  file stays put.
+- While the app is in the foreground, notifications still show, except that
+  quiet ones (`Urgency::Low` or a quiet update) only go to the notification
+  list.
+- Before iOS 15 and macOS 12, quiet ones still show a banner while the app is
+  in the background, and `Urgency::Low` still plays its sound. Before iOS 14
+  and macOS 11 they also show a banner in the foreground, without a sound.
+- An iOS unfinished notice shows without its image.
+
+## Windows integration
+
+- Call `register_app` first: it registers the AppUserModelID, the COM activator
+  that starts the app for clicks, and the app's icon, all under
+  `HKCU\Software\Classes`. Without it, the crate derives an identity from the
+  executable, and clicks reach the app only while it runs.
+- With `register_app`, clicks, buttons and replies on toasts of an app that
+  isn't running start it with `Launch::Notification`, scheduled toasts
+  included (their dismissals aren't reported).
+- Elevated (administrator) runs get no notifications (`Error::Unsupported`),
+  though a click that starts one still reports `Launch::Notification`, so the
+  idle handler can end it.
+- The taskbar count is put back when a window gets its taskbar button again or
+  Explorer restarts. The crate watches for that with a message hook on the
+  app's window threads, only while a count shows.
+- A picture whose name doesn't say its type (PNG, JPEG or GIF), like an avatar
+  file without an extension, shows through a copy named for the type its first
+  bytes call for, under `%LOCALAPPDATA%\robius-notifications`. A copy stays
+  while one of the app's toasts shows it.
+- Windows 10 1809 or newer.
+- `set_badge_count` does nothing on Windows, and `set_group` only picks the
+  header that message toasts stack under.
+
+## Linux integration
+
+- Buttons and body taps need a daemon with the `actions` capability (GNOME, KDE
+  and most others), and quick replies the `inline-reply` capability (KDE
+  Plasma). Without it, a quick reply shows as a button that opens the app.
+- Timeouts and persistence depend on the daemon. GNOME ignores timeouts, and
+  keeps a persistent notification through clicks and actions, with no banner
+  while the app is focused.
+- `on_app_exit` closes this run's notifications, since their clicks can't reach
+  a later run. After a crash, KDE, dunst and mako keep them; GNOME removes them
+  once the app's connection is gone.
+- GNOME can't replace a notification quietly, so a quiet update shows the
+  banner again, without a sound.
+- Conversations play the `message-new-instant` sound (GNOME plays nothing
+  without one), except at `Urgency::Low`.
+- Without `register_app`, the app's name is the executable's, and there's no
+  desktop entry, so no app icon and no badge.
+
+## What maps where
+
+| Option | Android | iOS/macOS | Windows | Linux |
+| ------ | ------- | --------- | ------- | ----- |
+| `Urgency` Low/Normal/High/Critical | channel importance low/default/high/high | passive/active/active (more relevant)/time-sensitive | no popup/normal/high priority/urgent (or high priority) | urgency 0/1/1/2 |
+| `Sound::Silent` | silent for this notification | no sound | silent audio | `suppress-sound` |
+| `set_only_alert_once` | ✓ | ✓ | ✓ | ✓ |
+| `set_replace_only` | ✓ | ✓ | ✓ | ✓ |
+| `set_reports_dismissal` | while the app runs | never | while the app runs | while the app runs |
+| `set_timeout` | ✓ | – | ✓ | daemon-dependent |
+| `set_timestamp` | ✓ | – | ✓ | – |
+| `set_persistent` | ongoing | – | reminder (needs a button) | resident |
+| `set_badge_count` | – | ✓ | – | – |
+| `set_group` | ✓ | ✓ | message toasts' header | – |
+| `MessageLayout::Native` | one notification | one per message (iOS 15+, macOS 12+) | one toast per message, under a conversation header | one notification |
+| `set_image` | big picture | attachment | hero image | `image-path` |
+| progress bars | ✓ | – | ✓ | `value` hint |
+| scheduling | in the app | by the OS | by the OS | in the app |
+| `set_authentication_required` | Android 12+ | ✓ | – | – |
+| `set_semantic_action` | ✓ | – | – | – |
+| `activation_token` | – | – | – | ✓ |
+| `set_unfinished_notice` | ✓ | iOS | – | – |
+| channels and channel groups | ✓ | – | – | – |
+| lock-screen visibility | ✓ | – | – | – |

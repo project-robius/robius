@@ -1,0 +1,181 @@
+[package]
+name = "robius-notifications"
+version.workspace = true
+edition.workspace = true
+rust-version = "1.77.0"
+authors = [
+    "Kevin Boos <kevinaboos@gmail.com>",
+    "Project Robius Maintainers",
+]
+description = "Rust abstractions for showing system notifications and handling user interactions with them, across multiple platforms"
+documentation = "https://docs.rs/robius-notifications"
+homepage.workspace = true
+keywords = ["robius", "notification", "native", "alert", "banner"]
+categories.workspace = true
+license.workspace = true
+repository.workspace = true
+readme = "README.md"
+
+
+## Note: ideally this would be only included when we're building for Android,
+## but Cargo doesn't support target-specific build scripts yet.
+## See: <https://github.com/rust-lang/cargo/issues/4932> and
+## <https://github.com/rust-lang/cargo/issues/14378#issuecomment-2278333431>.
+[build-dependencies]
+android-build.workspace = true
+
+
+[features]
+## Enables Apple communication notifications for conversation-style notifications,
+## where it shows sender/group avatars, Siri & Focus intents, etc. on iOS 15+/macOS 12+.
+##
+## Requires your app to do the following:
+## * Declare the `com.apple.developer.usernotifications.communication` entitlement,
+## * In its Info.plist, include `INSendMessageIntent` in the `NSUserActivityTypes` array.
+##
+## If you don't specify that, they'll just show up as normal notifications.
+apple-communication = [
+    "dep:objc2-intents",
+    "objc2-foundation/NSData",
+    "objc2-foundation/NSDate",
+    "objc2-foundation/NSDateInterval",
+]
+
+## Logs failures of calls that return before the OS answers, through the `log` crate.
+log = ["dep:log"]
+
+
+[dependencies]
+cfg-if.workspace = true
+log = { workspace = true, optional = true }
+
+
+[target.'cfg(target_os = "android")'.dependencies]
+jni.workspace = true
+robius-android-env.workspace = true
+
+
+[target.'cfg(target_vendor = "apple")'.dependencies]
+block2.workspace = true
+dispatch2 = { workspace = true, features = ["objc2"] }
+## "exception" lets us survive UNUserNotificationCenter throwing in an
+## app bundle the system hasn't registered, instead of aborting the process.
+objc2 = { workspace = true, features = ["exception"] }
+objc2-intents = { workspace = true, optional = true, features = [
+    "INImage",
+    "INIntent",
+    "INIntentResponse",
+    "INInteraction",
+    "INOutgoingMessageType",
+    "INPerson",
+    "INPersonHandle",
+    "INSendMessageAttachment",
+    "INSendMessageIntent",
+    "INSpeakableString",
+    "block2",
+] }
+objc2-foundation = { workspace = true, features = [
+    "NSArray",
+    "NSBundle",
+    "NSDictionary",
+    "NSEnumerator",
+    "NSError",
+    "NSNotification",
+    "NSObject",
+    "NSOperation",
+    "NSSet",
+    "NSString",
+    "NSURL",
+    "NSValue",
+    "block2",
+] }
+objc2-user-notifications = { workspace = true, features = [
+    "UNError",
+    "UNNotification",
+    "UNNotificationAction",
+    "UNNotificationAttachment",
+    "UNNotificationCategory",
+    "UNNotificationContent",
+    "UNNotificationRequest",
+    "UNNotificationResponse",
+    "UNNotificationSettings",
+    "UNNotificationSound",
+    "UNNotificationTrigger",
+    "UNUserNotificationCenter",
+    "block2",
+] }
+
+
+[target.'cfg(target_os = "ios")'.dependencies]
+objc2-background-tasks = { workspace = true, features = [
+    "BGTask",
+    "BGTaskRequest",
+    "BGTaskScheduler",
+    "block2",
+    "dispatch2",
+] }
+objc2-ui-kit = { workspace = true, features = [
+    "UIApplication",
+    "UIResponder",
+    "block2",
+] }
+
+
+[target.'cfg(target_os = "macos")'.dependencies]
+objc2-app-kit = { workspace = true, features = [
+    "NSApplication",
+    "NSDockTile",
+    "NSResponder",
+    "NSWorkspace",
+] }
+
+
+## OHOS reports itself as Linux but has no D-Bus, so it gets no backend.
+[target.'cfg(all(target_os = "linux", not(target_env = "ohos")))'.dependencies]
+libc.workspace = true
+zbus = { workspace = true, features = ["async-io", "blocking-api"] }
+
+
+[target.'cfg(target_os = "windows")'.dependencies]
+uuid = { version = "1", default-features = false, features = ["v5"] }
+windows = { workspace = true, features = [
+    "Data_Xml_Dom",
+    "Foundation",
+    "Foundation_Collections",
+    "System",
+    "UI_Notifications",
+    "Wdk_System_SystemServices",
+    "Win32_Foundation",
+    "Win32_Graphics_Imaging",
+    "Win32_Security",
+    "Win32_Storage_Packaging_Appx",
+    "Win32_System_Com",
+    "Win32_System_Com_StructuredStorage",
+    "Win32_System_Registry",
+    "Win32_System_SystemInformation",
+    "Win32_System_Threading",
+    "Win32_UI_HiDpi",
+    "Win32_UI_Notifications",
+    "Win32_UI_Shell",
+    "Win32_UI_WindowsAndMessaging",
+] }
+
+
+## What this crate needs in an Android app's manifest. cargo-makepad adds it to any manifest;
+## other hosts add the permissions and the four components by hand (see the README).
+[package.metadata.android-manifest]
+uses-permissions = [
+    "android.permission.POST_NOTIFICATIONS",
+    "android.permission.RECEIVE_BOOT_COMPLETED",
+    "android.permission.ACCESS_NETWORK_STATE",
+]
+toolkit-components = ["intent-receiver", "intent-activity", "keep-alive-service", "job-service"]
+
+## What this crate needs in an iOS app's Info.plist, for retrying unfinished work in the background.
+[package.metadata.ios-info-plist]
+background-modes = ["processing"]                                       # into UIBackgroundModes
+background-task-ids = ["{bundle_id}.robius-notifications.pending-work"]  # into BGTaskSchedulerPermittedIdentifiers
+
+## What an app's uninstaller runs before removing the app: the app itself, with these arguments.
+[package.metadata.uninstaller]
+run-app-with-args = ["--unregister-notifications"]
