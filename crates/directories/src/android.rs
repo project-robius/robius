@@ -3,6 +3,7 @@ extern crate dirs_sys;
 use std::path::PathBuf;
 
 use jni::{
+    errors::Result as JniResult,
     objects::{JObject, JString},
     JNIEnv,
 };
@@ -19,7 +20,7 @@ pub fn user_dirs() -> Option<UserDirs> {
 }
 
 pub fn project_dirs_from_path(project_path: PathBuf) -> Option<ProjectDirs> {
-    robius_android_env::with_activity(|env, context| {
+    robius_android_env::with_application_context(|env, context| {
         let cache_dir = get_path_from_fn(env, context, "getCacheDir")?;
         let config_dir = get_path_from_fn(env, context, "getFilesDir")?;
         let config_local_dir = config_dir.clone();
@@ -44,19 +45,17 @@ pub fn project_dirs_from_path(project_path: PathBuf) -> Option<ProjectDirs> {
 }
 
 fn get_path_from_fn(env: &mut JNIEnv, context: &JObject, fn_name: &'static str) -> Option<PathBuf> {
-    let file = env
-        .call_method(context, fn_name, "()Ljava/io/File;", &[])
-        .ok()?
-        .l()
-        .ok()?;
-    let jobject = env
-        .call_method(file, "getAbsolutePath", "()Ljava/lang/String;", &[])
-        .ok()?
-        .l()
-        .ok()?;
-    let jstring = JString::from(jobject);
-    let java_str = env.get_string(&jstring).ok()?;
-    Some(PathBuf::from(java_str.to_str().ok()?))
+    let path = env.with_local_frame(16, |env| -> JniResult<String> {
+        let file = env.call_method(context, fn_name, "()Ljava/io/File;", &[])?.l()?;
+        let path = env.call_method(&file, "getAbsolutePath", "()Ljava/lang/String;", &[])?.l()?;
+        Ok(env.get_string(&JString::from(path))?.into())
+    });
+    // Any exception now is ours, so we log it and clear it for this thread's next JNI call.
+    if env.exception_check().unwrap_or(false) {
+        let _ = env.exception_describe();
+        let _ = env.exception_clear();
+    }
+    path.ok().map(PathBuf::from)
 }
 
 pub fn project_dirs_from(
