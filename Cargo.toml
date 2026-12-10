@@ -98,4 +98,4 @@ android-build = "0.1.2"
 
 ## robius-android-env 0.2.1 isn't on crates.io yet.
 [patch.crates-io]
-robius-android-env = { git = "https://github.com/project-robius/robius-android-env", branch = "application_context_and_jobs" }
+robius-android-env = { git = "https://github.com/project-robius/robius-android-env" }
