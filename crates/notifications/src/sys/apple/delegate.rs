@@ -13,6 +13,7 @@ use super::CompletionInner;
 use crate::{
     completion::Completion,
     interaction::{self, Interaction, InteractionKind},
+    split,
 };
 
 define_class!(
@@ -62,7 +63,9 @@ define_class!(
                     }
                 };
                 Some(Interaction {
-                    notification_id: request.identifier().to_string(),
+                    // A message's own notification reports as its conversation's.
+                    notification_id: split::get_parent_id(&request.identifier().to_string())
+                        .to_owned(),
                     kind,
                     metadata: super::get_metadata(&request.content()),
                     activation_token: None,
@@ -143,7 +146,7 @@ define_class!(
                     Some(notification) => {
                         let request = notification.request();
                         (
-                            request.identifier().to_string(),
+                            split::get_parent_id(&request.identifier().to_string()).to_owned(),
                             super::get_metadata(&request.content()),
                         )
                     }

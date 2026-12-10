@@ -7,8 +7,8 @@ use std::{
 
 use crate::{
     escape_xml, hash_fnv1a,
-    notification::{ActionKind, NotificationOptions},
-    Error, Progress, Result, Sound, Urgency,
+    notification::{ActionKind, NotificationOptions, MESSAGE_ID_SEPARATOR},
+    split, Error, Progress, Result, Sound, Urgency,
 };
 
 /// Windows rejects toast XML over 5 KB, which the crate counts in UTF-8 bytes.
@@ -21,6 +21,8 @@ const MAX_TAG_LEN: usize = 64;
 const HASHED_TAG_PREFIX: char = '#';
 /// The arguments' format version, followed by their base64url payload.
 const ARGUMENTS_PREFIX: &str = "v=1&p=";
+/// Version 2 adds a message toast's fingerprint: `v=2&f=<16 hex digits>&p=<payload>`.
+const FINGERPRINT_PREFIX: &str = "v=2&f=";
 const BASE64URL: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
 const ELLIPSIS: &str = "…";
 const SILENT_AUDIO: &str = r#"<audio silent="true"/>"#;
@@ -33,24 +35,30 @@ pub(super) struct Arguments {
     /// Empty for a click on the toast itself.
     pub(super) action_id: String,
     pub(super) metadata: Vec<(String, String)>,
+    /// Only a message toast's launch arguments have one.
+    pub(super) fingerprint: Option<u64>,
 }
 
 /// Builds the toast's XML, cutting images, then text, then details it can do without until it fits.
 /// `logo` and `hero` are its pictures' URIs, `quiet` silences it, and `urgent_scenario` says
-/// whether this Windows takes `scenario="urgent"`.
+/// whether this Windows takes `scenario="urgent"`. Only a message toast has a `fingerprint`.
 pub(super) fn build_toast_xml(
     options: &NotificationOptions,
+    fingerprint: Option<u64>,
     logo: Option<String>,
     hero: Option<String>,
     quiet: bool,
     urgent_scenario: bool,
 ) -> Result<String> {
-    let mut content = Content::new(options, logo, hero, quiet, urgent_scenario);
+    let mut content = Content::new(options, fingerprint, logo, hero, quiet, urgent_scenario);
     let mut xml = content.to_xml();
     let actions = 0..content.actions.len();
     let cuts = [
         Cut::Hero,
         Cut::Logo,
+        Cut::LongBody,
+        Cut::HeaderTitle,
+        Cut::Header,
         Cut::Body,
         Cut::Subtitle,
         Cut::Attribution,
@@ -81,7 +89,12 @@ pub(super) fn build_toast_xml(
 
 /// Packs what an interaction needs into one argument string: base64url never needs escaping, so
 /// every copy costs the same whatever the text.
-pub(super) fn encode_arguments(id: &str, action_id: &str, metadata: &[(String, String)]) -> String {
+pub(super) fn encode_arguments(
+    id: &str,
+    action_id: &str,
+    metadata: &[(String, String)],
+    fingerprint: Option<u64>,
+) -> String {
     // Validation keeps NUL out of all of these, so it can separate them.
     let mut fields = Vec::new();
     fields.extend_from_slice(id.as_bytes());
@@ -105,12 +118,26 @@ pub(super) fn encode_arguments(id: &str, action_id: &str, metadata: &[(String, S
             ));
         }
     }
-    format!("{ARGUMENTS_PREFIX}{encoded}")
+    match fingerprint {
+        None => format!("{ARGUMENTS_PREFIX}{encoded}"),
+        Some(fingerprint) => format!(
+            "{FINGERPRINT_PREFIX}{}&p={encoded}",
+            split::encode_fingerprint(fingerprint)
+        ),
+    }
 }
 
 /// The inverse of [`encode_arguments`]. Anything else, an empty string included, gives `None`.
 pub(super) fn decode_arguments(arguments: &str) -> Option<Arguments> {
-    let payload = arguments.strip_prefix(ARGUMENTS_PREFIX)?;
+    let (fingerprint, payload) = match arguments.strip_prefix(ARGUMENTS_PREFIX) {
+        Some(payload) => (None, payload),
+        None => {
+            let (fingerprint, payload) = arguments
+                .strip_prefix(FINGERPRINT_PREFIX)?
+                .split_once("&p=")?;
+            (Some(split::decode_fingerprint(fingerprint)?), payload)
+        }
+    };
     let mut bytes = Vec::with_capacity(payload.len() / 4 * 3 + 2);
     for chunk in payload.as_bytes().chunks(4) {
         // A lone character can't hold a whole byte.
@@ -149,20 +176,29 @@ pub(super) fn decode_arguments(arguments: &str) -> Option<Arguments> {
         id,
         action_id,
         metadata,
+        fingerprint,
     })
 }
 
 /// The toast tag for `id`: the id itself when it fits, else a hash of it, which `is_hashed` spots.
+/// A message toast's id is always hashed: Windows doesn't promise a tag keeps its separator.
 pub(super) fn get_tag(id: &str) -> String {
-    if id.encode_utf16().count() <= MAX_TAG_LEN && !id.starts_with(HASHED_TAG_PREFIX) {
+    if id.encode_utf16().count() <= MAX_TAG_LEN
+        && !id.starts_with(HASHED_TAG_PREFIX)
+        && !id.contains(MESSAGE_ID_SEPARATOR)
+    {
         id.to_owned()
     } else {
-        format!("{HASHED_TAG_PREFIX}{:016x}", hash_fnv1a(id.bytes()))
+        format_hash(id)
     }
 }
 
 pub(super) fn is_hashed(tag: &str) -> bool {
     tag.starts_with(HASHED_TAG_PREFIX)
+}
+
+fn format_hash(text: &str) -> String {
+    format!("{HASHED_TAG_PREFIX}{:016x}", hash_fnv1a(text.bytes()))
 }
 
 /// What a progress toast's bar shows: "indeterminate" or a fraction from 0 to 1.
@@ -182,6 +218,7 @@ struct Content {
     scenario: Option<&'static str>,
     long_duration: bool,
     timestamp: Option<String>,
+    header: Option<Header>,
     title: Option<String>,
     body: Option<String>,
     subtitle: Option<String>,
@@ -191,6 +228,13 @@ struct Content {
     progress: Option<String>,
     actions: Vec<ActionContent>,
     audio: Option<String>,
+}
+
+/// The header a message toast stacks under, with the rest of its conversation's.
+struct Header {
+    id: String,
+    title: String,
+    arguments: String,
 }
 
 struct ActionContent {
@@ -208,12 +252,15 @@ struct Input {
     is_beside_button: bool,
 }
 
-/// What the budget gives up, in order: images, then text the toast can't show in full anyway, then
-/// details. Text that would be left as just an ellipsis goes, where the toast can do without it.
+/// What the budget gives up, in order: images, the end of a long body, the header, other text, then
+/// details. Text left no longer than an ellipsis goes, where the toast can do without it.
 #[derive(Clone, Copy)]
 enum Cut {
     Hero,
     Logo,
+    LongBody,
+    HeaderTitle,
+    Header,
     Body,
     Subtitle,
     Attribution,
@@ -228,11 +275,22 @@ enum Cut {
 impl Content {
     fn new(
         options: &NotificationOptions,
+        fingerprint: Option<u64>,
         logo: Option<String>,
         hero: Option<String>,
         quiet: bool,
         urgent_scenario: bool,
     ) -> Self {
+        // A message toast stacks under its conversation's header, keyed like Apple's threads. A tap
+        // on the header is one on the conversation's notification, without metadata.
+        let header = match (fingerprint, &options.conversation) {
+            (Some(_), Some(conversation)) => Some(Header {
+                id: format_hash(options.group.as_deref().unwrap_or(&conversation.id)),
+                title: conversation.name.clone(),
+                arguments: encode_arguments(split::get_parent_id(&options.id), "", &[], None),
+            }),
+            _ => None,
+        };
         // With messages, a group's name is the attribution rather than a third line of text.
         let (subtitle, attribution) = match options.display_subtitle() {
             Some(name) if !options.messages.is_empty() => (None, Some(name.to_owned())),
@@ -276,7 +334,7 @@ impl Content {
             .take(MAX_ACTIONS)
             .map(|action| ActionContent {
                 title: action.title.clone(),
-                arguments: encode_arguments(&options.id, &action.id, &options.metadata),
+                arguments: encode_arguments(&options.id, &action.id, &options.metadata, None),
                 activation_type: if action.foreground {
                     "foreground"
                 } else {
@@ -321,13 +379,14 @@ impl Content {
         });
 
         Self {
-            launch: encode_arguments(&options.id, "", &options.metadata),
+            launch: encode_arguments(&options.id, "", &options.metadata, fingerprint),
             scenario,
             long_duration: !options.persistent
                 && options
                     .timeout
                     .is_some_and(|timeout| timeout >= LONG_DURATION),
             timestamp,
+            header,
             title: options.display_title().map(str::to_owned),
             body: options.display_body().map(str::to_owned),
             subtitle,
@@ -344,6 +403,25 @@ impl Content {
         match cut {
             Cut::Hero => self.hero = None,
             Cut::Logo => self.logo = None,
+            Cut::LongBody => {
+                if let Some(body) = &mut self.body {
+                    let mut shortened = body.clone();
+                    shorten(&mut shortened, overflow);
+                    // Only if some of it stays, so a short message gives up its header first.
+                    if shortened != ELLIPSIS {
+                        *body = shortened;
+                    }
+                }
+            }
+            Cut::HeaderTitle => {
+                if let Some(header) = &mut self.header {
+                    shorten(&mut header.title, overflow);
+                    if escape_xml(&header.title).len() <= ELLIPSIS.len() {
+                        self.header = None;
+                    }
+                }
+            }
+            Cut::Header => self.header = None,
             Cut::Body => {
                 if let Some(body) = &mut self.body {
                     shorten(body, overflow);
@@ -394,7 +472,17 @@ impl Content {
         if let Some(timestamp) = &self.timestamp {
             let _ = write!(xml, r#" displayTimestamp="{timestamp}""#);
         }
-        xml.push_str(r#"><visual><binding template="ToastGeneric">"#);
+        xml.push('>');
+        if let Some(header) = &self.header {
+            let _ = write!(
+                xml,
+                r#"<header id="{}" title="{}" arguments="{}"/>"#,
+                header.id,
+                escape_xml(&header.title),
+                escape_xml(&header.arguments)
+            );
+        }
+        xml.push_str(r#"<visual><binding template="ToastGeneric">"#);
         for text in [&self.title, &self.body, &self.subtitle]
             .into_iter()
             .flatten()
@@ -464,11 +552,11 @@ impl Content {
     }
 }
 
-/// Like [`shorten`], dropping text the toast can do without once nothing but the ellipsis is left.
+/// Like [`shorten`], dropping text the toast can do without once it's no longer than the ellipsis.
 fn shorten_or_drop(text: &mut Option<String>, overflow: usize) {
     if let Some(shortened) = text {
         shorten(shortened, overflow);
-        if shortened == ELLIPSIS {
+        if escape_xml(shortened).len() <= ELLIPSIS.len() {
             *text = None;
         }
     }
@@ -476,7 +564,8 @@ fn shorten_or_drop(text: &mut Option<String>, overflow: usize) {
 
 /// Cuts `text` by at least `overflow` bytes on a char boundary, marking the cut with an ellipsis.
 fn shorten(text: &mut String, overflow: usize) {
-    if text.len() <= ELLIPSIS.len() {
+    // Escaped, even a short text can outweigh the ellipsis.
+    if escape_xml(text).len() <= ELLIPSIS.len() {
         return;
     }
     let mut end = text.len().saturating_sub(overflow + ELLIPSIS.len());

@@ -9,7 +9,8 @@ pub type Result<T> = std::result::Result<T, Error>;
 pub enum Error {
     /// The notification has no title, no body and no messages.
     Empty,
-    /// A field was malformed, e.g. an empty or duplicate id, or a NUL in an id.
+    /// A field was malformed, e.g. an empty or duplicate id, a NUL in an id, or a U+001F in a
+    /// notification's or message's id.
     InvalidNotification,
     /// The app identity was malformed, or `register_app` came twice or too late.
     InvalidAppIdentity,

@@ -26,7 +26,7 @@ use objc2_ui_kit::{UIBackgroundTaskIdentifier, UIBackgroundTaskInvalid};
 use objc2_user_notifications::{UNNotificationRequest, UNTimeIntervalNotificationTrigger};
 
 #[cfg(target_os = "ios")]
-use crate::lifetime;
+use crate::{dispatch, lifetime, split};
 use crate::{interaction::InteractionKind, lock, notification::NotificationOptions};
 
 /// How long after iOS stops the app its unfinished notice shows.
@@ -130,9 +130,9 @@ fn finish_work(state: &Mutex<State>) -> bool {
         guard.is_finished = true;
         if let (Some(notice), Ok(center)) = (guard.notice.take(), super::get_notification_center())
         {
-            center.removePendingNotificationRequestsWithIdentifiers(&super::build_id_list(
+            center.removePendingNotificationRequestsWithIdentifiers(&super::build_id_list([
                 &notice.id,
-            ));
+            ]));
         }
         (guard.notice_count > 0, guard.pending_work_task.is_some())
     };
@@ -226,7 +226,7 @@ impl CompletionInner {
                 return;
             };
             // Without the image, since UN takes an image's file away at the first add.
-            let content = super::build_content(center, &notice, false);
+            let content = super::build_content(center, &notice, false, None);
             let id = NSString::from_str(&notice.id);
             let trigger = UNTimeIntervalNotificationTrigger::triggerWithTimeInterval_repeats(
                 NOTICE_DELAY.as_secs_f64(),
@@ -254,7 +254,7 @@ impl CompletionInner {
                     .filter(|earlier| earlier.id != notice.id)
                 {
                     center.removePendingNotificationRequestsWithIdentifiers(&super::build_id_list(
-                        &earlier.id,
+                        [&earlier.id],
                     ));
                 }
                 center.addNotificationRequest_withCompletionHandler(&notice.later, None);
@@ -273,9 +273,9 @@ impl CompletionInner {
                 return;
             };
             if let Ok(center) = super::get_notification_center() {
-                center.removePendingNotificationRequestsWithIdentifiers(&super::build_id_list(
+                center.removePendingNotificationRequestsWithIdentifiers(&super::build_id_list([
                     &notice.id,
-                ));
+                ]));
             }
         });
     }
@@ -326,9 +326,10 @@ fn expire(state: &Mutex<State>) {
     // Nothing may unwind into the OS, which calls this.
     let _ = catch_unwind(AssertUnwindSafe(|| {
         autoreleasepool(|_| {
-            let (was_notice_set, needs_another_run) = {
+            let (shown_id, was_notice_set, needs_another_run) = {
                 let mut guard = lock(state);
                 let was_finished = std::mem::replace(&mut guard.is_finished, true);
+                let mut shown_id = None;
                 if !was_finished {
                     guard.is_expired = true;
                     if let (Some(notice), Ok(center)) =
@@ -336,15 +337,33 @@ fn expire(state: &Mutex<State>) {
                     {
                         // Same id, so it replaces the pending one and shows now.
                         center.addNotificationRequest_withCompletionHandler(&notice.now, None);
+                        shown_id = Some(notice.id);
                     }
                 }
                 (
+                    shown_id,
                     guard.notice_count > 0,
                     !was_finished
                         && guard.pending_work_task.is_some()
                         && lifetime::has_pending_work(),
                 )
             };
+            // Like a combined show of its id, the notice replaces that id's message notifications.
+            let shown_id = shown_id.filter(|_| super::splits_messages());
+            if let (Some(id), Ok(center)) = (shown_id, super::get_notification_center()) {
+                match super::list_notifications_of(center, &id) {
+                    Ok(listed) => {
+                        super::remove_message_notifications(center, &id, &listed);
+                        // Their tracking lives on the OS thread, so we forget it there.
+                        dispatch::submit(move || split::remove_tracked(&id));
+                    }
+                    Err(error) => {
+                        log_warn!(
+                            "couldn't list the message notifications the notice replaces: {error}"
+                        );
+                    }
+                }
+            }
             // So every notice call reaches UN before iOS suspends us.
             if was_notice_set {
                 if let Ok(center) = super::get_notification_center() {

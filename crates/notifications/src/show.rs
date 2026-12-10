@@ -13,7 +13,10 @@ use std::{
 use crate::{
     callback::{self, Callback},
     dispatch, lock,
-    notification::{is_valid_id, sanitize_text, NotificationOptions, MAX_CONVERSATION_MESSAGES},
+    notification::{
+        is_valid_id, is_valid_notification_id, sanitize_text, MessageLayout, NotificationOptions,
+        MAX_CONVERSATION_MESSAGES,
+    },
     schedule,
     sys::{self, Scheduling},
     Error, Notification, Progress, Result,
@@ -43,7 +46,7 @@ impl Notification {
 /// closed since, where the crate hears of the close.
 pub fn update_progress(id: &str, progress: Progress) -> Result<()> {
     sys::ensure_available()?;
-    if !is_valid_id(id) || !progress.is_valid() {
+    if !is_valid_notification_id(id) || !progress.is_valid() {
         return Err(Error::InvalidNotification);
     }
     let mut cache = lock(get_progress_cache());
@@ -74,7 +77,7 @@ pub fn set_app_badge(count: u32) -> Result<()> {
 /// Removes a notification by id, whether it's showing or still scheduled.
 pub fn cancel(id: &str) -> Result<()> {
     sys::ensure_available()?;
-    if !is_valid_id(id) {
+    if !is_valid_notification_id(id) {
         return Err(Error::InvalidNotification);
     }
     let mut cache = lock(get_progress_cache());
@@ -82,6 +85,8 @@ pub fn cancel(id: &str) -> Result<()> {
     let id = id.to_owned();
     dispatch::queue(move || {
         schedule::remove(&id);
+        #[cfg(any(target_vendor = "apple", target_os = "windows"))]
+        crate::split::remove_tracked(&id);
         if let Err(error) = sys::cancel(&id) {
             log_error!("couldn't cancel notification {id}: {error}");
         }
@@ -95,6 +100,8 @@ pub fn cancel_all() -> Result<()> {
     cache.entries.clear();
     dispatch::queue(|| {
         schedule::clear();
+        #[cfg(any(target_vendor = "apple", target_os = "windows"))]
+        crate::split::clear_tracked();
         if let Err(error) = sys::cancel_all() {
             log_error!("couldn't cancel every notification: {error}");
         }
@@ -151,7 +158,7 @@ pub(crate) struct ReplyUpdateOptions {
 /// Shows how a quick reply typed on notification `id` is going, the platform's way.
 pub fn update_after_reply(id: &str, update: ReplyUpdate) -> Result<()> {
     sys::ensure_available()?;
-    if !is_valid_id(id) {
+    if !is_valid_notification_id(id) {
         return Err(Error::InvalidNotification);
     }
     let ReplyUpdate {
@@ -176,11 +183,12 @@ pub fn update_after_reply(id: &str, update: ReplyUpdate) -> Result<()> {
     })
 }
 
-/// Validates and cleans up a notice the crate shows on the app's behalf, which shows right away.
-pub(crate) fn prepare_notice(options: NotificationOptions) -> Result<NotificationOptions> {
-    let mut notice = prepare(options)?;
-    notice.scheduled_time = None;
-    Ok(notice)
+/// Validates and cleans up a notice the crate shows on the app's behalf, which shows right away
+/// and never splits.
+pub(crate) fn prepare_notice(mut options: NotificationOptions) -> Result<NotificationOptions> {
+    options.scheduled_time = None;
+    options.message_layout = MessageLayout::Combined;
+    prepare(options)
 }
 
 /// A backend saw progress notification `id` close: drops its progress, unless it was shown again.
@@ -218,14 +226,7 @@ fn show(
 ) -> Result<String> {
     sys::ensure_available()?;
     let mut options = prepare(options)?;
-    let due_now = options.scheduled_time.map_or(true, |time| {
-        time.duration_since(SystemTime::now())
-            .unwrap_or(Duration::ZERO)
-            < SCHEDULE_NOW_THRESHOLD
-    });
-    if due_now {
-        options.scheduled_time = None;
-    } else if matches!(sys::SCHEDULING, Scheduling::Unsupported) {
+    if options.scheduled_time.is_some() && matches!(sys::SCHEDULING, Scheduling::Unsupported) {
         return Err(Error::Unsupported);
     }
 
@@ -271,6 +272,7 @@ fn show(
 }
 
 /// Cleans up and validates options on their way to a backend, giving them an id if they have none.
+/// Then it drops a schedule that's due, and only after that decides whether their messages split.
 fn prepare(mut options: NotificationOptions) -> Result<NotificationOptions> {
     // Cleaned up first, so text that's only NULs counts as blank.
     options.sanitize();
@@ -282,6 +284,23 @@ fn prepare(mut options: NotificationOptions) -> Result<NotificationOptions> {
     options.messages.drain(..excess);
     if options.id.is_empty() {
         options.id = generate_id();
+    }
+    let due_now = options.scheduled_time.map_or(true, |time| {
+        time.duration_since(SystemTime::now())
+            .unwrap_or(Duration::ZERO)
+            < SCHEDULE_NOW_THRESHOLD
+    });
+    if due_now {
+        options.scheduled_time = None;
+    }
+    if options.splits_messages() {
+        options.progress = None;
+    } else {
+        // Combined for good, so a backend that later shows it without its schedule can't split it.
+        options.message_layout = MessageLayout::Combined;
+        if let Some(message) = options.newest_message() {
+            options.metadata = options.get_message_metadata(message);
+        }
     }
     Ok(options)
 }

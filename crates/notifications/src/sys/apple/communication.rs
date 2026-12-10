@@ -100,7 +100,7 @@ pub(super) fn enrich(
     super::wait_for_answer(
         |block| unsafe {
             INInteraction::deleteInteractionsWithIdentifiers_completion(
-                &super::build_id_list(&interaction_id),
+                &super::build_id_list([&interaction_id]),
                 Some(block),
             )
         },

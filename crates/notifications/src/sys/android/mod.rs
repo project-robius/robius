@@ -75,6 +75,11 @@ pub(crate) fn get_unavailable_error() -> Option<Error> {
     None
 }
 
+/// Android's own messaging apps keep a conversation in one MessagingStyle notification.
+pub(crate) fn splits_messages() -> bool {
+    false
+}
+
 /// Keeps the status icon. Android names the app by its package, so the rest goes unused.
 pub(crate) fn register_app(identity: &AppIdentity) -> Result<Launch> {
     if let Some(png) = identity.status_icon {

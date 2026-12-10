@@ -29,6 +29,12 @@ pub(crate) fn get_unavailable_error() -> Option<Error> {
     Some(Error::Unsupported)
 }
 
+/// Whether `MessageLayout::Native` posts one notification per message here. `show` then gets
+/// options whose `splits_messages()` holds, and splits them itself.
+pub(crate) fn splits_messages() -> bool {
+    false
+}
+
 /// Core has validated `identity`. A backend that can tell a notification launch early records it
 /// with `identity::set_launch` before anything that can fail.
 pub(crate) fn register_app(_identity: &AppIdentity) -> Result<Launch> {

@@ -32,6 +32,11 @@ pub(crate) fn get_unavailable_error() -> Option<Error> {
     None
 }
 
+/// Daemons show each notification on its own, with nothing to stack a conversation's under.
+pub(crate) fn splits_messages() -> bool {
+    false
+}
+
 pub(crate) fn register_app(identity: &AppIdentity) -> Result<Launch> {
     let identity = identity.clone();
     dispatch::queue(move || bus::set_identity(identity))?;

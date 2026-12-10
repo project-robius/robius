@@ -32,7 +32,8 @@ pub struct Interaction {
     pub notification_id: String,
     /// What the user did.
     pub kind: InteractionKind,
-    /// The metadata the notification was shown with.
+    /// The metadata the notification was shown with. A tap on a Windows conversation header
+    /// carries none.
     pub metadata: Vec<(String, String)>,
     /// An opaque token to hand to the toolkit's window activation, when the platform gives one.
     /// Use it in the same turn it reaches your UI, before other work, since it's short-lived.

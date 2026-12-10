@@ -52,7 +52,7 @@ use crate::{
     identity::Launch,
     interaction::{self, Interaction, InteractionKind},
     lifetime::Pause,
-    lock,
+    lock, split,
 };
 
 /// How long a launch waits for the primary to take its hand-off, or to exit.
@@ -132,6 +132,7 @@ pub(super) fn parse_interaction(
         id,
         action_id,
         metadata,
+        ..
     }) = toast_xml::decode_arguments(arguments)
     else {
         // No arguments, like a click on the app's name in Notification Center: open the app.
@@ -153,7 +154,8 @@ pub(super) fn parse_interaction(
     };
     // Windows hands the activated app the right to come forward itself, so there's no token.
     Interaction {
-        notification_id: id,
+        // A message's toast reports the conversation notification's id.
+        notification_id: split::get_parent_id(&id).to_owned(),
         kind,
         metadata,
         activation_token: None,

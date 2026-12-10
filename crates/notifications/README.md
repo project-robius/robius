@@ -59,7 +59,8 @@ robius_notifications::request_permission(PermissionOptions::new(), |allowed| {
 
 The metadata you attach with `add_metadata` comes back with every interaction,
 so you can route it (e.g. which conversation to open) without keeping your own
-bookkeeping.
+bookkeeping. Only a tap on a Windows conversation header carries none (see
+Message layout below).
 
 ## Platform behavior
 
@@ -142,6 +143,66 @@ How a conversation looks on each platform:
 | iOS, macOS | title = sender, subtitle = conversation name; communication rendering with the `apple-communication` feature | title = sender |
 | Windows | title = sender, the conversation name as attribution, its icon as the logo | title = sender, the conversation's or sender's icon as the logo |
 | Linux | summary = conversation name, body = "Sender: text" | summary = sender |
+
+### Message layout
+
+Messaging apps on iOS, macOS and Windows show each message as its own
+notification, stacked by conversation. `MessageLayout::Native` does the same
+there, and shows one notification elsewhere, like the default
+`MessageLayout::Combined`. Every message needs an id then, and each one can
+carry metadata of its own:
+
+```rust,no_run
+use std::time::SystemTime;
+use robius_notifications::{Conversation, Message, MessageLayout, Notification, Person};
+
+let riley = Person::new("@riley:example.org", "Riley");
+Notification::new()
+    .set_id("room-42")
+    .set_conversation(Conversation::new("room-42", "Team chat").set_group_conversation(true))
+    .set_message_layout(MessageLayout::Native)
+    .add_metadata("room", "room-42")
+    .add_message(
+        Message::new(riley.clone(), "Are we still on?", SystemTime::now())
+            .set_id("$event-1")
+            .add_metadata("event", "$event-1"),
+    )
+    .add_message(
+        Message::new(riley, "See you at 10", SystemTime::now())
+            .set_id("$event-2")
+            .add_metadata("event", "$event-2"),
+    )
+    .show()?;
+# Ok::<(), robius_notifications::Error>(())
+```
+
+- A message's metadata goes on top of the notification's, replacing its pairs
+  with the same keys. A message's own notification carries its message's, and
+  one that combines messages carries its newest message's, in either layout.
+- Interactions with a message's notification report the conversation
+  notification's id (`room-42` above), with that message's metadata, and a tap
+  on the conversation's header on Windows reports that id with no metadata.
+  `get_active_notification_ids` reports that id once, and `cancel` and
+  `update_after_reply` take it for all of the messages.
+- As with one notification, show every message you want shown each time. The
+  crate removes the notifications of messages that are gone, updates the ones
+  that changed without alerting, and posts the new ones, of which only the
+  newest alerts. One the user dismissed stays gone while the app runs.
+- `set_only_alert_once` and `set_replace_only` go by the whole conversation:
+  the newest new message doesn't alert if any of its notifications was showing,
+  and nothing shows once none of them is showing or queued.
+- Each message's notification takes its message's time, which Windows shows,
+  and otherwise the notification's options, its image included. iOS and macOS
+  show when it was posted or last updated instead, and posting or updating an
+  older message's notification updates the newer ones too, so the newest stays
+  on top. It never reports a dismissal and never has a progress bar.
+- Scheduled notifications stay combined, and so does everything before iOS 15
+  and macOS 12, which can't post an older message without a banner. A combined
+  show of an id replaces its message notifications, and a scheduled one takes
+  them down right away, not when it shows.
+- Windows stacks a conversation's toasts under a header with its name, and
+  keeps about 20 toasts per app, so a busy conversation can push out other
+  conversations' toasts.
 
 ## Quiet updates
 
@@ -421,14 +482,18 @@ comes back, and the callback waits until then.
 
 A notification carries at most 16 metadata pairs, with no NUL in keys or
 values, and at most `MAX_PORTABLE_METADATA_LEN` (512) bytes of keys and values
-together. Every platform checks this, so a notification that works on one works
-on all. Windows sets the number: it copies the metadata into the toast's
-arguments and each button's, inside a 5 KB payload, and 512 bytes always fit
-with an id of up to 255 bytes, up to three buttons or quick replies whose ids
-are at most 32 bytes (an `&`, `<`, `>`, `"` or `'` counts as its XML escape),
-and one of Windows' own sounds. The crate trims text to fit, and as a last
-resort drops the timestamp, the longer banner duration, and the send button
-next to a quick reply's field.
+together, and so does each of its messages' metadata on top of it. Every
+platform checks this, so a notification that works on one works on all. Windows
+sets the number: it copies the metadata into the toast's arguments and each
+button's, inside a 5 KB payload, and 512 bytes always fit with an id of up to
+255 bytes, up to three buttons or quick replies whose ids are at most 32 bytes
+(an `&`, `<`, `>`, `"` or `'` counts as its XML escape), and one of Windows'
+own sounds. A message's own toast (`MessageLayout::Native`) has the
+notification's id, one separator byte and the message's id as its id, and a
+conversation header that carries no metadata, so 512 bytes fit there when the
+two ids take at most 254 bytes together. The crate trims text and shortens or
+drops that header to fit, and as a last resort drops the timestamp, the longer
+banner duration, and the send button next to a quick reply's field.
 
 ## App packaging requirements
 
@@ -527,7 +592,8 @@ runs, and a reply typed after it died opens the app instead.
   bytes call for, under `%LOCALAPPDATA%\robius-notifications`. A copy stays
   while one of the app's toasts shows it.
 - Windows 10 1809 or newer.
-- `set_badge_count` and `set_group` do nothing on Windows.
+- `set_badge_count` does nothing on Windows, and `set_group` only picks the
+  header that message toasts stack under.
 
 ## Linux integration
 
@@ -560,7 +626,8 @@ runs, and a reply typed after it died opens the app instead.
 | `set_timestamp` | ✓ | – | ✓ | – |
 | `set_persistent` | ongoing | – | reminder (needs a button) | resident |
 | `set_badge_count` | – | ✓ | – | – |
-| `set_group` | ✓ | ✓ | – | – |
+| `set_group` | ✓ | ✓ | message toasts' header | – |
+| `MessageLayout::Native` | one notification | one per message (iOS 15+, macOS 12+) | one toast per message, under a conversation header | one notification |
 | `set_image` | big picture | attachment | hero image | `image-path` |
 | progress bars | ✓ | – | ✓ | `value` hint |
 | scheduling | in the app | by the OS | by the OS | in the app |

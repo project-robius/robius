@@ -1,11 +1,12 @@
 use std::{
+    collections::HashSet,
     path::{Path, PathBuf},
     time::{Duration, SystemTime},
 };
 
 use crate::{
     conversation::{Conversation, Message},
-    Error, Result,
+    sys, Error, Result,
 };
 
 /// The most metadata (every key and value, in UTF-8 bytes) a notification can carry on every platform.
@@ -17,6 +18,9 @@ const MAX_METADATA_PAIRS: usize = 16;
 /// The most messages a conversation notification keeps on every platform, the newest ones
 /// (Android's `MessagingStyle.MAXIMUM_RETAINED_MESSAGES`).
 pub const MAX_CONVERSATION_MESSAGES: usize = 25;
+
+/// Joins a notification's id and a message's id into the id of that message's own notification.
+pub(crate) const MESSAGE_ID_SEPARATOR: char = '\u{1F}';
 
 /// A system notification builder.
 #[derive(Clone, Debug, Default)]
@@ -111,7 +115,8 @@ impl Notification {
         self
     }
 
-    /// Attaches a key-value pair that comes back in every `Interaction` with it.
+    /// Attaches a key-value pair that comes back in every `Interaction` with it, unless the message
+    /// shown has a pair with that key. A tap on a Windows conversation header carries none.
     #[must_use]
     pub fn add_metadata(mut self, key: impl Into<String>, value: impl Into<String>) -> Self {
         self.options.metadata.push((key.into(), value.into()));
@@ -137,6 +142,13 @@ impl Notification {
     #[must_use]
     pub fn add_message(mut self, message: Message) -> Self {
         self.options.messages.push(message);
+        self
+    }
+
+    /// Sets how it shows its messages: all in one notification (the default), or the platform's way.
+    #[must_use]
+    pub fn set_message_layout(mut self, layout: MessageLayout) -> Self {
+        self.options.message_layout = layout;
         self
     }
 
@@ -418,6 +430,18 @@ pub enum Sound {
     Named(String),
 }
 
+/// How a notification shows its conversation's messages.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum MessageLayout {
+    /// One notification shows them all.
+    #[default]
+    Combined,
+    /// One notification per message, stacked by conversation, where messaging apps do that (iOS
+    /// 15+, macOS 12+, Windows), and `Combined` elsewhere. Every message needs an id.
+    Native,
+}
+
 /// Everything a `Notification` was built with, as the backends get it.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub(crate) struct NotificationOptions {
@@ -437,6 +461,8 @@ pub(crate) struct NotificationOptions {
     pub(crate) actions: Vec<Action>,
     pub(crate) conversation: Option<Conversation>,
     pub(crate) messages: Vec<Message>,
+    /// Once `show` hands the options to a backend, `Native` means they split.
+    pub(crate) message_layout: MessageLayout,
     pub(crate) only_alert_once: bool,
     pub(crate) reports_dismissal: bool,
     pub(crate) replace_only: bool,
@@ -463,7 +489,7 @@ impl NotificationOptions {
         let id_is_valid = if self.id.is_empty() {
             !self.replace_only
         } else {
-            is_valid_id(&self.id)
+            is_valid_notification_id(&self.id)
         };
 
         let actions_are_valid = self.actions.iter().all(|action| {
@@ -477,17 +503,13 @@ impl NotificationOptions {
                     == 1
         });
 
-        let metadata_len: usize = self
-            .metadata
-            .iter()
-            .map(|(key, value)| key.len() + value.len())
-            .sum();
-        let metadata_is_valid = self.metadata.len() <= MAX_METADATA_PAIRS
-            && metadata_len <= MAX_PORTABLE_METADATA_LEN
+        // Where a notification splits, each message's metadata goes on top of this, so every
+        // message's has to fit with it.
+        let metadata_is_valid = is_valid_metadata(&self.metadata)
             && self
-                .metadata
+                .messages
                 .iter()
-                .all(|(key, value)| is_valid_id(key) && !value.contains('\0'));
+                .all(|message| is_valid_metadata(&self.get_message_metadata(message)));
 
         let channel_is_valid = self.channel.as_ref().map_or(true, |channel| {
             is_valid_id(&channel.id)
@@ -506,10 +528,16 @@ impl NotificationOptions {
                 && !is_empty_path(&conversation.icon)
         });
 
+        let mut message_ids = HashSet::new();
         let messages_are_valid = self.messages.is_empty()
             || (self.conversation.is_some()
                 && self.messages.iter().all(|message| {
-                    is_valid_id(&message.sender.id)
+                    let message_id_is_valid = match &message.id {
+                        Some(id) => is_valid_notification_id(id) && message_ids.insert(id.as_str()),
+                        None => self.message_layout != MessageLayout::Native,
+                    };
+                    message_id_is_valid
+                        && is_valid_id(&message.sender.id)
                         && !message.sender.name.trim().is_empty()
                         && !is_empty_path(&message.sender.icon)
                         && !message.text.trim().is_empty()
@@ -616,6 +644,26 @@ impl NotificationOptions {
     pub(crate) fn alerts_once(&self) -> bool {
         self.only_alert_once || self.progress.is_some()
     }
+
+    /// Whether the backend posts each message as its own notification. A scheduled one never
+    /// splits, so what the OS holds for later is always one notification.
+    pub(crate) fn splits_messages(&self) -> bool {
+        self.message_layout == MessageLayout::Native
+            && !self.messages.is_empty()
+            && self.scheduled_time.is_none()
+            && sys::splits_messages()
+    }
+
+    /// What interactions with `message` carry: this metadata minus the keys `message` has, then
+    /// `message`'s own pairs.
+    pub(crate) fn get_message_metadata(&self, message: &Message) -> Vec<(String, String)> {
+        self.metadata
+            .iter()
+            .filter(|(key, _)| !message.metadata.iter().any(|(top_key, _)| top_key == key))
+            .chain(&message.metadata)
+            .cloned()
+            .collect()
+    }
 }
 
 /// Replaces NUL with a space, since some platforms can't carry it.
@@ -628,6 +676,24 @@ pub(crate) fn sanitize_text(text: &mut String) {
 /// Whether `id` can name something on every platform: not blank, and no NUL.
 pub(crate) fn is_valid_id(id: &str) -> bool {
     !id.trim().is_empty() && !id.contains('\0')
+}
+
+/// Like `is_valid_id`, without the separator a message's own notification has in its id.
+pub(crate) fn is_valid_notification_id(id: &str) -> bool {
+    is_valid_id(id) && !id.contains(MESSAGE_ID_SEPARATOR)
+}
+
+/// Whether `metadata` fits every platform's budget, with valid keys and no NUL in its values.
+fn is_valid_metadata(metadata: &[(String, String)]) -> bool {
+    let len: usize = metadata
+        .iter()
+        .map(|(key, value)| key.len() + value.len())
+        .sum();
+    metadata.len() <= MAX_METADATA_PAIRS
+        && len <= MAX_PORTABLE_METADATA_LEN
+        && metadata
+            .iter()
+            .all(|(key, value)| is_valid_id(key) && !value.contains('\0'))
 }
 
 fn is_blank(text: &Option<String>) -> bool {

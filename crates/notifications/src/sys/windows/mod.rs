@@ -28,6 +28,7 @@ use crate::{
     callback::Callback,
     dispatch,
     identity::{AppIdentity, Launch},
+    keep_first_error,
     lifetime::Pause,
     notification::NotificationOptions,
     show::ReplyUpdateOptions,
@@ -45,6 +46,10 @@ const EXIT_PAUSE_TIMEOUT: Duration = Duration::from_secs(1);
 
 pub(crate) fn get_unavailable_error() -> Option<Error> {
     identity::is_elevated().then_some(Error::Unsupported)
+}
+
+pub(crate) fn splits_messages() -> bool {
+    true
 }
 
 pub(crate) fn register_app(app: &AppIdentity) -> Result<Launch> {
@@ -214,17 +219,4 @@ fn delete_file(path: &Path) -> Result<()> {
         Err(error) if error.kind() != io::ErrorKind::NotFound => Err(error.into()),
         _ => Ok(()),
     }
-}
-
-/// Every one of `results` has run; the first error is returned and the rest are logged.
-fn keep_first_error(results: impl IntoIterator<Item = Result<()>>) -> Result<()> {
-    let mut first = Ok(());
-    for result in results {
-        match result {
-            Err(error) if first.is_ok() => first = Err(error),
-            Err(error) => log_warn!("another notification call failed too: {error}"),
-            Ok(()) => {}
-        }
-    }
-    first
 }

@@ -70,6 +70,8 @@ pub struct Message {
     pub(crate) sender: Person,
     pub(crate) text: String,
     pub(crate) timestamp: SystemTime,
+    pub(crate) id: Option<String>,
+    pub(crate) metadata: Vec<(String, String)>,
 }
 
 impl Message {
@@ -79,6 +81,23 @@ impl Message {
             sender,
             text: text.into(),
             timestamp,
+            id: None,
+            metadata: Vec::new(),
         }
+    }
+
+    /// Sets a stable id (e.g. an event id), which `MessageLayout::Native` needs.
+    #[must_use]
+    pub fn set_id(mut self, id: impl Into<String>) -> Self {
+        self.id = Some(id.into());
+        self
+    }
+
+    /// Attaches a key-value pair that interactions with this message get, on top of the
+    /// notification's metadata. A notification that combines messages carries its newest one's.
+    #[must_use]
+    pub fn add_metadata(mut self, key: impl Into<String>, value: impl Into<String>) -> Self {
+        self.metadata.push((key.into(), value.into()));
+        self
     }
 }

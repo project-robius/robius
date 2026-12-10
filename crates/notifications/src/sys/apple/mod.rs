@@ -9,6 +9,7 @@ mod launch;
 mod pending_work;
 
 use std::{
+    iter,
     path::{Path, PathBuf},
     ptr::NonNull,
     sync::{
@@ -53,6 +54,7 @@ use crate::{
     notification::NotificationOptions,
     read_image_extension,
     show::ReplyUpdateOptions,
+    split::{self, Step},
     Error, NotificationSettings, PermissionOptions, Result, SettingsScope, Sound, Urgency,
 };
 
@@ -60,6 +62,8 @@ use crate::{
 const METADATA_KEY: &str = "robius.metadata";
 /// The userInfo key that marks a passive notification, for systems without interruption levels.
 const PASSIVE_KEY: &str = "robius.passive";
+/// The userInfo key a message's own notification keeps its fingerprint under.
+const FINGERPRINT_KEY: &str = "robius.fingerprint";
 
 pub(crate) const SUPPORTED: bool = true;
 /// The OS fires scheduled requests itself, even after the app exits.
@@ -74,6 +78,11 @@ pub(crate) fn get_unavailable_error() -> Option<Error> {
     let is_app_bundle =
         *IS_APP_BUNDLE.get_or_init(|| autoreleasepool(|_| ensure_app_bundle().is_ok()));
     (!is_app_bundle).then_some(Error::NoAppBundle)
+}
+
+/// Older messages repost without a banner, which takes passive delivery (iOS 15, macOS 12).
+pub(crate) fn splits_messages() -> bool {
+    objc2::available!(ios = 15.0, macos = 12.0)
 }
 
 pub(crate) fn register_app(_identity: &AppIdentity) -> Result<Launch> {
@@ -96,53 +105,84 @@ pub(crate) fn show(options: &NotificationOptions) -> Result<()> {
         let center = get_notification_center()?;
         // Without our delegate installed, a foregrounded app shows nothing.
         ensure_delegate(center);
-        let is_showing = (options.replace_only || options.alerts_once())
-            && is_listed(get_delivered_requests(center), &options.id);
-        if options.replace_only
-            && !is_showing
-            && !is_listed(get_pending_requests(center), &options.id)
-        {
+        // Where messages split, even a combined show takes the place of its message notifications.
+        let listed = if splits_messages() || options.replace_only || options.alerts_once() {
+            list_notifications_of(center, &options.id)?
+        } else {
+            Vec::new()
+        };
+        if options.splits_messages() {
+            let mut removed_any = false;
+            let result = split::plan_show(options, &listed).run(|step| match step {
+                Step::Remove(id) => {
+                    remove_requests(center, [id]);
+                    removed_any = true;
+                    Ok(())
+                }
+                Step::Post(post) => {
+                    add_request(center, &post.options, post.is_quiet, Some(post.fingerprint))
+                }
+            });
+            if removed_any {
+                wait_until_sent(center);
+            }
+            return result;
+        }
+        if options.replace_only && listed.is_empty() {
             return Ok(());
         }
-        let content = build_content(center, options, is_showing && options.alerts_once());
-        let image_copy = match &options.image {
-            Some(image) => attach_image(&content, image)?,
-            None => None,
-        };
-        // Conversation notifications get the full communication treatment
-        // (sender avatar, Focus integration) when the feature is enabled.
-        let content = enrich_content(content, options);
-        // A scheduled time becomes an OS-side trigger; no trigger = deliver right
-        // away. Reusing an id replaces the older notification either way, and
-        // cancel() also removes still-pending scheduled requests.
-        let trigger = options.scheduled_time.map(|time| {
-            // Core only passes a future time, but the interval must be > 0,
-            // so we clamp it in case the deadline just passed.
-            let seconds = time
-                .duration_since(SystemTime::now())
-                .unwrap_or(Duration::ZERO)
-                .as_secs_f64()
-                .max(0.001);
-            Retained::into_super(
-                UNTimeIntervalNotificationTrigger::triggerWithTimeInterval_repeats(seconds, false),
-            )
-        });
-        let request = UNNotificationRequest::requestWithIdentifier_content_trigger(
-            &NSString::from_str(&options.id),
-            &content,
-            trigger.as_deref(),
-        );
-        let result = wait_for_answer(
-            |block| center.addNotificationRequest_withCompletionHandler(&request, Some(block)),
-            |error| check_error(error, "adding the notification"),
-        )
-        .unwrap_or_else(|| Err(build_never_answered_error()));
-        // UN only takes the copy away when it accepts the request.
-        if let (Err(_), Some(copy)) = (&result, image_copy) {
-            let _ = std::fs::remove_file(copy);
-        }
-        result
+        remove_message_notifications(center, &options.id, &listed);
+        split::remove_tracked(&options.id);
+        let is_showing = listed.iter().any(|listed| listed.is_delivered);
+        add_request(center, options, is_showing && options.alerts_once(), None)
     })
+}
+
+/// Hands UN the request for `options`, with a message notification's `fingerprint` in it.
+fn add_request(
+    center: &UNUserNotificationCenter,
+    options: &NotificationOptions,
+    is_quiet: bool,
+    fingerprint: Option<u64>,
+) -> Result<()> {
+    let content = build_content(center, options, is_quiet, fingerprint);
+    let image_copy = match &options.image {
+        Some(image) => attach_image(&content, image)?,
+        None => None,
+    };
+    // Conversation notifications get the full communication treatment
+    // (sender avatar, Focus integration) when the feature is enabled.
+    let content = enrich_content(content, options);
+    // A scheduled time becomes an OS-side trigger; no trigger = deliver right
+    // away. Reusing an id replaces the older notification either way, and
+    // cancel() also removes still-pending scheduled requests.
+    let trigger = options.scheduled_time.map(|time| {
+        // Core only passes a future time, but the interval must be > 0,
+        // so we clamp it in case the deadline just passed.
+        let seconds = time
+            .duration_since(SystemTime::now())
+            .unwrap_or(Duration::ZERO)
+            .as_secs_f64()
+            .max(0.001);
+        Retained::into_super(
+            UNTimeIntervalNotificationTrigger::triggerWithTimeInterval_repeats(seconds, false),
+        )
+    });
+    let request = UNNotificationRequest::requestWithIdentifier_content_trigger(
+        &NSString::from_str(&options.id),
+        &content,
+        trigger.as_deref(),
+    );
+    let result = wait_for_answer(
+        |block| center.addNotificationRequest_withCompletionHandler(&request, Some(block)),
+        |error| check_error(error, "adding the notification"),
+    )
+    .unwrap_or_else(|| Err(build_never_answered_error()));
+    // UN only takes the copy away when it accepts the request.
+    if let (Err(_), Some(copy)) = (&result, image_copy) {
+        let _ = std::fs::remove_file(copy);
+    }
+    result
 }
 
 /// Upgrades a conversation notification to a communication notification, falling back to
@@ -172,11 +212,12 @@ pub(crate) fn update_progress(_options: &NotificationOptions) -> Result<()> {
 pub(crate) fn cancel(id: &str) -> Result<()> {
     autoreleasepool(|_| {
         let center = get_notification_center()?;
-        let ids = build_id_list(id);
-        center.removePendingNotificationRequestsWithIdentifiers(&ids);
-        center.removeDeliveredNotificationsWithIdentifiers(&ids);
+        // Its message notifications go with it, though it still goes if UN won't list them.
+        let listed = list_notifications_of(center, id);
+        let listed_ids = listed.iter().flatten().map(|listed| listed.id.as_str());
+        remove_requests(center, iter::once(id).chain(listed_ids));
         wait_until_sent(center);
-        Ok(())
+        listed.map(drop)
     })
 }
 
@@ -337,7 +378,9 @@ pub(crate) fn get_active_notification_ids(callback: Callback<Vec<String>>) {
     let ids = autoreleasepool(|_| {
         let requests = get_delivered_requests(get_notification_center()?)
             .ok_or_else(build_never_answered_error)?;
-        Ok(requests.into_iter().map(|request| request.id).collect())
+        Ok(split::get_parent_ids(
+            requests.into_iter().map(|request| request.id),
+        ))
     });
     callback.send(ids);
 }
@@ -459,6 +502,7 @@ fn build_content(
     center: &UNUserNotificationCenter,
     options: &NotificationOptions,
     is_quiet: bool,
+    fingerprint: Option<u64>,
 ) -> Retained<UNMutableNotificationContent> {
     let content = UNMutableNotificationContent::new();
     if let Some(title) = options.display_title() {
@@ -525,7 +569,7 @@ fn build_content(
         content.setRelevanceScore(1.0);
     }
     // userInfo holds the metadata as a flat [k1, v1, ...] array, keeping order and duplicate keys
-    // like the other backends, plus the passive flag.
+    // like the other backends, plus the passive flag and the fingerprint.
     let mut keys = Vec::new();
     let mut values: Vec<Retained<NSObject>> = Vec::new();
     if !options.metadata.is_empty() {
@@ -543,8 +587,14 @@ fn build_content(
             NSNumber::new_bool(true),
         )));
     }
+    if let Some(fingerprint) = fingerprint {
+        keys.push(ns_string!(FINGERPRINT_KEY));
+        values.push(Retained::into_super(NSString::from_str(
+            &split::encode_fingerprint(fingerprint),
+        )));
+    }
     let user_info = NSDictionary::from_retained_objects(&keys, &values);
-    // All plist-safe types (strings in an array, and a number), which is what userInfo wants.
+    // All plist-safe types (strings, an array of them, and a number), which is what userInfo wants.
     unsafe { content.setUserInfo(&Retained::cast_unchecked(user_info)) };
     // progress, timestamp, persistent and lock_screen_visibility have no
     // UNNotification equivalent, so they're ignored here.
@@ -660,13 +710,23 @@ fn wait_until_sent(center: &UNUserNotificationCenter) {
 struct RequestIds {
     id: String,
     category_id: String,
+    /// The fingerprint a message notification was posted with.
+    fingerprint: Option<u64>,
 }
 
 impl RequestIds {
     fn of(request: &UNNotificationRequest) -> Self {
+        let content = request.content();
+        let fingerprint = content
+            .userInfo()
+            .objectForKey(ns_string!(FINGERPRINT_KEY))
+            .and_then(|value| {
+                split::decode_fingerprint(&value.downcast_ref::<NSString>()?.to_string())
+            });
         Self {
             id: request.identifier().to_string(),
-            category_id: request.content().categoryIdentifier().to_string(),
+            category_id: content.categoryIdentifier().to_string(),
+            fingerprint,
         }
     }
 }
@@ -699,12 +759,62 @@ fn get_pending_requests(center: &UNUserNotificationCenter) -> Option<Vec<Request
     )
 }
 
-fn is_listed(requests: Option<Vec<RequestIds>>, id: &str) -> bool {
-    requests.is_some_and(|requests| requests.iter().any(|request| request.id == id))
+/// What UN has for notification `id`, delivered or pending: itself and its messages' notifications.
+fn list_notifications_of(
+    center: &UNUserNotificationCenter,
+    id: &str,
+) -> Result<Vec<split::Listed>> {
+    // Pending goes first, so a request that fires in between still shows up in one of them.
+    let pending = get_pending_requests(center).ok_or_else(build_never_answered_error)?;
+    let delivered = get_delivered_requests(center).ok_or_else(build_never_answered_error)?;
+    let requests = pending
+        .into_iter()
+        .map(|request| (request, false))
+        .chain(delivered.into_iter().map(|request| (request, true)));
+    Ok(requests
+        .filter(|(request, _)| {
+            request.id == id || split::is_message_notification_of(&request.id, id)
+        })
+        .map(|(request, is_delivered)| split::Listed {
+            id: request.id,
+            is_delivered,
+            fingerprint: request.fingerprint,
+        })
+        .collect())
 }
 
-fn build_id_list(id: &str) -> Retained<NSArray<NSString>> {
-    NSArray::from_retained_slice(&[NSString::from_str(id)])
+/// Removes the delivered and pending notifications with these ids.
+fn remove_requests(
+    center: &UNUserNotificationCenter,
+    ids: impl IntoIterator<Item = impl AsRef<str>>,
+) {
+    let ids = build_id_list(ids);
+    center.removePendingNotificationRequestsWithIdentifiers(&ids);
+    center.removeDeliveredNotificationsWithIdentifiers(&ids);
+}
+
+/// Removes the message notifications in `listed` that belong to notification `id`.
+fn remove_message_notifications(
+    center: &UNUserNotificationCenter,
+    id: &str,
+    listed: &[split::Listed],
+) {
+    let children: Vec<&str> = listed
+        .iter()
+        .filter(|listed| split::is_message_notification_of(&listed.id, id))
+        .map(|listed| listed.id.as_str())
+        .collect();
+    if !children.is_empty() {
+        remove_requests(center, children);
+    }
+}
+
+fn build_id_list(ids: impl IntoIterator<Item = impl AsRef<str>>) -> Retained<NSArray<NSString>> {
+    let ids: Vec<Retained<NSString>> = ids
+        .into_iter()
+        .map(|id| NSString::from_str(id.as_ref()))
+        .collect();
+    NSArray::from_retained_slice(&ids)
 }
 
 /// The OS's answer as a result: UN's "not allowed" is the user's choice, anything else a failure.
@@ -748,9 +858,21 @@ pub(crate) fn update_after_reply(id: &str, update: ReplyUpdateOptions) -> Result
     let removed = if update.is_sent && !is_replaced {
         autoreleasepool(|_| {
             let center = get_notification_center()?;
-            center.removeDeliveredNotificationsWithIdentifiers(&build_id_list(id));
+            let listed = list_notifications_of(center, id);
+            let children: Vec<&str> = listed
+                .iter()
+                .flatten()
+                .filter(|listed| listed.is_delivered && listed.id != id)
+                .map(|listed| listed.id.as_str())
+                .collect();
+            let ids = iter::once(id).chain(children.iter().copied());
+            center.removeDeliveredNotificationsWithIdentifiers(&build_id_list(ids));
+            // We forget just the ones we remove, so a message the user dismissed stays gone.
+            for child in children {
+                split::remove_tracked(child);
+            }
             wait_until_sent(center);
-            Ok(())
+            listed.map(drop)
         })
     } else {
         Ok(())

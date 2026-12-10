@@ -41,6 +41,8 @@ mod notification;
 mod schedule;
 mod settings;
 mod show;
+#[cfg(any(target_vendor = "apple", target_os = "windows"))]
+mod split;
 mod sys;
 
 use std::{
@@ -60,8 +62,8 @@ pub use interaction::{
 };
 pub use lifetime::{on_app_exit, set_has_pending_work, set_idle_handler};
 pub use notification::{
-    Action, LockScreenVisibility, Notification, NotificationChannel, Progress, SemanticAction,
-    Sound, Urgency, MAX_CONVERSATION_MESSAGES, MAX_PORTABLE_METADATA_LEN,
+    Action, LockScreenVisibility, MessageLayout, Notification, NotificationChannel, Progress,
+    SemanticAction, Sound, Urgency, MAX_CONVERSATION_MESSAGES, MAX_PORTABLE_METADATA_LEN,
 };
 pub use settings::{NotificationSettings, PermissionOptions, SettingsScope};
 pub use show::{
@@ -138,6 +140,23 @@ pub(crate) fn read_image_extension(path: &Path) -> Option<&'static str> {
 /// Locks `mutex`, even if a panic poisoned it.
 pub(crate) fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// Every one of `results` has run; the first error is returned and the rest are logged.
+#[cfg_attr(
+    not(any(target_vendor = "apple", target_os = "windows")),
+    allow(dead_code)
+)]
+pub(crate) fn keep_first_error(results: impl IntoIterator<Item = Result<()>>) -> Result<()> {
+    let mut first = Ok(());
+    for result in results {
+        match result {
+            Err(error) if first.is_ok() => first = Err(error),
+            Err(error) => log_warn!("another notification call failed too: {error}"),
+            Ok(()) => {}
+        }
+    }
+    first
 }
 
 /// 64-bit FNV-1a, a tiny hash that, unlike std's, stays the same across runs and Rust versions.
