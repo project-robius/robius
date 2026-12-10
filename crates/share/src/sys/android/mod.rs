@@ -10,6 +10,7 @@ use crate::{file_items, shared_text, Error, Result, ShareOptions};
 const RESULT_OK: i32 = 0;
 const RESULT_NO_HANDLER: i32 = 1;
 const RESULT_ERROR: i32 = 2;
+const RESULT_NOT_FOUND: i32 = 3;
 
 pub(crate) fn share(options: ShareOptions) -> Result<()> {
     validate_android_items(&options)?;
@@ -24,16 +25,13 @@ pub(crate) fn share(options: ShareOptions) -> Result<()> {
 }
 
 fn validate_android_items(options: &ShareOptions) -> Result<()> {
-    for file in file_items(options) {
-        if let Some(path) = file.path() {
-            std::fs::metadata(path)?;
-        } else {
-            let Some(uri) = file.uri() else {
-                return Err(Error::InvalidItem);
-            };
-            if !uri.starts_with("content://") && !uri.starts_with("file://") {
-                return Err(Error::UnsupportedItem);
-            }
+    // `ShareSheet::share()` already checked that each path attachment exists.
+    for file in file_items(options).filter(|file| file.path().is_none()) {
+        let Some(uri) = file.uri() else {
+            return Err(Error::InvalidItem);
+        };
+        if !uri.starts_with("content://") && !uri.starts_with("file://") {
+            return Err(Error::UnsupportedItem);
         }
     }
     Ok(())
@@ -116,6 +114,7 @@ fn share_inner(
         RESULT_OK => Ok(()),
         RESULT_NO_HANDLER => Err(Error::NoHandler),
         RESULT_ERROR => Err(Error::Unknown),
+        RESULT_NOT_FOUND => Err(Error::Io(std::io::ErrorKind::NotFound.into())),
         _ => Err(Error::Unknown),
     }
 }

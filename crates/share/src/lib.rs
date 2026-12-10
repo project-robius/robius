@@ -165,8 +165,16 @@ impl ShareSheet {
     ///
     /// The returned result only indicates whether the share sheet was presented.
     /// It does not indicate whether the user chose a target or completed sharing.
+    ///
+    /// If a file attachment doesn't exist, this returns an [`Error::Io`] whose kind is
+    /// [`std::io::ErrorKind::NotFound`]. On Android, that includes a `content://` URI
+    /// for a MediaStore item or document that was deleted, unless this is called
+    /// on Android's main thread, which prepares the share in the background.
     pub fn share(self) -> Result<()> {
         self.options.validate()?;
+        for path in file_items(&self.options).filter_map(SharedFile::path) {
+            std::fs::metadata(path)?;
+        }
         sys::share(self.options)
     }
 }
@@ -278,7 +286,6 @@ pub(crate) fn text_items(options: &ShareOptions) -> Vec<&str> {
         .collect()
 }
 
-#[cfg_attr(not(target_os = "android"), allow(dead_code))]
 pub(crate) fn file_items(options: &ShareOptions) -> impl Iterator<Item = &SharedFile> {
     options.items.iter().filter_map(|item| match item {
         ShareItem::File(file) => Some(file),
@@ -353,6 +360,14 @@ mod tests {
         assert_eq!(files[1].path(), None);
         assert_eq!(files[1].uri(), Some("content://robius/share.png"));
         assert_eq!(files[1].mime_type(), Some("image/png"));
+    }
+
+    #[test]
+    fn missing_file_is_not_found() {
+        let result = ShareSheet::new()
+            .add_file("robius-share-test-file-that-does-not-exist.txt")
+            .share();
+        assert!(matches!(result, Err(Error::Io(e)) if e.kind() == std::io::ErrorKind::NotFound));
     }
 
     #[test]
