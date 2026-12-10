@@ -165,10 +165,11 @@ pub fn unregister_app(identity: &AppIdentity) -> Result<()> {
 /// Records why this process started, which only moves forward: `Normal`, `Notification`, `Exit`.
 /// Backends may call it before anything fallible, so a failed registration can't hide the launch.
 pub(crate) fn set_launch(launch: Launch) {
-    let previous = LAUNCH.fetch_update(SeqCst, SeqCst, |current| {
-        (current == Launch::Normal as u8 || launch == Launch::Exit).then_some(launch as u8)
-    });
-    if previous == Ok(Launch::Normal as u8) && launch == Launch::Notification {
+    if launch == Launch::Exit {
+        LAUNCH.store(Launch::Exit as u8, SeqCst);
+    } else if LAUNCH.compare_exchange(Launch::Normal as u8, launch as u8, SeqCst, SeqCst).is_ok()
+        && launch == Launch::Notification
+    {
         lifetime::watch_for_idle();
     }
 }
