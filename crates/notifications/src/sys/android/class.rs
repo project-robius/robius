@@ -1,244 +1,217 @@
-use std::sync::OnceLock;
+//! The crate's Java classes, loaded from the dex `build.rs` compiles, and the natives they call.
+
+use std::{
+    ffi::c_void,
+    panic::{catch_unwind, AssertUnwindSafe},
+    sync::{
+        atomic::{AtomicBool, Ordering::SeqCst},
+        Mutex, OnceLock,
+    },
+};
 
 use jni::{
-    objects::{GlobalRef, JClass, JObject, JObjectArray, JString, JValueGen},
-    sys::{jboolean, jint, jlong},
+    objects::{GlobalRef, JClass, JObject, JValue},
+    sys::{jboolean, jlong},
     JNIEnv, NativeMethod,
 };
 
-use crate::{Interaction, InteractionKind, PermissionCallback, Result};
+use super::{
+    build_optional_string,
+    completion::{CompletionInner, Hold},
+    intent, run_after_os_effects, take_exception,
+};
+use crate::{callback::Callback, dispatch, lock, schedule, Result};
 
-const NOTIFICATIONS_BYTECODE: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/classes.dex"));
+/// Every `.java` file in `src/sys/android/java`, compiled by `build.rs`.
+const DEX: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/classes.dex"));
 
-// NOTE: This must be kept in sync with `Notifications.java`.
-const INTERACTION_CALLBACK_NAME: &str = "rustInteractionCallback";
-// NOTE: This must be kept in sync with the signature of `rust_interaction_callback`,
-//       and the signature specified in `Notifications.java`.
-const INTERACTION_CALLBACK_SIGNATURE: &str =
-    "(Ljava/lang/String;ILjava/lang/String;Ljava/lang/String;[Ljava/lang/String;[Ljava/lang/String;)V";
+static NOTIFICATIONS: OnceLock<GlobalRef> = OnceLock::new();
+static LOADING: Mutex<()> = Mutex::new(());
+static STATUS_ICON: OnceLock<&'static [u8]> = OnceLock::new();
+static HAS_GIVEN_STATUS_ICON: AtomicBool = AtomicBool::new(false);
 
-// NOTE: This must be kept in sync with `NotificationPermissionFragment.java`.
-const PERMISSION_CALLBACK_NAME: &str = "rustPermissionCallback";
-// NOTE: This must be kept in sync with the signature of `rust_permission_callback`,
-//       and the signature specified in `NotificationPermissionFragment.java`.
-const PERMISSION_CALLBACK_SIGNATURE: &str = "(JZ)V";
-
-// Interaction kinds passed in from Java; must match the `KIND_*` constants in `Notifications.java`.
-const KIND_ACTIVATED: jint = 0;
-const KIND_DISMISSED: jint = 1;
-const KIND_ACTION: jint = 2;
-const KIND_REPLY: jint = 3;
-
-// NOTE: The signature of this function must be kept in sync with
-// `INTERACTION_CALLBACK_SIGNATURE` above.
-unsafe extern "C" fn rust_interaction_callback<'a>(
-    mut env: JNIEnv<'a>,
-    _: JClass<'a>,
-    notification_id: JString<'a>,
-    kind: jint,
-    action_id: JString<'a>,
-    reply_text: JString<'a>,
-    metadata_keys: JObjectArray<'a>,
-    metadata_values: JObjectArray<'a>,
-) {
-    // Unwinding into the JVM would abort the process, so nothing below is
-    // allowed to escape as a panic.
-    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
-    // Read all JNI data up front, while we still hold the env on the Java
-    // callback thread (usually the Android main thread).
-    let Some(notification_id) = optional_jstring(&mut env, &notification_id) else {
-        return;
-    };
-    let kind = match kind {
-        KIND_ACTIVATED => InteractionKind::Activated,
-        KIND_DISMISSED => InteractionKind::Dismissed,
-        KIND_ACTION => InteractionKind::Action {
-            id: optional_jstring(&mut env, &action_id).unwrap_or_default(),
-        },
-        KIND_REPLY => InteractionKind::Reply {
-            action_id: optional_jstring(&mut env, &action_id).unwrap_or_default(),
-            text: optional_jstring(&mut env, &reply_text).unwrap_or_default(),
-        },
-        _ => return,
-    };
-    let metadata = read_metadata(&mut env, &metadata_keys, &metadata_values);
-
-    let interaction = Interaction {
-        notification_id,
-        kind,
-        metadata,
-    };
-
-    // Hand it to the app on a background thread, so its handler can block
-    // without freezing the Android main thread.
-    std::thread::spawn(move || crate::deliver_interaction(interaction));
-    }));
+pub(super) fn set_status_icon(png: &'static [u8]) {
+    let _ = STATUS_ICON.set(png);
 }
 
-// NOTE: The signature of this function must be kept in sync with
-// `PERMISSION_CALLBACK_SIGNATURE` above.
-unsafe extern "C" fn rust_permission_callback<'a>(
-    _env: JNIEnv<'a>,
-    _: JClass<'a>,
-    callback_ptr: jlong,
-    granted: jboolean,
-) {
-    // As above: never unwind into the JVM.
-    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
-    let callback_ptr = callback_ptr as *mut PermissionCallback;
-    if callback_ptr.is_null() {
-        return;
-    }
-
-    // SAFETY: This pointer was created by `Box::into_raw` in `request_permission`.
-    // The Java side invokes this callback exactly once.
-    let callback = *unsafe { Box::from_raw(callback_ptr) };
-
-    // Run the app's callback on a background thread, so it can block if needed
-    // without freezing the Android main thread.
-    std::thread::spawn(move || callback(Ok(granted != 0)));
-    }));
-}
-
-fn optional_jstring(env: &mut JNIEnv<'_>, value: &JString<'_>) -> Option<String> {
-    if value.as_raw().is_null() {
-        return None;
-    }
-    env.get_string(value).ok().map(String::from)
-}
-
-/// Reads the parallel key/value arrays back into metadata pairs.
-fn read_metadata(
+/// `Notifications`, loaded and set up by the first call that needs it, which also hands Java the
+/// status icon once there is one.
+pub(super) fn get_notifications_class(
     env: &mut JNIEnv<'_>,
-    keys: &JObjectArray<'_>,
-    values: &JObjectArray<'_>,
-) -> Vec<(String, String)> {
-    if keys.as_raw().is_null() || values.as_raw().is_null() {
-        return Vec::new();
-    }
-    let count = match (env.get_array_length(keys), env.get_array_length(values)) {
-        (Ok(keys_len), Ok(values_len)) => keys_len.min(values_len),
-        _ => return Vec::new(),
-    };
-
-    let mut metadata = Vec::with_capacity(count as usize);
-    for index in 0..count {
-        let pair = env.get_object_array_element(keys, index).and_then(|key| {
-            env.get_object_array_element(values, index)
-                .map(|value| (key, value))
-        });
-        let Ok((key, value)) = pair else {
-            let _ = env.exception_clear();
-            return metadata;
-        };
-        let key = optional_jstring(env, &JString::from(key));
-        let value = optional_jstring(env, &JString::from(value));
-        if let (Some(key), Some(value)) = (key, value) {
-            metadata.push((key, value));
+    context: &JObject<'_>,
+) -> Result<&'static GlobalRef> {
+    if let Some(class) = NOTIFICATIONS.get() {
+        if STATUS_ICON.get().is_none() || HAS_GIVEN_STATUS_ICON.load(SeqCst) {
+            return Ok(class);
         }
     }
-    metadata
-}
-
-static NOTIFICATIONS_CLASS: OnceLock<GlobalRef> = OnceLock::new();
-static PERMISSION_FRAGMENT_CLASS: OnceLock<GlobalRef> = OnceLock::new();
-
-pub(super) fn get_notifications_class(env: &mut JNIEnv<'_>) -> Result<&'static GlobalRef> {
-    load_classes(env)?;
-    Ok(NOTIFICATIONS_CLASS.get().expect("set by load_classes"))
-}
-
-pub(super) fn get_permission_fragment_class(env: &mut JNIEnv<'_>) -> Result<&'static GlobalRef> {
-    load_classes(env)?;
-    Ok(PERMISSION_FRAGMENT_CLASS.get().expect("set by load_classes"))
-}
-
-/// Loads both Java classes from one dex loader (so they share a defining class
-/// loader) and registers their Rust native methods.
-fn load_classes(env: &mut JNIEnv<'_>) -> Result<()> {
-    if NOTIFICATIONS_CLASS.get().is_some() && PERMISSION_FRAGMENT_CLASS.get().is_some() {
-        return Ok(());
+    let _loading = lock(&LOADING);
+    let class = match NOTIFICATIONS.get() {
+        Some(class) => class,
+        None => {
+            let class = load(env, context)?;
+            NOTIFICATIONS.get_or_init(|| class)
+        }
+    };
+    if let Some(png) = STATUS_ICON.get() {
+        if !HAS_GIVEN_STATUS_ICON.swap(true, SeqCst) {
+            let given = env.byte_array_from_slice(png).and_then(|png| {
+                env.call_static_method(class, "setStatusIcon", "([B)V", &[JValue::Object(&png)])
+            });
+            // The call that brought us here can still go ahead, with the fallback icon.
+            if let Err(error) = given {
+                let error = take_exception(env).unwrap_or_else(|| error.into());
+                log_error!("couldn't hand Android the status icon: {error}");
+            }
+        }
     }
-
-    let loader = dex_class_loader(env)?;
-
-    let notifications = load_class(env, &loader, "robius.notifications.Notifications")?;
-    register_native_method(
-        env,
-        &notifications,
-        INTERACTION_CALLBACK_NAME,
-        INTERACTION_CALLBACK_SIGNATURE,
-        rust_interaction_callback as *mut _,
-    )?;
-    let notifications = env.new_global_ref(notifications)?;
-
-    let fragment = load_class(
-        env,
-        &loader,
-        "robius.notifications.NotificationPermissionFragment",
-    )?;
-    register_native_method(
-        env,
-        &fragment,
-        PERMISSION_CALLBACK_NAME,
-        PERMISSION_CALLBACK_SIGNATURE,
-        rust_permission_callback as *mut _,
-    )?;
-    let fragment = env.new_global_ref(fragment)?;
-
-    // If another thread won the race, its classes are just as good as ours.
-    let _ = NOTIFICATIONS_CLASS.set(notifications);
-    let _ = PERMISSION_FRAGMENT_CLASS.set(fragment);
-    Ok(())
+    Ok(class)
 }
 
-fn register_native_method<'a>(
-    env: &mut JNIEnv<'a>,
-    class: &JClass<'a>,
-    name: &str,
-    signature: &str,
-    fn_ptr: *mut std::ffi::c_void,
-) -> Result<()> {
-    env.register_native_methods(
-        class,
-        &[NativeMethod {
-            name: name.into(),
-            sig: signature.into(),
-            fn_ptr,
-        }],
-    )
-    .map_err(|e| e.into())
-}
-
-fn dex_class_loader<'a>(env: &mut JNIEnv<'a>) -> Result<JObject<'a>> {
-    const IN_MEMORY_LOADER: &str = "dalvik/system/InMemoryDexClassLoader";
-
-    let byte_buffer = unsafe {
-        env.new_direct_byte_buffer(
-            NOTIFICATIONS_BYTECODE.as_ptr() as *mut u8,
-            NOTIFICATIONS_BYTECODE.len(),
-        )
-    }?;
-
-    Ok(env.new_object(
-        IN_MEMORY_LOADER,
+/// Loads the dex, registers the natives, and runs Java's one-time setup.
+fn load(env: &mut JNIEnv<'_>, context: &JObject<'_>) -> Result<GlobalRef> {
+    // SAFETY: the dex lives as long as the process, and Java only reads it.
+    let dex = unsafe { env.new_direct_byte_buffer(DEX.as_ptr().cast_mut(), DEX.len()) }?;
+    // With a null parent, Android 8 and 9 can't resolve even `java.lang.Object`.
+    let parent = env
+        .call_static_method(
+            "java/lang/ClassLoader",
+            "getSystemClassLoader",
+            "()Ljava/lang/ClassLoader;",
+            &[],
+        )?
+        .l()?;
+    let loader = env.new_object(
+        "dalvik/system/InMemoryDexClassLoader",
         "(Ljava/nio/ByteBuffer;Ljava/lang/ClassLoader;)V",
-        &[
-            JValueGen::Object(&JObject::from(byte_buffer)),
-            JValueGen::Object(&JObject::null()),
-        ],
-    )?)
-}
-
-fn load_class<'a>(env: &mut JNIEnv<'a>, loader: &JObject<'_>, name: &str) -> Result<JClass<'a>> {
-    let name = env.new_string(name)?;
-    Ok(env
-        .call_method(
-            loader,
+        &[JValue::Object(&dex), JValue::Object(&parent)],
+    )?;
+    let name = env.new_string("robius.notifications.Notifications")?;
+    let class = JClass::from(
+        env.call_method(
+            &loader,
             "loadClass",
             "(Ljava/lang/String;)Ljava/lang/Class;",
-            &[JValueGen::Object(&JObject::from(name))],
+            &[JValue::Object(&name)],
         )?
-        .l()?
-        .into())
+        .l()?,
+    );
+    // These must be kept in sync with the natives `Notifications.java` declares.
+    env.register_native_methods(
+        &class,
+        &[
+            build_native_method(
+                "rustPermissionCallback",
+                "(JZ)V",
+                rust_permission_callback as *mut c_void,
+            ),
+            build_native_method(
+                "rustScheduleWake",
+                "(Ljava/lang/Object;)V",
+                rust_schedule_wake as *mut c_void,
+            ),
+            build_native_method("rustRunCallback", "(J)V", rust_run_callback as *mut c_void),
+            build_native_method(
+                "rustDeliverIntent",
+                "(Landroid/content/Intent;Ljava/lang/Object;)V",
+                rust_deliver_intent as *mut c_void,
+            ),
+        ],
+    )?;
+    let components = robius_android_env::get_toolkit_components();
+    let receiver = build_optional_string(env, components.map(|components| components.receiver))?;
+    let activity = build_optional_string(env, components.map(|components| components.activity))?;
+    let job_service =
+        build_optional_string(env, components.map(|components| components.job_service))?;
+    env.call_static_method(
+        &class,
+        "init",
+        "(Landroid/content/Context;Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;)V",
+        &[
+            JValue::Object(context),
+            JValue::Object(&receiver),
+            JValue::Object(&activity),
+            JValue::Object(&job_service),
+        ],
+    )?;
+    Ok(env.new_global_ref(class)?)
+}
+
+fn build_native_method(name: &str, signature: &str, fn_ptr: *mut c_void) -> NativeMethod {
+    NativeMethod {
+        name: name.into(),
+        sig: signature.into(),
+        fn_ptr,
+    }
+}
+
+/// Hands a Rust closure to Java as a `long`, which Java gives back exactly once.
+pub(super) fn into_java_callback(callback: Box<dyn FnOnce() + Send>) -> jlong {
+    Box::into_raw(Box::new(callback)) as usize as jlong
+}
+
+/// Takes back a closure `into_java_callback` handed to Java. `callback` must come from there,
+/// and be taken back only once.
+pub(super) unsafe fn take_java_callback(callback: jlong) -> Box<dyn FnOnce() + Send> {
+    *Box::from_raw(callback as usize as *mut Box<dyn FnOnce() + Send>)
+}
+
+extern "system" fn rust_permission_callback(
+    mut env: JNIEnv<'_>,
+    _: JClass<'_>,
+    callback: jlong,
+    is_granted: jboolean,
+) {
+    // Unwinding into Java would abort the process.
+    let _ = catch_unwind(|| {
+        // SAFETY: `request_permission` made it with `Box::into_raw`, and Java delivers it once.
+        let callback = unsafe { Box::from_raw(callback as usize as *mut Callback<bool>) };
+        callback.send(Ok(is_granted != 0));
+    });
+    clear_exception(&mut env);
+}
+
+/// The alarm went off. Its broadcast goes on until the due notifications reach Android, since the
+/// device can sleep again once it ends.
+extern "system" fn rust_schedule_wake(mut env: JNIEnv<'_>, _: JClass<'_>, hold: JObject<'_>) {
+    let _ = catch_unwind(AssertUnwindSafe(|| {
+        schedule::wake();
+        match env.new_global_ref(&hold) {
+            Ok(hold) => {
+                let hold = CompletionInner::new(Hold::Broadcast(hold));
+                dispatch::submit(move || run_after_os_effects(Box::new(move || drop(hold))));
+            }
+            // Java's own deadline still finishes the broadcast.
+            Err(error) => log_error!("couldn't keep the notification alarm's broadcast: {error}"),
+        }
+    }));
+    clear_exception(&mut env);
+}
+
+extern "system" fn rust_run_callback(mut env: JNIEnv<'_>, _: JClass<'_>, callback: jlong) {
+    let _ = catch_unwind(|| {
+        // SAFETY: Java hands each callback back exactly once.
+        let callback = unsafe { take_java_callback(callback) };
+        callback();
+    });
+    clear_exception(&mut env);
+}
+
+extern "system" fn rust_deliver_intent(
+    mut env: JNIEnv<'_>,
+    class: JClass<'_>,
+    intent: JObject<'_>,
+    hold: JObject<'_>,
+) {
+    let _ = catch_unwind(AssertUnwindSafe(|| {
+        intent::receive_from_java(&mut env, &class, &intent, &hold);
+    }));
+    clear_exception(&mut env);
+}
+
+/// Our natives return to Java with nothing pending, so a failure here can't throw there.
+fn clear_exception(env: &mut JNIEnv<'_>) {
+    if let Some(error) = take_exception(env) {
+        log_warn!("a notification callback left a Java exception behind: {error}");
+    }
 }

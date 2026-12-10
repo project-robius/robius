@@ -26,26 +26,6 @@ android-build.workspace = true
 
 
 [features]
-default = ["zbus-async-io"]
-
-## Selects zbus's built-in async-io executor for the Linux backend.
-## The default; irrelevant on non-Linux platforms.
-zbus-async-io = ["zbus/async-io"]
-
-## Backs the Linux backend's D-Bus I/O with tokio instead of zbus's bundled
-## async-io executor. For an app that already depends on tokio, enabling this
-## (with `default-features = false`) drops the whole async-io dependency stack
-## from Linux builds. Irrelevant on non-Linux platforms.
-##
-## Note: zbus still drives this on its own internal runtime rather than your
-## app's, so this is purely a dependency-graph choice, not executor sharing;
-## either way the D-Bus work happens on a thread this crate owns, so calls
-## are safe from anywhere (including inside a tokio runtime).
-##
-## With `default-features = false`, exactly one of `zbus-async-io` or `tokio`
-## must be enabled, or the Linux backend won't compile.
-tokio = ["zbus/tokio"]
-
 ## Enables Apple communication notifications for conversation-style notifications,
 ## where it shows sender/group avatars, Siri & Focus intents, etc. on iOS 15+/macOS 12+.
 ##
@@ -54,11 +34,20 @@ tokio = ["zbus/tokio"]
 ## * In its Info.plist, include `INSendMessageIntent` in the `NSUserActivityTypes` array.
 ##
 ## If you don't specify that, they'll just show up as normal notifications.
-apple-communication = ["dep:objc2-intents", "objc2-foundation/NSData"]
+apple-communication = [
+    "dep:objc2-intents",
+    "objc2-foundation/NSData",
+    "objc2-foundation/NSDate",
+    "objc2-foundation/NSDateInterval",
+]
+
+## Logs failures of calls that return before the OS answers, through the `log` crate.
+log = ["dep:log"]
 
 
 [dependencies]
 cfg-if.workspace = true
+log = { workspace = true, optional = true }
 
 
 [target.'cfg(target_os = "android")'.dependencies]
@@ -68,6 +57,7 @@ robius-android-env.workspace = true
 
 [target.'cfg(target_vendor = "apple")'.dependencies]
 block2.workspace = true
+dispatch2 = { workspace = true, features = ["objc2"] }
 ## "exception" lets us survive UNUserNotificationCenter throwing in an
 ## app bundle the system hasn't registered, instead of aborting the process.
 objc2 = { workspace = true, features = ["exception"] }
@@ -90,11 +80,14 @@ objc2-foundation = { workspace = true, features = [
     "NSDictionary",
     "NSEnumerator",
     "NSError",
+    "NSNotification",
     "NSObject",
+    "NSOperation",
     "NSSet",
     "NSString",
     "NSURL",
     "NSValue",
+    "block2",
 ] }
 objc2-user-notifications = { workspace = true, features = [
     "UNError",
@@ -114,7 +107,13 @@ objc2-user-notifications = { workspace = true, features = [
 
 
 [target.'cfg(target_os = "ios")'.dependencies]
-dispatch2 = { workspace = true, features = ["objc2"] }
+objc2-background-tasks = { workspace = true, features = [
+    "BGTask",
+    "BGTaskRequest",
+    "BGTaskScheduler",
+    "block2",
+    "dispatch2",
+] }
 objc2-ui-kit = { workspace = true, features = [
     "UIApplication",
     "UIResponder",
@@ -124,24 +123,59 @@ objc2-ui-kit = { workspace = true, features = [
 
 [target.'cfg(target_os = "macos")'.dependencies]
 objc2-app-kit = { workspace = true, features = [
+    "NSApplication",
+    "NSDockTile",
+    "NSResponder",
     "NSWorkspace",
 ] }
 
 
-[target.'cfg(target_os = "linux")'.dependencies]
-## The executor backend comes from this crate's `zbus-async-io` (default)
-## or `tokio` feature.
-zbus = { workspace = true, features = ["blocking-api"] }
+## OHOS reports itself as Linux but has no D-Bus, so it gets no backend.
+[target.'cfg(all(target_os = "linux", not(target_env = "ohos")))'.dependencies]
+libc.workspace = true
+zbus = { workspace = true, features = ["async-io", "blocking-api"] }
 
 
 [target.'cfg(target_os = "windows")'.dependencies]
+uuid = { version = "1", default-features = false, features = ["v5"] }
 windows = { workspace = true, features = [
     "Data_Xml_Dom",
     "Foundation",
     "Foundation_Collections",
     "System",
     "UI_Notifications",
+    "Wdk_System_SystemServices",
     "Win32_Foundation",
+    "Win32_Graphics_Imaging",
+    "Win32_Security",
+    "Win32_Storage_Packaging_Appx",
     "Win32_System_Com",
+    "Win32_System_Com_StructuredStorage",
+    "Win32_System_Registry",
+    "Win32_System_SystemInformation",
+    "Win32_System_Threading",
+    "Win32_UI_HiDpi",
+    "Win32_UI_Notifications",
     "Win32_UI_Shell",
+    "Win32_UI_WindowsAndMessaging",
 ] }
+
+
+## What this crate needs in an Android app's manifest. cargo-makepad adds it to any manifest;
+## other hosts add the permissions and the four components by hand (see the README).
+[package.metadata.android-manifest]
+uses-permissions = [
+    "android.permission.POST_NOTIFICATIONS",
+    "android.permission.RECEIVE_BOOT_COMPLETED",
+    "android.permission.ACCESS_NETWORK_STATE",
+]
+toolkit-components = ["intent-receiver", "intent-activity", "keep-alive-service", "job-service"]
+
+## What this crate needs in an iOS app's Info.plist, for retrying unfinished work in the background.
+[package.metadata.ios-info-plist]
+background-modes = ["processing"]                                       # into UIBackgroundModes
+background-task-ids = ["{bundle_id}.robius-notifications.pending-work"]  # into BGTaskSchedulerPermittedIdentifiers
+
+## What an app's uninstaller runs before removing the app: the app itself, with these arguments.
+[package.metadata.uninstaller]
+run-app-with-args = ["--unregister-notifications"]

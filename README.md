@@ -29,6 +29,9 @@ There's also a [status table](#crate--platform-status-table) that shows what eac
   * On Android, it uses `ACTION_OPEN_DOCUMENT`/`ACTION_CREATE_DOCUMENT`, the system Photo Picker, or `MediaStore.Downloads` based on the current Android version (that's automatic, you don't have to pick it yourself).
 * [`robius-location`](crates/location/): gets the device's geolocation from the OS, and handles the permission prompts for you.
   * Differentiates between an OS's cached location and a fresh (just-retrieved) location.
+* [`robius-notifications`](crates/notifications/): shows system notifications and handles user interactions with them: clicks/taps, button presses, quick replies, etc.
+  * This uses `NotificationManager` on Android, `UNUserNotificationCenter` on iOS and macOS, WinRT toasts with a COM activator on Windows, and the `org.freedesktop.Notifications` D-Bus service on Linux.
+  * Interactions still arrive even if the OS has to start your app to deliver them, e.g. a quick reply that gets sent after the app was closed.
 * [`robius-open`](crates/open/): opens a URI/URL in the default system app.
   * Works with `http://`, `tel:`, `mailto:`, `file://`, custom schemes, and more.
   * This uses `NSWorkspace` on macOS, `UIApplication` on iOS, `Intent` on Android, `xdg-open` on Linux, and WinRT's `Launcher` on Windows.
@@ -53,6 +56,7 @@ Symbol legend: ✅ fully supported · ⚠️ partial, or has issues · 🚧 unde
 | [`robius-directories`](crates/directories/) | ✅ Apple Standard Directories (`~/Library/...`) | ✅ Apple Standard Directories (in app sandbox) | ✅ `Context.getFilesDir()`, `getCacheDir()` etc. via [`robius-android-env`] | ✅ Known Folders API | ✅ XDG Base Directory / User Directory |
 | [`robius-file-picker`](crates/file-picker/) | ✅ `NSOpenPanel`, `NSSavePanel` (via [`rfd`]) | ✅ `UIDocumentPickerViewController`, `PHPickerViewController` | ✅ `ACTION_OPEN_DOCUMENT`, `ACTION_CREATE_DOCUMENT`, system Photo Picker, `MediaStore.Downloads` | ✅ `IFileDialog` (via [`rfd`]) | ✅ XDG portal `FileChooser` (via [`rfd`]) |
 | [`robius-location`](crates/location/) | ✅ `CLLocationManager` (CoreLocation) | ✅ `CLLocationManager` (CoreLocation) | ✅ `LocationManager` | ✅ `Geolocator` (`Windows.Devices.Geolocation`, WinRT) | ✅ XDG Location portal, with a `GeoClue` fallback |
+| [`robius-notifications`](crates/notifications/) | ✅ `UNUserNotificationCenter` (UserNotifications) | ✅ `UNUserNotificationCenter` (UserNotifications) | ✅ `NotificationManager` + notification channels | ✅ WinRT toasts (`ToastNotificationManager`) + a COM activator | ✅ `org.freedesktop.Notifications` (D-Bus) |
 | [`robius-open`](crates/open/) | ✅ `NSWorkspace.openURL` | ✅ `UIApplication.openURL` | ✅ `Intent` (`ACTION_VIEW`) | ✅ `Launcher.LaunchUriAsync` (WinRT) | ✅ `xdg-open` |
 | [`robius-share`](crates/share/) | ✅ `NSSharingServicePicker` | ✅ `UIActivityViewController` | ✅ `ACTION_SEND` / `ACTION_SEND_MULTIPLE` via `Intent.createChooser` | ✅ WinRT Share UI (`DataTransferManager`) | ✅ XDG portal "Open With" chooser (`OpenURI` / `OpenFile`), or its `SaveFiles` dialog for multi-item payloads; `xdg-open` fallback |
 | [`robius-speech`](crates/speech/) | ✅ `SFSpeechRecognizer` + `AVAudioEngine` | ✅ `SFSpeechRecognizer` + `AVAudioEngine` | ✅ `SpeechRecognizer` (needs an installed recognition service) | ✅ SAPI dictation (needs an installed speech language) | ❌ no OS-native speech-to-text service exists |
@@ -72,6 +76,7 @@ On Android, most crates support API Level 26 and up (Android 8.0), but we're alw
 | `robius-directories` | 1.64 | None |
 | `robius-file-picker` | 1.88 | 26 |
 | `robius-location` | 1.77 | 26 |
+| `robius-notifications` | 1.77 | 26 |
 | `robius-open` | 1.72 | None |
 | `robius-share` | 1.77 | 26) |
 | `robius-theme` | 1.77 | 26 |
@@ -83,7 +88,9 @@ On Android, most crates support API Level 26 and up (Android 8.0), but we're alw
 ### Calling from the main UI thread
 Due to platform requirements, most functions exposed by `robius` crates need to be invoked from the main UI thread. This is enforced at runtime and will return an error if mis-used.
 
-The one exception is `robius-file-picker`, which can be invoked on any thread (it will jump to the main thread if the platform requires it), and the "file picked" callback always gets run on a separate native OS thread.
+The exceptions are `robius-file-picker` and `robius-notifications`.
+`robius-file-picker` can be invoked on any thread (it will jump to the main thread if the platform requires it), and the "file picked" callback always gets run on a separate native OS thread.
+`robius-notifications` runs every callback on a thread of its own and can be called from any thread, except `register_app`, which must be called first on the main UI thread.
 
 
 [`robius-android-env`]: https://github.com/project-robius/robius-android-env

@@ -1,20 +1,63 @@
+//! The backend for platforms without notifications, and the reference for what every backend has.
+//! "Caller" items never wait on the OS (but Windows' election); "OS thread" ones may, in call order.
+
+use std::time::SystemTime;
+
+use super::Scheduling;
 use crate::{
-    ActiveIdsCallback, Error, NotificationOptions, PermissionCallback, Result, SettingsCallback,
-    SettingsScope,
+    callback::Callback,
+    identity::{AppIdentity, Launch},
+    lifetime::Pause,
+    notification::NotificationOptions,
+    show::ReplyUpdateOptions,
+    Error, NotificationSettings, PermissionOptions, Result, SettingsScope,
 };
 
-/// No OS-side scheduling; `show()` uses the crate's in-process fallback timer.
-pub(crate) const NATIVE_SCHEDULING: bool = false;
+/// Whether notifications work here at all.
+pub(crate) const SUPPORTED: bool = false;
+/// Who fires `scheduled_time`: the OS (Apple, Windows), the crate's scheduler (Android, Linux), or nobody.
+pub(crate) const SCHEDULING: Scheduling = Scheduling::Unsupported;
+/// Whether `on_app_exit` has work: false where a UI can go while the process stays (Android, iOS).
+pub(crate) const EXITS_WITH_UI: bool = false;
+/// Whether `open_notification_settings` has a page to open.
+pub(crate) const OPENS_SETTINGS: bool = false;
 
-pub(crate) fn show(_: NotificationOptions) -> Result<()> {
+// Caller:
+
+/// An error every call gets, known without asking the OS (elevated Windows run, no app bundle).
+pub(crate) fn get_unavailable_error() -> Option<Error> {
+    Some(Error::Unsupported)
+}
+
+/// Core has validated `identity`. A backend that can tell a notification launch early records it
+/// with `identity::set_launch` before anything that can fail.
+pub(crate) fn register_app(_identity: &AppIdentity) -> Result<Launch> {
+    Ok(Launch::Normal)
+}
+
+/// Runs when the first handler is set, and only where `get_unavailable_error()` is `None`.
+pub(crate) fn init_interaction_listener() -> Result<()> {
+    Ok(())
+}
+
+/// `on_app_exit`'s platform step; returns within 1 s.
+pub(crate) fn run_exit_steps() {}
+
+// OS thread:
+
+/// Runs once, before the OS thread's first job.
+pub(crate) fn init_os_thread() {}
+
+pub(crate) fn show(_options: &NotificationOptions) -> Result<()> {
     Err(Error::Unsupported)
 }
 
-pub(crate) fn update_progress(_: &NotificationOptions) -> Result<()> {
+/// Dropped if the notification isn't showing.
+pub(crate) fn update_progress(_options: &NotificationOptions) -> Result<()> {
     Err(Error::Unsupported)
 }
 
-pub(crate) fn cancel(_: &str) -> Result<()> {
+pub(crate) fn cancel(_id: &str) -> Result<()> {
     Err(Error::Unsupported)
 }
 
@@ -22,26 +65,97 @@ pub(crate) fn cancel_all() -> Result<()> {
     Err(Error::Unsupported)
 }
 
-pub(crate) fn request_permission(_: PermissionCallback, _provisional: bool) -> Result<()> {
+pub(crate) fn remove_conversation(_conversation_id: &str) -> Result<()> {
     Err(Error::Unsupported)
 }
 
-pub(crate) fn init_interaction_listener() -> Result<()> {
+pub(crate) fn remove_all_conversations() -> Result<()> {
     Err(Error::Unsupported)
 }
 
-pub(crate) fn notification_settings(_: SettingsScope, _: SettingsCallback) -> Result<()> {
+pub(crate) fn update_after_reply(_id: &str, _update: ReplyUpdateOptions) -> Result<()> {
     Err(Error::Unsupported)
 }
 
-pub(crate) fn open_notification_settings(_: SettingsScope) -> Result<()> {
+pub(crate) fn set_app_badge(_count: u32) -> Result<()> {
     Err(Error::Unsupported)
 }
 
-pub(crate) fn active_notification_ids(_: ActiveIdsCallback) -> Result<()> {
+pub(crate) fn set_has_pending_work(_has_pending_work: bool) -> Result<()> {
+    Ok(())
+}
+
+pub(crate) fn request_permission(_options: PermissionOptions, callback: Callback<bool>) {
+    callback.send(Err(Error::Unsupported));
+}
+
+pub(crate) fn get_notification_settings(
+    _scope: SettingsScope,
+    callback: Callback<NotificationSettings>,
+) {
+    callback.send(Err(Error::Unsupported));
+}
+
+pub(crate) fn open_notification_settings(_scope: SettingsScope) -> Result<()> {
     Err(Error::Unsupported)
 }
 
-pub(crate) fn set_app_badge(_: u32) -> Result<()> {
+pub(crate) fn get_active_notification_ids(callback: Callback<Vec<String>>) {
+    callback.send(Err(Error::Unsupported));
+}
+
+/// Core waits for it, both for `unregister_app` and for `--unregister-notifications`.
+pub(crate) fn unregister_app(_identity: &AppIdentity) -> Result<()> {
+    Ok(())
+}
+
+/// Runs each time the pause gets stronger, and returns once no new activation can reach this
+/// process. One already on its way still arrives under `ForIdleCheck`, so the idle check sees it,
+/// and stronger reasons refuse it, so its sender can try the next process.
+pub(crate) fn pause_activations(_reason: Pause) {}
+
+/// Does nothing when not paused.
+pub(crate) fn resume_activations() {}
+
+/// On the callback thread, as an idle process decides to exit: refuses activations for good if
+/// `is_idle` still holds, judged so that none can arrive in between. Returns whether it did.
+pub(crate) fn close_activations_if(is_idle: impl FnOnce() -> bool) -> bool {
+    is_idle()
+}
+
+/// Calls `then` once what earlier jobs handed to the OS has reached it.
+pub(crate) fn run_after_os_effects(then: Box<dyn FnOnce() + Send>) {
+    then();
+}
+
+/// What a `Completion` holds here; dropping it releases the hold. It's `Send + Sync`, since the
+/// OS thread prepares its notice while the app still holds the `Completion`.
+#[derive(Default)]
+pub(crate) struct CompletionInner {}
+
+impl CompletionInner {
+    /// On the OS thread: prepares `notice`, to show if this hold expires before it drops.
+    pub(crate) fn set_unfinished_notice(&self, _notice: NotificationOptions) {}
+
+    /// On the OS thread: takes the notice back, so nothing shows if this hold expires, until
+    /// another one is set.
+    pub(crate) fn clear_unfinished_notice(&self) {}
+
+    /// On the thread that drops the `Completion`: the notice mustn't show from now on, though
+    /// the hold lasts until the app's earlier calls reach the OS. It must return at once.
+    pub(crate) fn stop_unfinished_notice(&self) {}
+}
+
+// Only meaningful where `SCHEDULING` is `InProcess`:
+
+/// A cheap "could a show succeed" check, on the OS thread.
+pub(crate) fn check_available() -> Result<()> {
     Err(Error::Unsupported)
 }
+
+/// Calls `schedule::wake` at this wall-clock time.
+pub(crate) fn wake_at(_deadline: SystemTime) -> Result<()> {
+    Err(Error::Unsupported)
+}
+
+pub(crate) fn cancel_wake() {}

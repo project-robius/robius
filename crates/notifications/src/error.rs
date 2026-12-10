@@ -1,65 +1,45 @@
+use std::fmt;
+
+/// The result of a notification call.
 pub type Result<T> = std::result::Result<T, Error>;
 
-/// Errors encountered when showing or managing system notifications.
+/// Why a notification call failed.
 #[derive(Debug)]
+#[non_exhaustive]
 pub enum Error {
-    /// Couldn't acquire the Android environment.
-    ///
-    /// See the `robius-android-env` crate for more details.
-    AndroidEnvironment,
-    #[cfg(target_os = "android")]
-    Java(jni::errors::Error),
-    #[cfg(target_os = "windows")]
-    Windows(windows::core::Error),
-    #[cfg(target_os = "linux")]
-    DBus(zbus::Error),
-    /// A notification image or other filesystem operation failed.
-    Io(std::io::Error),
-    /// The notification has no title and no body.
+    /// The notification has no title, no body and no messages.
     Empty,
-    /// A notification id, action, channel, or other field was malformed
-    /// or otherwise invalid (e.g., empty or duplicate action ids).
+    /// A field was malformed, e.g. an empty or duplicate id, or a NUL in an id.
     InvalidNotification,
-    /// The user or system hasn't permitted this app to show notifications.
-    ///
-    /// Use [`request_permission`](crate::request_permission) to ask for permission first.
+    /// The app identity was malformed, or `register_app` came twice or too late.
+    InvalidAppIdentity,
+    /// The user or system hasn't allowed this app to show notifications.
     PermissionDenied,
-    /// The app isn't running from a proper app bundle, so the OS has nowhere
-    /// to attribute (or route interactions of) its notifications.
-    ///
-    /// This mainly happens on macOS when running a bare binary (e.g., via
-    /// `cargo run`) instead of a bundled `.app`.
+    /// The app isn't running from an app bundle (macOS `cargo run`).
     NoAppBundle,
-    /// An interaction handler has already been set; only one is allowed.
-    HandlerAlreadySet,
-    /// No notification service is available to show notifications,
-    /// e.g., no notification daemon is running on Linux.
+    /// No notification service is running, e.g. no Linux notification daemon.
     NoService,
-    /// This platform is unsupported.
+    /// An interaction handler was already set.
+    HandlerAlreadySet,
+    /// This platform, or this feature on it, isn't supported.
     Unsupported,
-    /// An unknown error occurred.
-    Unknown,
+    /// Reading a file the notification needs failed, e.g. its image.
+    Io(std::io::Error),
+    /// The OS call failed. The message says why.
+    Platform(String),
 }
 
-#[cfg(target_os = "android")]
-impl From<jni::errors::Error> for Error {
-    fn from(value: jni::errors::Error) -> Self {
-        Self::Java(value)
+impl Error {
+    /// Whether the call can't work in this process at all (`Unsupported` or `NoAppBundle`), so
+    /// trying again won't help.
+    pub fn is_unavailable(&self) -> bool {
+        matches!(self, Self::Unsupported | Self::NoAppBundle)
     }
 }
 
-#[cfg(target_os = "windows")]
-impl From<windows::core::Error> for Error {
-    fn from(value: windows::core::Error) -> Self {
-        Self::Windows(value)
-    }
-}
-
-#[cfg(target_os = "linux")]
-impl From<zbus::Error> for Error {
-    fn from(value: zbus::Error) -> Self {
-        Self::DBus(value)
-    }
+/// What a call reports when the OS lets go of it without answering.
+pub(crate) fn build_never_answered_error() -> Error {
+    Error::Platform("the OS never answered".to_owned())
 }
 
 impl From<std::io::Error> for Error {
@@ -68,25 +48,21 @@ impl From<std::io::Error> for Error {
     }
 }
 
-impl std::fmt::Display for Error {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+impl fmt::Display for Error {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Error::AndroidEnvironment => f.write_str("couldn't access the Android/Java environment"),
-            #[cfg(target_os = "android")]
-            Error::Java(err) => write!(f, "Java error: {err}"),
-            #[cfg(target_os = "windows")]
-            Error::Windows(err) => write!(f, "Windows API error: {err}"),
-            #[cfg(target_os = "linux")]
-            Error::DBus(err) => write!(f, "D-Bus error: {err}"),
-            Error::Io(err) => write!(f, "I/O error: {err}"),
-            Error::Empty => f.write_str("the notification has no title or body"),
-            Error::InvalidNotification => f.write_str("invalid notification field"),
-            Error::PermissionDenied => f.write_str("no permission to show notifications"),
-            Error::NoAppBundle => f.write_str("the app isn't running from an app bundle"),
-            Error::HandlerAlreadySet => f.write_str("an interaction handler was already set"),
-            Error::NoService => f.write_str("no notification service is available"),
-            Error::Unsupported => f.write_str("this platform is unsupported"),
-            Error::Unknown => f.write_str("unknown error"),
+            Self::Empty => f.write_str("the notification has no title, body or messages"),
+            Self::InvalidNotification => f.write_str("a notification field is invalid"),
+            Self::InvalidAppIdentity => {
+                f.write_str("the app identity is invalid, or was registered twice or too late")
+            }
+            Self::PermissionDenied => f.write_str("the app isn't allowed to show notifications"),
+            Self::NoAppBundle => f.write_str("the app isn't running from an app bundle"),
+            Self::NoService => f.write_str("no notification service is running"),
+            Self::HandlerAlreadySet => f.write_str("an interaction handler was already set"),
+            Self::Unsupported => f.write_str("notifications aren't supported here"),
+            Self::Io(error) => write!(f, "I/O error: {error}"),
+            Self::Platform(message) => f.write_str(message),
         }
     }
 }
@@ -94,13 +70,7 @@ impl std::fmt::Display for Error {
 impl std::error::Error for Error {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
-            Error::Io(err) => Some(err),
-            #[cfg(target_os = "android")]
-            Error::Java(err) => Some(err),
-            #[cfg(target_os = "windows")]
-            Error::Windows(err) => Some(err),
-            #[cfg(target_os = "linux")]
-            Error::DBus(err) => Some(err),
+            Self::Io(error) => Some(error),
             _ => None,
         }
     }

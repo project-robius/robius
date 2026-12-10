@@ -1,0 +1,97 @@
+use std::{
+    fmt,
+    sync::{
+        atomic::{AtomicUsize, Ordering::SeqCst},
+        Arc,
+    },
+};
+
+use crate::{dispatch, lifetime, show, sys, Error, Notification, Result};
+
+/// Live `Completion`s, interactions inside a handler call or deferred to the UI, and on Windows
+/// the activators COM holds.
+static PENDING: AtomicUsize = AtomicUsize::new(0);
+
+/// Tells the OS when the app is done with one interaction: drop it once the work is finished.
+/// The OS lets go only after every crate call made before the drop has reached it.
+#[must_use = "dropping a Completion tells the OS this interaction is done"]
+pub struct Completion {
+    hold: Option<Hold>,
+}
+
+impl Completion {
+    /// Wraps a backend's hold and counts it as pending until it's released.
+    pub(crate) fn new(inner: sys::CompletionInner) -> Self {
+        add_pending();
+        Self {
+            hold: Some(Hold(Some(Arc::new(inner)))),
+        }
+    }
+
+    /// If the OS takes the app's running time back before this drops, shows `notice` the platform's
+    /// way; dropping it first removes a notice that hasn't shown yet. The notice needs an id set
+    /// with `set_id`, so the app can cancel it once it has shown.
+    pub fn set_unfinished_notice(&self, notice: Notification) -> Result<()> {
+        if notice.options.id.is_empty() {
+            return Err(Error::InvalidNotification);
+        }
+        let notice = show::prepare_notice(notice.options)?;
+        if let Some(inner) = self.hold.as_ref().and_then(|hold| hold.0.clone()) {
+            dispatch::submit(move || inner.set_unfinished_notice(notice));
+        }
+        Ok(())
+    }
+
+    /// Takes back the notice `set_unfinished_notice` set, e.g. once what it warned about is done
+    /// while other work goes on.
+    pub fn clear_unfinished_notice(&self) {
+        if let Some(inner) = self.hold.as_ref().and_then(|hold| hold.0.clone()) {
+            dispatch::submit(move || inner.clear_unfinished_notice());
+        }
+    }
+}
+
+impl Drop for Completion {
+    fn drop(&mut self) {
+        let Some(hold) = self.hold.take() else {
+            return;
+        };
+        // The app is done now, even though the OS hold waits for its earlier calls.
+        if let Some(inner) = &hold.0 {
+            inner.stop_unfinished_notice();
+        }
+        // Behind every earlier call, then behind whatever the backend still has queued.
+        dispatch::submit(move || sys::run_after_os_effects(Box::new(move || drop(hold))));
+    }
+}
+
+impl fmt::Debug for Completion {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Completion").finish_non_exhaustive()
+    }
+}
+
+/// The backend's hold on the OS. However it gets dropped, the OS is released first,
+/// and only then does the interaction stop counting as pending.
+struct Hold(Option<Arc<sys::CompletionInner>>);
+
+impl Drop for Hold {
+    fn drop(&mut self) {
+        drop(self.0.take());
+        remove_pending();
+    }
+}
+
+pub(crate) fn get_pending_count() -> usize {
+    PENDING.load(SeqCst)
+}
+
+pub(crate) fn add_pending() {
+    PENDING.fetch_add(1, SeqCst);
+}
+
+pub(crate) fn remove_pending() {
+    if PENDING.fetch_sub(1, SeqCst) == 1 {
+        lifetime::queue_idle_check();
+    }
+}

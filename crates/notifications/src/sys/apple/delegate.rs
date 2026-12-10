@@ -1,13 +1,19 @@
+use std::panic::{catch_unwind, AssertUnwindSafe};
+
 use block2::DynBlock;
-use objc2::{define_class, msg_send, rc::Retained, AnyThread};
-use objc2_foundation::{NSObject, NSObjectProtocol};
+use objc2::{define_class, msg_send, rc::Retained, sel, AnyThread};
+use objc2_foundation::{ns_string, NSObject, NSObjectProtocol};
 use objc2_user_notifications::{
     UNNotification, UNNotificationDefaultActionIdentifier, UNNotificationDismissActionIdentifier,
-    UNNotificationPresentationOptions, UNNotificationResponse, UNTextInputNotificationResponse,
-    UNUserNotificationCenter, UNUserNotificationCenterDelegate,
+    UNNotificationInterruptionLevel, UNNotificationPresentationOptions, UNNotificationResponse,
+    UNTextInputNotificationResponse, UNUserNotificationCenter, UNUserNotificationCenterDelegate,
 };
 
-use crate::{Interaction, InteractionKind};
+use super::CompletionInner;
+use crate::{
+    completion::Completion,
+    interaction::{self, Interaction, InteractionKind},
+};
 
 define_class!(
     // Not MainThreadOnly: these callbacks can land on any thread.
@@ -26,12 +32,53 @@ define_class!(
             response: &UNNotificationResponse,
             completion_handler: &DynBlock<dyn Fn()>,
         ) {
-            // A panicking app handler must not unwind across this ObjC frame,
-            // and the OS completion handler has to run no matter what.
-            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                crate::deliver_interaction(interaction_from(response));
+            // Nothing may unwind across this ObjC frame, and the OS completion
+            // handler has to run no matter what.
+            let interaction = catch_unwind(AssertUnwindSafe(|| {
+                let request = response.notification().request();
+                let action_id = response.actionIdentifier();
+                // These statics are just marker identifiers; reading them is harmless.
+                let (default_id, dismiss_id) = unsafe {
+                    (
+                        UNNotificationDefaultActionIdentifier,
+                        UNNotificationDismissActionIdentifier,
+                    )
+                };
+                let kind = if *action_id == *default_id {
+                    InteractionKind::Activated
+                } else if *action_id == *dismiss_id {
+                    // Dismissals are never reported on Apple.
+                    return None;
+                } else if let Some(reply) =
+                    response.downcast_ref::<UNTextInputNotificationResponse>()
+                {
+                    InteractionKind::Reply {
+                        action_id: action_id.to_string(),
+                        text: reply.userText().to_string(),
+                    }
+                } else {
+                    InteractionKind::Action {
+                        id: action_id.to_string(),
+                    }
+                };
+                Some(Interaction {
+                    notification_id: request.identifier().to_string(),
+                    kind,
+                    metadata: super::get_metadata(&request.content()),
+                    activation_token: None,
+                })
             }));
-            completion_handler.call(());
+            let Ok(Some(interaction)) = interaction else {
+                completion_handler.call(());
+                return;
+            };
+            let _ = catch_unwind(AssertUnwindSafe(|| {
+                let completion = Completion::new(CompletionInner::for_response(
+                    completion_handler,
+                    &interaction.kind,
+                ));
+                interaction::deliver(interaction, completion);
+            }));
         }
 
         // Also show notifications while the app is in the foreground.
@@ -40,10 +87,45 @@ define_class!(
         unsafe fn userNotificationCenter_willPresentNotification_withCompletionHandler(
             &self,
             _center: &UNUserNotificationCenter,
-            _notification: &UNNotification,
+            notification: &UNNotification,
             completion_handler: &DynBlock<dyn Fn(UNNotificationPresentationOptions)>,
         ) {
-            completion_handler.call((presentation_options(),));
+            // Nothing may unwind across this ObjC frame.
+            let is_passive = catch_unwind(AssertUnwindSafe(|| {
+                let content = notification.request().content();
+                // Before iOS 15/macOS 12 there's no interruption level, so we go by our own flag.
+                if content.respondsToSelector(sel!(interruptionLevel)) {
+                    content.interruptionLevel() == UNNotificationInterruptionLevel::Passive
+                } else {
+                    content
+                        .userInfo()
+                        .objectForKey(ns_string!(super::PASSIVE_KEY))
+                        .is_some()
+                }
+            }))
+            .unwrap_or(false);
+            // A passive one (low urgency, or a quiet update) only goes to the list, like it does
+            // in the background from iOS 15 and macOS 12 on.
+            let options = if !objc2::available!(ios = 14.0, macos = 11.0, ..) {
+                // Banner/List replaced Alert in iOS 14/macOS 11. Before that, only Alert puts it
+                // in the list, so a passive one keeps its banner and just loses its sound.
+                #[allow(deprecated)]
+                let alert = UNNotificationPresentationOptions::Alert
+                    | UNNotificationPresentationOptions::Badge;
+                if is_passive {
+                    alert
+                } else {
+                    alert | UNNotificationPresentationOptions::Sound
+                }
+            } else if is_passive {
+                UNNotificationPresentationOptions::List | UNNotificationPresentationOptions::Badge
+            } else {
+                UNNotificationPresentationOptions::Banner
+                    | UNNotificationPresentationOptions::List
+                    | UNNotificationPresentationOptions::Sound
+                    | UNNotificationPresentationOptions::Badge
+            };
+            completion_handler.call((options,));
         }
 
         // The user asked to see the app's own notification settings screen.
@@ -54,10 +136,27 @@ define_class!(
             _center: &UNUserNotificationCenter,
             notification: Option<&UNNotification>,
         ) {
-            // Same as above: a panicking app handler must not unwind
-            // across this ObjC frame.
-            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                crate::deliver_interaction(open_settings_interaction(notification));
+            // Same as above: nothing may unwind across this ObjC frame.
+            let _ = catch_unwind(AssertUnwindSafe(|| {
+                // The settings link may come from one specific notification, or from none.
+                let (notification_id, metadata) = match notification {
+                    Some(notification) => {
+                        let request = notification.request();
+                        (
+                            request.identifier().to_string(),
+                            super::get_metadata(&request.content()),
+                        )
+                    }
+                    None => (String::new(), Vec::new()),
+                };
+                let interaction = Interaction {
+                    notification_id,
+                    kind: InteractionKind::OpenSettings,
+                    metadata,
+                    activation_token: None,
+                };
+                let completion = Completion::new(CompletionInner::default());
+                interaction::deliver(interaction, completion);
             }));
         }
     }
@@ -68,67 +167,4 @@ impl RobiusNotificationsDelegate {
         let this = Self::alloc().set_ivars(());
         unsafe { msg_send![super(this), init] }
     }
-}
-
-fn interaction_from(response: &UNNotificationResponse) -> Interaction {
-    let request = response.notification().request();
-    let action_id = response.actionIdentifier();
-    // These statics are just marker identifiers; reading them is harmless.
-    let (default_id, dismiss_id) = unsafe {
-        (
-            UNNotificationDefaultActionIdentifier,
-            UNNotificationDismissActionIdentifier,
-        )
-    };
-    let kind = if *action_id == *default_id {
-        InteractionKind::Activated
-    } else if *action_id == *dismiss_id {
-        InteractionKind::Dismissed
-    } else if let Some(reply) = response.downcast_ref::<UNTextInputNotificationResponse>() {
-        InteractionKind::Reply {
-            action_id: action_id.to_string(),
-            text: reply.userText().to_string(),
-        }
-    } else {
-        InteractionKind::Action {
-            id: action_id.to_string(),
-        }
-    };
-
-    Interaction {
-        notification_id: request.identifier().to_string(),
-        kind,
-        metadata: super::metadata_from_content(&request.content()),
-    }
-}
-
-// The user may get to the settings link from one specific notification, or from none.
-fn open_settings_interaction(notification: Option<&UNNotification>) -> Interaction {
-    let (notification_id, metadata) = match notification {
-        Some(notification) => {
-            let request = notification.request();
-            (
-                request.identifier().to_string(),
-                super::metadata_from_content(&request.content()),
-            )
-        }
-        None => (String::new(), Vec::new()),
-    };
-    Interaction {
-        notification_id,
-        kind: InteractionKind::OpenSettings,
-        metadata,
-    }
-}
-
-fn presentation_options() -> UNNotificationPresentationOptions {
-    // Banner/List replaced Alert in iOS 14/macOS 11; fall back for anything older.
-    let show = if objc2::available!(ios = 14.0, macos = 11.0, ..) {
-        UNNotificationPresentationOptions::Banner | UNNotificationPresentationOptions::List
-    } else {
-        #[allow(deprecated)]
-        let alert = UNNotificationPresentationOptions::Alert;
-        alert
-    };
-    show | UNNotificationPresentationOptions::Sound | UNNotificationPresentationOptions::Badge
 }

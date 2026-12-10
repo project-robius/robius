@@ -58,7 +58,7 @@ tokio = { version = "1.43.1", default-features = false }
 
 ## Android-specific dependencies used in multiple crates in the workspace.
 jni = { version = "0.21.1", default-features = false }
-robius-android-env = "0.2.0"
+robius-android-env = "0.2.1"
 
 
 ## Apple-specific dependencies (iOS/macOS) used in multiple crates in the workspace.
@@ -67,6 +67,7 @@ dispatch2 = { version = "0.3.1", default-features = false, features = ["std"] }
 objc2 = "0.6.4"
 objc2-app-kit                  = { version = "0.3.2", default-features = false, features = ["std"] }
 objc2-authentication-services  = { version = "0.3.2", default-features = false, features = ["std"] }
+objc2-background-tasks         = { version = "0.3.2", default-features = false, features = ["std"] }
 objc2-core-location            = { version = "0.3.2", default-features = false, features = ["std"] }
 objc2-foundation               = { version = "0.3.2", default-features = false, features = ["std"] }
 objc2-intents                  = { version = "0.3.2", default-features = false, features = ["std"] }
@@ -93,3 +94,8 @@ windows = { version = "0.56.0", default-features = false }
 
 ## Build-time dependencies used in multiple crates in the workspace.
 android-build = "0.1.2"
+
+
+## robius-android-env 0.2.1 isn't on crates.io yet.
+[patch.crates-io]
+robius-android-env = { git = "https://github.com/project-robius/robius-android-env", branch = "application_context_and_jobs" }

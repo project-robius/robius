@@ -1,43 +1,46 @@
-//! Apple communication notifications (the `apple-communication` cargo feature):
-//! renders a conversation notification as a real person-to-person message,
-//! with the sender's (or group's) avatar as the icon, and donates the intent
-//! for Siri suggestions and Focus. (Focus's per-contact "allowed people"
-//! breakthrough needs contact details our Conversation doesn't carry, so the
-//! upgrade here is the rendering + donations, not contact matching.)
-//!
-//! Works by describing the message as an `INSendMessageIntent` (Intents
-//! framework), donating it, and asking UserNotifications to re-render the
-//! content from it. Needs iOS 15+/macOS 12+, the
-//! `com.apple.developer.usernotifications.communication` entitlement, and
-//! `INSendMessageIntent` listed in the app's Info.plist `NSUserActivityTypes`
-//! (donations fail silently without that); anything short of the entitlement
-//! quietly falls back to the plain rendering.
+//! Communication notifications (the `apple-communication` feature): a conversation's newest
+//! message shows with its sender's avatar, and is donated for Siri and Focus.
+
+use std::{path::Path, time::UNIX_EPOCH};
 
 use objc2::{msg_send, rc::Retained, sel, AnyThread};
-use objc2_foundation::{NSArray, NSData, NSError, NSObjectProtocol, NSString};
+use objc2_foundation::{
+    ns_string, NSArray, NSData, NSDate, NSDateInterval, NSError, NSObjectProtocol, NSString,
+};
 use objc2_intents::{
     INImage, INInteraction, INInteractionDirection, INOutgoingMessageType, INPerson,
     INPersonHandle, INPersonHandleType, INSendMessageIntent, INSpeakableString,
 };
 use objc2_user_notifications::{UNMutableNotificationContent, UNNotificationContent};
 
-use crate::{Conversation, NotificationOptions};
+use crate::{
+    error::build_never_answered_error, hash_fnv1a, notification::NotificationOptions, Result,
+};
 
-/// Re-renders `content` as a communication notification, or `None` if the
-/// system can't (old OS) or won't (no entitlement) do it.
+/// Re-renders `content` as a communication notification, or `None` if it has no message or
+/// the system can't (old OS).
 pub(super) fn enrich(
     content: &UNMutableNotificationContent,
     options: &NotificationOptions,
 ) -> Option<Retained<UNNotificationContent>> {
     let conversation = options.conversation.as_ref()?;
+    let message = options.newest_message()?;
     // The re-render call only exists on iOS 15+/macOS 12+.
     if !content.respondsToSelector(sel!(contentByUpdatingWithProvider:error:)) {
         return None;
     }
-
-    let sender = sender_person(options, conversation);
+    let is_group = conversation.group_conversation;
+    let conversation_image = load_image(conversation.icon.as_deref());
+    // A one-to-one chat's avatar stands in for a sender without their own.
+    let sender_image = load_image(message.sender.icon.as_deref())
+        .or_else(|| conversation_image.clone().filter(|_| !is_group));
+    let sender = build_person(
+        &message.sender.id,
+        Some(&message.sender.name),
+        sender_image.as_deref(),
+    );
     // A spoken/display name for group chats; 1:1 chats go by the sender.
-    let group_name = conversation.group_conversation.then(|| unsafe {
+    let group_name = is_group.then(|| unsafe {
         INSpeakableString::initWithSpokenPhrase(
             INSpeakableString::alloc(),
             &NSString::from_str(&conversation.name),
@@ -46,120 +49,131 @@ pub(super) fn enrich(
     // The system only treats the intent as a group message (and shows the
     // group name) when it carries multiple recipients. We don't know the
     // actual members, so hand it two nameless placeholders.
-    let recipients = conversation.group_conversation.then(|| {
+    let recipients = is_group.then(|| {
         NSArray::from_retained_slice(&[
-            placeholder_person(conversation, 1),
-            placeholder_person(conversation, 2),
+            build_person(&format!("{}#member-1", conversation.id), None, None),
+            build_person(&format!("{}#member-2", conversation.id), None, None),
         ])
     });
-    let body = options.body.as_deref().map(NSString::from_str);
-
+    let conversation_id = NSString::from_str(&conversation.id);
     // An incoming message in this conversation, from this sender.
     let intent = unsafe {
         INSendMessageIntent::initWithRecipients_outgoingMessageType_content_speakableGroupName_conversationIdentifier_serviceName_sender_attachments(
             INSendMessageIntent::alloc(),
             recipients.as_deref(),
             INOutgoingMessageType::OutgoingMessageText,
-            body.as_deref(),
+            // The text stays out of the system's interaction store.
+            None,
             group_name.as_deref(),
-            Some(&NSString::from_str(&conversation.id)),
+            Some(&conversation_id),
             None,
             Some(&sender),
             None,
         )
     };
     // A group chat's avatar hangs off the group-name parameter, not the sender.
-    if conversation.group_conversation {
-        if let Some(image) = conversation_image(conversation) {
-            unsafe {
-                intent.setImage_forParameterNamed(
-                    Some(&image),
-                    &NSString::from_str("speakableGroupName"),
-                );
-            }
-        }
+    if let Some(image) = conversation_image.filter(|_| is_group) {
+        unsafe {
+            intent.setImage_forParameterNamed(Some(&image), ns_string!("speakableGroupName"))
+        };
     }
-
     // Donating powers Focus's "allowed people" and Siri suggestions; the
     // notification renders fine even if the donation itself fails.
-    unsafe {
+    let since_epoch = message
+        .timestamp
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default();
+    // One id per message, so showing it again replaces its donation instead of adding another.
+    // Ids can't hold a NUL, so no two messages share a key.
+    let key = format!(
+        "{}\0{}\0{}",
+        conversation.id,
+        message.sender.id,
+        since_epoch.as_nanos()
+    );
+    let interaction_id = format!(
+        "robius-notifications-message-{:016x}",
+        hash_fnv1a(key.bytes())
+    );
+    // Both calls wait, so the removal lands before this donation, and this donation before the
+    // next show's removal.
+    super::wait_for_answer(
+        |block| unsafe {
+            INInteraction::deleteInteractionsWithIdentifiers_completion(
+                &super::build_id_list(&interaction_id),
+                Some(block),
+            )
+        },
+        |_: *mut NSError| {},
+    );
+    let interaction = unsafe {
         let interaction =
             INInteraction::initWithIntent_response(INInteraction::alloc(), &intent, None);
         interaction.setDirection(INInteractionDirection::Incoming);
-        interaction.donateInteractionWithCompletion(None);
-    }
-
+        interaction.setIdentifier(&NSString::from_str(&interaction_id));
+        // So `remove_conversation` can find it again.
+        interaction.setGroupIdentifier(Some(&conversation_id));
+        let sent_at = NSDate::dateWithTimeIntervalSince1970(since_epoch.as_secs_f64());
+        interaction.setDateInterval(Some(&NSDateInterval::initWithStartDate_duration(
+            NSDateInterval::alloc(),
+            &sent_at,
+            0.0,
+        )));
+        interaction
+    };
+    super::wait_for_answer(
+        |block| unsafe { interaction.donateInteractionWithCompletion(Some(block)) },
+        |_: *mut NSError| {},
+    );
     // The typed `INSendMessageIntent: UNNotificationContentProviding`
     // conformance lives in a cross-framework category the bindings don't
     // model, so this one call goes through a raw selector.
-    let enriched: Result<Retained<UNNotificationContent>, Retained<NSError>> =
+    let enriched: std::result::Result<Retained<UNNotificationContent>, Retained<NSError>> =
         unsafe { msg_send![content, contentByUpdatingWithProvider: &*intent, error: _] };
-    // The usual error here is the missing communication entitlement.
     enriched.ok()
 }
 
-/// The conversation's icon as an `INImage`, if it has one that loads.
-fn conversation_image(conversation: &Conversation) -> Option<Retained<INImage>> {
-    conversation
-        .icon
-        .as_deref()
-        .and_then(|path| std::fs::read(path).ok())
-        .map(|bytes| unsafe { INImage::imageWithImageData(&NSData::with_bytes(&bytes)) })
+/// Deletes one conversation's donations, or all of them with `None`, and waits for it.
+pub(super) fn delete_donations(conversation_id: Option<&str>) -> Result<()> {
+    super::wait_for_answer(
+        |block| unsafe {
+            match conversation_id {
+                Some(id) => INInteraction::deleteInteractionsWithGroupIdentifier_completion(
+                    &NSString::from_str(id),
+                    Some(block),
+                ),
+                None => INInteraction::deleteAllInteractionsWithCompletion(Some(block)),
+            }
+        },
+        |error| super::check_error(error, "deleting the donated messages"),
+    )
+    .unwrap_or_else(|| Err(build_never_answered_error()))
 }
 
-/// A nameless stand-in group member; see the recipients comment in [`enrich`].
-fn placeholder_person(conversation: &Conversation, n: u32) -> Retained<INPerson> {
-    let value = NSString::from_str(&format!("{}#member-{n}", conversation.id));
-    let handle = unsafe {
-        INPersonHandle::initWithValue_type(
-            INPersonHandle::alloc(),
-            Some(&value),
-            INPersonHandleType::Unknown,
-        )
-    };
+/// A person known by `id`, which ties their messages together.
+fn build_person(id: &str, name: Option<&str>, image: Option<&INImage>) -> Retained<INPerson> {
+    let id = NSString::from_str(id);
+    let name = name.map(NSString::from_str);
     unsafe {
+        let handle = INPersonHandle::initWithValue_type(
+            INPersonHandle::alloc(),
+            Some(&id),
+            INPersonHandleType::Unknown,
+        );
         INPerson::initWithPersonHandle_nameComponents_displayName_image_contactIdentifier_customIdentifier(
             INPerson::alloc(),
             &handle,
             None,
+            name.as_deref(),
+            image,
             None,
-            None,
-            None,
-            Some(&value),
+            Some(&id),
         )
     }
 }
 
-/// The message's sender: named like the conversation history's sender
-/// (the notification title, else the conversation name), with the
-/// conversation's icon as their avatar.
-fn sender_person(options: &NotificationOptions, conversation: &Conversation) -> Retained<INPerson> {
-    let name = options
-        .title
-        .as_deref()
-        .map(str::trim)
-        .filter(|title| !title.is_empty())
-        .unwrap_or(&conversation.name);
-    let avatar = conversation_image(conversation);
-
-    // The handle ties messages of one conversation to one "person"; we key it
-    // by the conversation id, since that's the stable identity we have.
-    let handle = unsafe {
-        INPersonHandle::initWithValue_type(
-            INPersonHandle::alloc(),
-            Some(&NSString::from_str(&conversation.id)),
-            INPersonHandleType::Unknown,
-        )
-    };
-    unsafe {
-        INPerson::initWithPersonHandle_nameComponents_displayName_image_contactIdentifier_customIdentifier(
-            INPerson::alloc(),
-            &handle,
-            None,
-            Some(&NSString::from_str(name)),
-            avatar.as_deref(),
-            None,
-            Some(&NSString::from_str(&conversation.id)),
-        )
-    }
+/// The image at `path`, if it's there and loads.
+fn load_image(path: Option<&Path>) -> Option<Retained<INImage>> {
+    let bytes = std::fs::read(path?).ok()?;
+    Some(unsafe { INImage::imageWithImageData(&NSData::with_bytes(&bytes)) })
 }
