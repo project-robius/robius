@@ -4,6 +4,7 @@
 use std::{
     cell::RefCell,
     panic::catch_unwind,
+    ptr,
     sync::atomic::{AtomicU32, Ordering::Relaxed},
 };
 
@@ -11,6 +12,23 @@ use windows::{
     core::{w, HSTRING, PCWSTR},
     Win32::{
         Foundation::{BOOL, HWND, LPARAM, LRESULT, TRUE, WPARAM},
+        Graphics::{
+            Direct2D::{
+                Common::{D2D1_COLOR_F, D2D_POINT_2F},
+                D2D1CreateFactory, ID2D1Factory, D2D1_DRAW_TEXT_OPTIONS_NONE, D2D1_ELLIPSE,
+                D2D1_FACTORY_TYPE_SINGLE_THREADED, D2D1_RENDER_TARGET_PROPERTIES,
+                D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE,
+            },
+            DirectWrite::{
+                DWriteCreateFactory, IDWriteFactory, DWRITE_FACTORY_TYPE_SHARED,
+                DWRITE_FONT_STRETCH_NORMAL, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_WEIGHT_BOLD,
+            },
+            Imaging::{
+                CLSID_WICImagingFactory, GUID_WICPixelFormat32bppBGRA,
+                GUID_WICPixelFormat32bppPBGRA, IWICImagingFactory, WICBitmapCacheOnLoad,
+                WICBitmapDitherTypeNone, WICBitmapPaletteTypeCustom,
+            },
+        },
         System::{
             Com::{CoCreateInstance, CLSCTX_INPROC_SERVER},
             Threading::GetCurrentProcessId,
@@ -19,11 +37,11 @@ use windows::{
             HiDpi::{GetDpiForWindow, GetSystemMetricsForDpi},
             Shell::{ITaskbarList3, TaskbarList},
             WindowsAndMessaging::{
-                CallNextHookEx, CreateIconFromResourceEx, DestroyIcon, EnumWindows, GetWindow,
-                GetWindowLongW, GetWindowThreadProcessId, IsWindowVisible, RegisterWindowMessageW,
+                CallNextHookEx, CreateIcon, DestroyIcon, EnumWindows, GetWindow, GetWindowLongW,
+                GetWindowThreadProcessId, IsWindowVisible, RegisterWindowMessageW,
                 SetWindowsHookExW, UnhookWindowsHookEx, CWPSTRUCT, GWL_EXSTYLE, GW_OWNER,
-                HC_ACTION, HHOOK, HICON, LR_DEFAULTCOLOR, MSG, PM_REMOVE, SM_CXSMICON,
-                WH_CALLWNDPROC, WH_GETMESSAGE, WS_EX_APPWINDOW, WS_EX_TOOLWINDOW,
+                HC_ACTION, HHOOK, HICON, MSG, PM_REMOVE, SM_CXSMICON, WH_CALLWNDPROC,
+                WH_GETMESSAGE, WM_DPICHANGED, WS_EX_APPWINDOW, WS_EX_TOOLWINDOW,
             },
         },
     },
@@ -33,21 +51,19 @@ use windows::{
 use super::{identity, keep_first_error, worker::parse_xml_document};
 use crate::{dispatch, Result};
 
-/// The overlays for 1 to 9 and then "9+": 32 px each, which Windows scales to the small icon size.
-const OVERLAYS: [&[u8]; 10] = [
-    include_bytes!("badges/1.png"),
-    include_bytes!("badges/2.png"),
-    include_bytes!("badges/3.png"),
-    include_bytes!("badges/4.png"),
-    include_bytes!("badges/5.png"),
-    include_bytes!("badges/6.png"),
-    include_bytes!("badges/7.png"),
-    include_bytes!("badges/8.png"),
-    include_bytes!("badges/9.png"),
-    include_bytes!("badges/9plus.png"),
-];
-/// The icon format version `CreateIconFromResourceEx` wants.
-const ICON_FORMAT_VERSION: u32 = 0x0003_0000;
+/// The red Windows 11 uses for errors, #C42B1C.
+const RED: D2D1_COLOR_F = D2D1_COLOR_F {
+    r: 196.0 / 255.0,
+    g: 43.0 / 255.0,
+    b: 28.0 / 255.0,
+    a: 1.0,
+};
+const WHITE: D2D1_COLOR_F = D2D1_COLOR_F {
+    r: 1.0,
+    g: 1.0,
+    b: 1.0,
+    a: 1.0,
+};
 const DEFAULT_DPI: u32 = 96;
 
 /// What the taskbar sends a window once its button exists, and again after Explorer restarts.
@@ -79,8 +95,16 @@ pub(super) fn set_app_badge(count: u32) -> Result<()> {
 struct Badge {
     count: u32,
     taskbar: Option<ITaskbarList3>,
-    /// The hooks watching for `TaskbarButtonCreated`, with the thread each one watches.
+    factories: Option<Factories>,
+    /// The hooks watching for a new taskbar button or DPI, with the thread each one watches.
     hooks: Vec<(u32, HHOOK)>,
+}
+
+/// Kept between overlays, since they're slow to make.
+struct Factories {
+    direct2d: ID2D1Factory,
+    direct_write: IDWriteFactory,
+    imaging: IWICImagingFactory,
 }
 
 impl Badge {
@@ -128,22 +152,107 @@ impl Badge {
             unsafe { taskbar.SetOverlayIcon(window, HICON::default(), PCWSTR::null()) }?;
             return Ok(());
         }
-        let overlay = OVERLAYS[count.min(10) as usize - 1];
+        let factories = match &self.factories {
+            Some(factories) => factories,
+            None => self.factories.insert(Factories {
+                direct2d: unsafe { D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, None) }?,
+                direct_write: unsafe { DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED) }?,
+                imaging: unsafe {
+                    CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER)
+                }?,
+            }),
+        };
         let dpi = match unsafe { GetDpiForWindow(window) } {
             0 => DEFAULT_DPI,
             dpi => dpi,
         };
         let size = unsafe { GetSystemMetricsForDpi(SM_CXSMICON, dpi) };
+        // Font sizes as a share of the icon's, with "9+" smaller so it fits.
+        let (text, font_size) = match count {
+            1..=9 => (count.to_string(), size as f32 * 0.625),
+            _ => ("9+".to_owned(), size as f32 * 0.53),
+        };
+        let text: Vec<u16> = text.encode_utf16().collect();
         let icon = unsafe {
-            CreateIconFromResourceEx(
-                overlay,
-                TRUE,
-                ICON_FORMAT_VERSION,
-                size,
-                size,
-                LR_DEFAULTCOLOR,
-            )
-        }?;
+            let bitmap = factories.imaging.CreateBitmap(
+                size as u32,
+                size as u32,
+                &GUID_WICPixelFormat32bppPBGRA,
+                WICBitmapCacheOnLoad,
+            )?;
+            // At 96 DPI, a DIP is a pixel.
+            let properties = D2D1_RENDER_TARGET_PROPERTIES {
+                dpiX: DEFAULT_DPI as f32,
+                dpiY: DEFAULT_DPI as f32,
+                ..Default::default()
+            };
+            let target = factories
+                .direct2d
+                .CreateWicBitmapRenderTarget(&bitmap, &properties)?;
+            target.SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE);
+            let format = factories.direct_write.CreateTextFormat(
+                w!("Segoe UI"),
+                None,
+                DWRITE_FONT_WEIGHT_BOLD,
+                DWRITE_FONT_STYLE_NORMAL,
+                DWRITE_FONT_STRETCH_NORMAL,
+                font_size,
+                w!(""),
+            )?;
+            let layout = factories.direct_write.CreateTextLayout(
+                &text,
+                &format,
+                size as f32,
+                size as f32,
+            )?;
+            // Each digit goes where a centered 0 would, since they're all one width, so a 1's flag
+            // can't push it right and the baseline doesn't jump between counts.
+            let overhangs = match count {
+                1..=9 => factories
+                    .direct_write
+                    .CreateTextLayout(&[u16::from(b'0')], &format, size as f32, size as f32)?
+                    .GetOverhangMetrics()?,
+                _ => layout.GetOverhangMetrics()?,
+            };
+            let red = target.CreateSolidColorBrush(&RED, None)?;
+            let white = target.CreateSolidColorBrush(&WHITE, None)?;
+            let radius = size as f32 / 2.0;
+            target.BeginDraw();
+            target.Clear(None);
+            target.FillEllipse(
+                &D2D1_ELLIPSE {
+                    point: D2D_POINT_2F {
+                        x: radius,
+                        y: radius,
+                    },
+                    radiusX: radius,
+                    radiusY: radius,
+                },
+                &red,
+            );
+            // Centers the ink, not the line it sits on.
+            let origin = D2D_POINT_2F {
+                x: (overhangs.left - overhangs.right) / 2.0,
+                y: (overhangs.top - overhangs.bottom) / 2.0,
+            };
+            target.DrawTextLayout(origin, &layout, &white, D2D1_DRAW_TEXT_OPTIONS_NONE);
+            target.EndDraw(None, None)?;
+            // Icons take straight alpha, but Direct2D draws premultiplied.
+            let converter = factories.imaging.CreateFormatConverter()?;
+            converter.Initialize(
+                &bitmap,
+                &GUID_WICPixelFormat32bppBGRA,
+                WICBitmapDitherTypeNone,
+                None,
+                0.0,
+                WICBitmapPaletteTypeCustom,
+            )?;
+            let mut pixels = vec![0; size as usize * size as usize * 4];
+            converter.CopyPixels(ptr::null(), size as u32 * 4, &mut pixels)?;
+            // The alpha decides what shows, so the mask stays empty.
+            let mask = vec![0; (size as usize).div_ceil(16) * 2 * size as usize];
+            CreateIcon(None, size, size, 1, 32, mask.as_ptr(), pixels.as_ptr())?
+        };
         // Screen readers read the description, so it's the exact count.
         let description = HSTRING::from(count.to_string());
         let applied = unsafe { taskbar.SetOverlayIcon(window, icon, &description) };
@@ -152,8 +261,8 @@ impl Badge {
         Ok(applied?)
     }
 
-    /// Watches `thread`'s windows for `TaskbarButtonCreated`, sent or posted, so a new or recreated
-    /// button gets the count. Returns whether it started watching `thread` just now.
+    /// Watches what's sent or posted to `thread`'s windows for a new taskbar button or DPI, so the
+    /// count's put back at the right size. Returns whether it started watching `thread` just now.
     fn hook(&mut self, thread: u32) -> bool {
         if self.hooks.iter().any(|&(hooked, _)| hooked == thread) {
             return false;
@@ -179,7 +288,7 @@ impl Badge {
 
 type HookProc = unsafe extern "system" fn(i32, WPARAM, LPARAM) -> LRESULT;
 
-/// Runs on a hooked thread for every message sent to its windows, so it only looks for the one.
+/// Runs on a hooked thread for every message sent to its windows, so it only looks for the two.
 unsafe extern "system" fn on_sent_message(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     if code == HC_ACTION as i32 {
         let message = &*(lparam.0 as *const CWPSTRUCT);
@@ -197,15 +306,20 @@ unsafe extern "system" fn on_posted_message(code: i32, wparam: WPARAM, lparam: L
     CallNextHookEx(HHOOK::default(), code, wparam, lparam)
 }
 
-/// Queues the count for a window whose taskbar button just appeared.
+/// Queues the count for a window whose taskbar button just appeared or whose DPI changed.
 fn handle_window_message(message: u32, window: HWND) {
-    let wanted = TASKBAR_BUTTON_CREATED.load(Relaxed);
-    if message == 0 || message != wanted {
+    let button_created = message != 0 && message == TASKBAR_BUTTON_CREATED.load(Relaxed);
+    let dpi_changed = message == WM_DPICHANGED;
+    if !button_created && !dpi_changed {
         return;
     }
     // This runs on the app's UI thread, so a panic mustn't unwind out of the hook.
     let _ = catch_unwind(|| {
         dispatch::submit(move || {
+            // Popups get a new DPI too, but only a window with a button has an overlay.
+            if dpi_changed && !has_taskbar_button(window) {
+                return;
+            }
             BADGE.with_borrow_mut(|badge| {
                 if let Err(error) = badge.apply(window) {
                     log_warn!("couldn't put the badge back on a taskbar button: {error}");
@@ -221,17 +335,7 @@ fn find_taskbar_windows() -> Vec<(HWND, u32)> {
         let windows = &mut *(windows.0 as *mut Vec<(HWND, u32)>);
         let mut process = 0;
         let thread = GetWindowThreadProcessId(window, Some(&mut process));
-        if process != GetCurrentProcessId() {
-            return TRUE;
-        }
-        // The taskbar's own rule: a visible window that's marked as an app window, or that's
-        // unowned and not a tool window.
-        let style = GetWindowLongW(window, GWL_EXSTYLE) as u32;
-        let is_unowned = GetWindow(window, GW_OWNER).0 == 0;
-        let has_button = IsWindowVisible(window).as_bool()
-            && ((style & WS_EX_APPWINDOW.0) != 0
-                || (is_unowned && (style & WS_EX_TOOLWINDOW.0) == 0));
-        if has_button {
+        if process == GetCurrentProcessId() && has_taskbar_button(window) {
             windows.push((window, thread));
         }
         TRUE
@@ -239,4 +343,13 @@ fn find_taskbar_windows() -> Vec<(HWND, u32)> {
     let mut windows: Vec<(HWND, u32)> = Vec::new();
     let _ = unsafe { EnumWindows(Some(collect), LPARAM(&mut windows as *mut Vec<_> as isize)) };
     windows
+}
+
+/// The taskbar's own rule: a visible window that's marked as an app window, or that's unowned and
+/// not a tool window.
+fn has_taskbar_button(window: HWND) -> bool {
+    let style = unsafe { GetWindowLongW(window, GWL_EXSTYLE) } as u32;
+    let is_unowned = unsafe { GetWindow(window, GW_OWNER) }.0 == 0;
+    unsafe { IsWindowVisible(window) }.as_bool()
+        && ((style & WS_EX_APPWINDOW.0) != 0 || (is_unowned && (style & WS_EX_TOOLWINDOW.0) == 0))
 }
