@@ -47,6 +47,7 @@ objc2-app-kit    = { workspace = true, features = ["NSWorkspace"] }
 objc2-foundation = { workspace = true, features = ["NSString", "NSURL"] }
 
 [target.'cfg(target_os = "windows")'.dependencies]
+robius-common.workspace = true
 windows = { workspace = true, features = [
     "Foundation",
     "System",

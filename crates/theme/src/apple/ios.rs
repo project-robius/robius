@@ -4,9 +4,8 @@
 //! a scene hears of it before the screen has the new theme. So every report
 //! only schedules a read of the screen on a later pass of the main run loop.
 //!
-//! Only the main thread may read the screen. Other threads get the theme that
-//! subscribers were last given, or else the copy of the screen's traits that
-//! UIKit keeps for them, which is unset until the app has used the screen.
+//! Only the main thread may read the screen, so other threads wait for it, unless subscribers
+//! already have a theme: then they get that one, and the main thread checks it again later.
 
 use std::{
     ptr,
@@ -16,10 +15,10 @@ use std::{
     },
 };
 
-use dispatch2::DispatchQueue;
+use dispatch2::{run_on_main, DispatchQueue};
 use objc2::{
     define_class, msg_send,
-    rc::{autoreleasepool, Retained},
+    rc::Retained,
     runtime::{AnyClass, AnyObject},
     sel, ClassType, MainThreadMarker, MainThreadOnly,
 };
@@ -35,9 +34,25 @@ use crate::{Result, Theme};
 static UPDATES: AtomicPtr<ThemeUpdates> = AtomicPtr::new(ptr::null_mut());
 
 pub(crate) fn query() -> Result<Option<Theme>> {
-    let Some(mtm) = MainThreadMarker::new() else {
-        return Ok(crate::latest().unwrap_or_else(read_off_main));
-    };
+    if let Some(mtm) = MainThreadMarker::new() {
+        return Ok(query_on_main(mtm));
+    }
+    match crate::latest() {
+        // Waiting for the main thread here could deadlock if a subscriber callback is calling us.
+        Some(theme) => {
+            DispatchQueue::main().exec_async(|| {
+                if let Some(mtm) = MainThreadMarker::new() {
+                    query_on_main(mtm);
+                }
+            });
+            Ok(theme)
+        }
+        // No theme was given out yet, so no subscriber callback can be holding the main thread up.
+        None => Ok(run_on_main(query_on_main)),
+    }
+}
+
+fn query_on_main(mtm: MainThreadMarker) -> Option<Theme> {
     let theme = read(mtm);
     // SAFETY: the object is never released, and only the main thread uses it.
     if let Some(updates) = unsafe { UPDATES.load(Ordering::Relaxed).as_ref() } {
@@ -46,7 +61,7 @@ pub(crate) fn query() -> Result<Option<Theme>> {
             updates.check_later();
         }
     }
-    Ok(theme)
+    theme
 }
 
 pub(crate) fn read_now() -> Option<Option<Theme>> {
@@ -71,14 +86,6 @@ fn read(mtm: MainThreadMarker) -> Option<Theme> {
     #[allow(deprecated)]
     let traits = UIScreen::mainScreen(mtm).traitCollection();
     theme_of(&traits)
-}
-
-fn read_off_main() -> Option<Theme> {
-    autoreleasepool(|_| {
-        // SAFETY: each thread has its own current traits.
-        let traits = unsafe { UITraitCollection::currentTraitCollection() };
-        theme_of(&traits)
-    })
 }
 
 fn theme_of(traits: &UITraitCollection) -> Option<Theme> {

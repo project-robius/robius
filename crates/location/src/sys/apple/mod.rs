@@ -1,9 +1,13 @@
 mod delegate;
 
-use std::time::{Duration, SystemTime};
+use std::{
+    sync::Arc,
+    time::{Duration, SystemTime},
+};
 
 use delegate::RobiusLocationDelegate as Delegate;
-use objc2::{rc::Retained, runtime::ProtocolObject};
+use dispatch2::{run_on_main, DispatchQueue, MainThreadBound};
+use objc2::{rc::Retained, runtime::ProtocolObject, MainThreadMarker};
 use objc2_core_location::{
     kCLLocationAccuracyBest, kCLLocationAccuracyKilometer, CLAuthorizationStatus, CLLocation,
     CLLocationCoordinate2D, CLLocationManager, CLLocationManagerDelegate,
@@ -13,7 +17,12 @@ use objc2_foundation::{NSBundle, NSString};
 use crate::{Access, Accuracy, Coordinates, Error, Freshness, Handler, Result};
 
 pub(crate) struct Manager {
-    inner: Retained<CLLocationManager>,
+    /// Only the main thread uses this, and `drop` hands it the last reference too.
+    inner: Option<Arc<MainThreadBound<Inner>>>,
+}
+
+struct Inner {
+    manager: Retained<CLLocationManager>,
     // Held for the manager's lifetime, and kept as the concrete type so we can queue up held requests.
     delegate: Retained<Delegate>,
 }
@@ -23,67 +32,103 @@ impl Manager {
     where
         T: Handler,
     {
-        // Although `CLLocationManager::new()` does not require a MainThreadMarker,
-        // it actually does require that it is initialized from the main thread.
-        let mtm = objc2::MainThreadMarker::new()
-            .ok_or(crate::Error::NotMainThread)?;
-        let inner = unsafe { CLLocationManager::new() };
-        let delegate = Delegate::new(mtm, handler);
-        let protocol: &ProtocolObject<dyn CLLocationManagerDelegate> =
-            ProtocolObject::from_ref(&*delegate);
-        unsafe { inner.setDelegate(Some(protocol)) };
-        Ok(Self { inner, delegate })
+        // Core Location calls the delegate on the run loop of the thread that made the manager.
+        let inner = run_on_main(|mtm| {
+            let manager = unsafe { CLLocationManager::new() };
+            let delegate = Delegate::new(mtm, handler);
+            let protocol: &ProtocolObject<dyn CLLocationManagerDelegate> =
+                ProtocolObject::from_ref(&*delegate);
+            unsafe { manager.setDelegate(Some(protocol)) };
+            MainThreadBound::new(Inner { manager, delegate }, mtm)
+        });
+        Ok(Self { inner: Some(Arc::new(inner)) })
     }
 
     pub(crate) fn request_authorization(&self, access: Access, accuracy: Accuracy) -> Result<()> {
-        // Hint the desired precision; `kCLLocationAccuracyKilometer` matches an approximate request.
-        let desired = unsafe {
-            match accuracy {
-                Accuracy::Precise => kCLLocationAccuracyBest,
-                Accuracy::Approximate => kCLLocationAccuracyKilometer,
+        self.on_main(move |inner| {
+            // Hint the desired precision; `kCLLocationAccuracyKilometer` matches an approximate request.
+            let desired = unsafe {
+                match accuracy {
+                    Accuracy::Precise => kCLLocationAccuracyBest,
+                    Accuracy::Approximate => kCLLocationAccuracyKilometer,
+                }
+            };
+            unsafe { inner.manager.setDesiredAccuracy(desired) };
+            match access {
+                Access::Foreground => unsafe { inner.manager.requestWhenInUseAuthorization(); },
+                Access::Background => unsafe { inner.manager.requestAlwaysAuthorization(); },
             }
-        };
-        unsafe { self.inner.setDesiredAccuracy(desired) };
-        match access {
-            Access::Foreground => unsafe { self.inner.requestWhenInUseAuthorization(); },
-            Access::Background => unsafe { self.inner.requestAlwaysAuthorization(); },
-        }
+        });
         Ok(())
     }
 
     pub(crate) fn update_once(&self) -> Result<()> {
-        // `requestLocation` won't wait if called before authorization, so while it's undetermined we
-        // defer — but only if we can actually prompt; otherwise let `requestLocation` fail now.
-        if self.undetermined() && can_request_location_authorization() {
-            self.delegate.defer_update_once();
-        } else {
-            self.delegate.begin_one_shot(&self.inner); // deliver the cached one first, then refine
-            unsafe { self.inner.requestLocation() };
-        }
+        self.on_main(|inner| {
+            // `requestLocation` won't wait if called before authorization, so while it's undetermined we
+            // defer — but only if we can actually prompt; otherwise let `requestLocation` fail now.
+            if inner.undetermined() && can_request_location_authorization() {
+                inner.delegate.defer_update_once();
+            } else {
+                inner.delegate.begin_one_shot(&inner.manager); // deliver the cached one first, then refine
+                unsafe { inner.manager.requestLocation() };
+            }
+        });
         Ok(())
     }
 
     pub(crate) fn start_updates(&self) -> Result<()> {
-        if self.undetermined() && can_request_location_authorization() {
-            self.delegate.defer_start_updates();
-        } else {
-            self.delegate.begin_continuous();
-            unsafe { self.inner.startUpdatingLocation() };
-        }
+        self.on_main(|inner| {
+            if inner.undetermined() && can_request_location_authorization() {
+                inner.delegate.defer_start_updates();
+            } else {
+                inner.delegate.begin_continuous();
+                unsafe { inner.manager.startUpdatingLocation() };
+            }
+        });
         Ok(())
-    }
-
-    fn undetermined(&self) -> bool {
-        matches!(
-            unsafe { self.inner.authorizationStatus() },
-            CLAuthorizationStatus::NotDetermined
-        )
     }
 
     pub(crate) fn stop_updates(&self) -> Result<()> {
-        self.delegate.cancel_deferred_start_updates();
-        unsafe { self.inner.stopUpdatingLocation(); }
+        self.on_main(|inner| {
+            inner.delegate.cancel_deferred_start_updates();
+            unsafe { inner.manager.stopUpdatingLocation(); }
+        });
         Ok(())
+    }
+
+    fn on_main(&self, f: impl FnOnce(&Inner) + Send + 'static) {
+        if let Some(inner) = self.inner.clone() {
+            on_main(move |mtm| f(inner.get(mtm)));
+        }
+    }
+}
+
+impl Drop for Manager {
+    fn drop(&mut self) {
+        // The main thread releases it, and we don't wait for that, so this can't hang at exit.
+        let inner = self.inner.take();
+        on_main(move |_| drop(inner));
+    }
+}
+
+impl Inner {
+    fn undetermined(&self) -> bool {
+        matches!(
+            unsafe { self.manager.authorizationStatus() },
+            CLAuthorizationStatus::NotDetermined
+        )
+    }
+}
+
+/// Runs `f` on the main thread: right away if this is it, else once the main queue gets to it.
+fn on_main(f: impl FnOnce(MainThreadMarker) + Send + 'static) {
+    match MainThreadMarker::new() {
+        Some(mtm) => f(mtm),
+        None => DispatchQueue::main().exec_async(move || {
+            if let Some(mtm) = MainThreadMarker::new() {
+                f(mtm);
+            }
+        }),
     }
 }
 

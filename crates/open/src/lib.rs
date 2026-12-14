@@ -90,7 +90,7 @@ impl<'a, 'b> Uri<'a, 'b> {
 
     /// Opens this URI.
     ///
-    /// This must be called on the main UI thread, or it will return [Error::NotMainThread].
+    /// Any thread can call this.
     ///
     /// Note that the returned `Result` does not necessarily indicate whether
     /// the URI was successfully opened by the system.
@@ -104,7 +104,7 @@ impl<'a, 'b> Uri<'a, 'b> {
 
     /// Opens this URI, with a callback for determining if the URI was successfully opened.
     ///
-    /// This must be called on the main UI thread, or it will return [Error::NotMainThread].
+    /// Any thread can call this.
     ///
     /// Note that the returned `Result` does not *necessarily* indicate whether
     /// the URI was successfully opened by the system.

@@ -44,7 +44,7 @@ impl<'a> AuthSession<'a> {
         self
     }
 
-    /// Start the auth session. Must be called from the main UI thread.
+    /// Start the auth session. Any thread can call this.
     ///
     /// `on_completion` fires once on main with either the callback URL or an
     /// [`Error`]. The returned handle lets you cancel.

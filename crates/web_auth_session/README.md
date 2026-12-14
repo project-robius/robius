@@ -39,7 +39,7 @@ AuthSession::new(
         }
     }
 })
-.expect("must be called from the main UI thread");
+.expect("failed to start the auth session");
 ```
 
 ## AI usage

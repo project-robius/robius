@@ -7,7 +7,7 @@ use std::{
     ptr,
 };
 use block2::RcBlock;
-use dispatch2::run_on_main;
+use dispatch2::{run_on_main, DispatchQueue};
 use objc2::{
     define_class, extern_class, extern_conformance, extern_methods, extern_protocol, msg_send,
     rc::{Allocated, Retained},
@@ -753,7 +753,16 @@ fn finish_media_picker(pending: *mut PendingMediaPicker, result: Result<Option<P
         // stalling whatever queue the load completion handler ran on.
         std::thread::spawn(move || on_completion(result));
     }
+    // The load can finish on any queue, but only the main thread may release the picker.
+    let pending = ReleaseOnMain { _pending: pending };
+    DispatchQueue::main().exec_async(move || drop(pending));
 }
+
+struct ReleaseOnMain {
+    _pending: Box<PendingMediaPicker>,
+}
+// SAFETY: it's only dropped on the main thread, where its UIKit objects were made.
+unsafe impl Send for ReleaseOnMain {}
 
 fn copy_media_file(url: &NSURL, suggested_name: Option<&str>) -> Result<PickedFile> {
     if url.isFileURL() {

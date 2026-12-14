@@ -61,9 +61,9 @@ Apple documents neither the preference nor the change it posts, but AppKit itsel
 The main screen always has the system's theme, whatever your windows and views override.
 
 * On iOS 17 and later, changes are reported even while a window has `overrideUserInterfaceStyle` set.
-* On iOS 13 to 16, a change that happens while your key window overrides its style is reported when your app next becomes active, or as soon as you call `query()` on the main thread.
+* On iOS 13 to 16, a change that happens while your key window overrides its style is reported when your app next becomes active, or as soon as you call `query()`.
 * If your `Info.plist` sets `UIUserInterfaceStyle`, the system hides its theme from your app, so this crate reports the value you set there.
-* `query()` works on any thread, but before your app's UI has started, a background thread gets `None`.
+* `query()` works on any thread. Until a subscription has a theme, a background thread waits for the main thread to read it.
 
 ### Android
 

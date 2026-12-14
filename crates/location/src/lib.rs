@@ -68,8 +68,7 @@ pub(crate) fn cached_location_is_recent(time: Option<SystemTime>) -> bool {
 
 /// A manager for dealing with location data and handling location updates.
 ///
-/// All functions must be called from the main thread, except on Linux, where any thread works
-/// (including from inside a handler callback).
+/// Any thread can call these functions, and on Linux that includes a handler callback.
 ///
 /// As soon as the handler is registered, it may receive updates immediately,
 /// even if `update_once` or `start_updates` are not called.
@@ -80,8 +79,6 @@ pub struct Manager {
 
 impl Manager {
     /// Creates a new location manager with the given handler.
-    ///
-    /// Must be called from the main thread, except on Linux.
     pub fn new<T>(handler: T) -> Result<Self>
     where
         T: Handler,
