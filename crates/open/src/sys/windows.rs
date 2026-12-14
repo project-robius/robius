@@ -69,17 +69,19 @@ fn open_file<F>(path: &Path, on_completion: F) -> Result<()>
 where
     F: Fn(bool),
 {
+    let path = HSTRING::from(path);
+    // Some shell handlers need COM's single-threaded apartment, which the app's UI thread has.
     // SAFETY: all of these arguments are either valid null-terminated strings or null.
-    let result = unsafe {
+    let result = robius_common::windows::run_on_ui_thread(move |_| unsafe {
         ShellExecuteW(
             HWND::default(),
             w!("open"),
-            &HSTRING::from(path),
+            &path,
             PCWSTR::null(),
             PCWSTR::null(),
             SW_SHOWNORMAL,
         )
-    };
+    });
     // `ShellExecuteW` returns a value greater than 32 on success, or else an error code.
     let success = result.0 > 32;
     on_completion(success);

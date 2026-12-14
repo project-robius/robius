@@ -9,7 +9,7 @@ pub enum Error {
     AuthorizationDenied,
     /// A network error occurred.
     Network,
-    /// The function was not called from the main thread.
+    /// Never returned, since every function works from any thread.
     NotMainThread,
     /// Location data is temporarily unavailable.
     TemporarilyUnavailable,

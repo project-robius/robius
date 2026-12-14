@@ -1046,6 +1046,9 @@ dependencies = [
 [[package]]
 name = "robius-common"
 version = "0.3.1"
+dependencies = [
+ "windows 0.56.0",
+]
 
 [[package]]
 name = "robius-directories"
@@ -1084,11 +1087,13 @@ version = "0.3.1"
 dependencies = [
  "android-build",
  "cfg-if",
+ "dispatch2",
  "jni",
  "objc2",
  "objc2-core-location",
  "objc2-foundation",
  "robius-android-env",
+ "robius-common",
  "tokio",
  "windows 0.56.0",
  "zbus",
@@ -1132,6 +1137,7 @@ dependencies = [
  "objc2-foundation",
  "objc2-ui-kit",
  "robius-android-env",
+ "robius-common",
  "windows 0.56.0",
 ]
 

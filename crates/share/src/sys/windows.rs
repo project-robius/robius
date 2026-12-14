@@ -12,13 +12,7 @@ use windows::{
     },
     Foundation::{Collections::IIterable, EventRegistrationToken, TypedEventHandler, Uri},
     Storage::{IStorageItem, StorageFile},
-    Win32::{
-        Foundation::HWND,
-        UI::{
-            Shell::IDataTransferManagerInterop,
-            WindowsAndMessaging::GetForegroundWindow,
-        },
-    },
+    Win32::{Foundation::HWND, UI::Shell::IDataTransferManagerInterop},
     core::{factory, AgileReference, HSTRING, Interface},
 };
 
@@ -38,55 +32,54 @@ pub(crate) fn share(options: ShareOptions) -> Result<()> {
     // otherwise we won't know what error actually occurred.
     let storage_items = resolve_storage_items(&options)?;
 
-    let hwnd = unsafe { GetForegroundWindow() };
-    if hwnd.0 == 0 {
-        return Err(Error::Unknown);
-    }
+    // The share UI is tied to the window, so we show it from the thread that owns the window.
+    robius_common::windows::run_on_ui_thread(move |hwnd| {
+        let hwnd = hwnd.ok_or(Error::Unknown)?;
+        // Drop any handler left registered by a previous share on this same window.
+        remove_stale_registration(hwnd.0);
 
-    // Drop any handler left registered by a previous share on this same window.
-    remove_stale_registration(hwnd.0);
+        let interop: IDataTransferManagerInterop =
+            factory::<DataTransferManager, IDataTransferManagerInterop>()?;
+        let manager: DataTransferManager = unsafe { interop.GetForWindow(hwnd)? };
+        let active_token = Arc::new(Mutex::new(None));
+        let handler_token = active_token.clone();
+        let handler_hwnd = hwnd.0;
 
-    let interop: IDataTransferManagerInterop =
-        factory::<DataTransferManager, IDataTransferManagerInterop>()?;
-    let manager: DataTransferManager = unsafe { interop.GetForWindow(hwnd)? };
-    let active_token = Arc::new(Mutex::new(None));
-    let handler_token = active_token.clone();
-    let handler_hwnd = hwnd.0;
-
-    // The handler does no async work now that the storage items are pre-resolved,
-    // so it can fill the request synchronously without a deferral or worker thread.
-    let handler = TypedEventHandler::new(
-        move |_sender: &Option<DataTransferManager>,
-              args: &Option<DataRequestedEventArgs>| {
-            let result = (|| {
-                if let Some(args) = args {
-                    let request = args.Request()?;
-                    if fill_request(&options, &storage_items, &request).is_err() {
-                        let _ = request.FailWithDisplayText(&HSTRING::from(
-                            "Unable to prepare the share payload.",
-                        ));
+        // The handler does no async work now that the storage items are pre-resolved,
+        // so it can fill the request synchronously without a deferral or worker thread.
+        let handler = TypedEventHandler::new(
+            move |_sender: &Option<DataTransferManager>,
+                  args: &Option<DataRequestedEventArgs>| {
+                let result = (|| {
+                    if let Some(args) = args {
+                        let request = args.Request()?;
+                        if fill_request(&options, &storage_items, &request).is_err() {
+                            let _ = request.FailWithDisplayText(&HSTRING::from(
+                                "Unable to prepare the share payload.",
+                            ));
+                        }
                     }
-                }
-                Ok(())
-            })();
-            remove_current_registration(handler_hwnd, handler_token.as_ref());
-            result
-        },
-    );
+                    Ok(())
+                })();
+                remove_current_registration(handler_hwnd, handler_token.as_ref());
+                result
+            },
+        );
 
-    let token = manager.DataRequested(&handler)?;
-    if let Ok(mut active_token) = active_token.lock() {
-        *active_token = Some(token);
-    }
-    record_registration(hwnd.0, token);
+        let token = manager.DataRequested(&handler)?;
+        if let Ok(mut active_token) = active_token.lock() {
+            *active_token = Some(token);
+        }
+        record_registration(hwnd.0, token);
 
-    if let Err(error) = unsafe { interop.ShowShareUIForWindow(hwnd) } {
-        // The UI never appeared, so the handler will never fire: remove it now.
-        remove_current_registration(hwnd.0, active_token.as_ref());
-        return Err(error.into());
-    }
+        if let Err(error) = unsafe { interop.ShowShareUIForWindow(hwnd) } {
+            // The UI never appeared, so the handler will never fire: remove it now.
+            remove_current_registration(hwnd.0, active_token.as_ref());
+            return Err(error.into());
+        }
 
-    Ok(())
+        Ok(())
+    })
 }
 
 fn record_registration(hwnd: isize, token: EventRegistrationToken) {

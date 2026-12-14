@@ -111,7 +111,9 @@ impl Manager {
             Accuracy::Approximate => PositionAccuracy::Default,
         };
         let _ = self.inner.SetDesiredAccuracy(desired);
-        match Geolocator::RequestAccessAsync()?.get()? {
+        // Windows wants this request made from the UI thread, but we wait for its answer here.
+        let request = robius_common::windows::run_on_ui_thread(|_| Geolocator::RequestAccessAsync())?;
+        match request.get()? {
             GeolocationAccessStatus::Allowed => Ok(()),
             GeolocationAccessStatus::Denied => Err(Error::AuthorizationDenied),
             _ => Err(Error::Unknown),

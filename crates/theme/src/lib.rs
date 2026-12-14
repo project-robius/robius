@@ -83,7 +83,8 @@ pub type Result<T> = std::result::Result<T, Error>;
 
 /// Returns the current system theme, or `Ok(None)` if the system has no preference.
 ///
-/// Any thread can call this. On Linux it can wait up to a second for the desktop to answer.
+/// Any thread can call this. On Linux it can wait up to a second for the desktop to answer,
+/// and on iOS for the main thread.
 pub fn query() -> Result<Option<Theme>> {
     sys::query()
 }

@@ -20,7 +20,7 @@ jni.workspace = true
 robius-android-env.workspace = true
 
 [target.'cfg(target_os = "ios")'.dependencies]
-dispatch2.workspace = true
+dispatch2 = { workspace = true, features = ["objc2"] }
 objc2.workspace = true
 objc2-foundation = { workspace = true, features = [
     "NSArray",

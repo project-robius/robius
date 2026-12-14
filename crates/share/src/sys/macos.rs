@@ -2,7 +2,7 @@
 
 use std::path::Path;
 
-use dispatch2::run_on_main;
+use dispatch2::{run_on_main, DispatchQueue, MainThreadBound};
 use objc2::{
     rc::Retained,
     runtime::AnyObject,
@@ -25,13 +25,20 @@ fn share_inner(mtm: MainThreadMarker, options: ShareOptions) -> Result<()> {
         NSSharingServicePicker::initWithItems(mtm.alloc(), &items)
     };
 
-    unsafe {
-        picker.showRelativeToRect_ofView_preferredEdge(
-            view.bounds(),
-            &view,
-            NSRectEdge::NSMinYEdge,
-        );
-    }
+    // The picker can be a menu that only returns once it's closed, so it shows
+    // from its own main-queue block instead of making our caller wait on it.
+    let shown = MainThreadBound::new((picker, view), mtm);
+    DispatchQueue::main().exec_async(move || {
+        let Some(mtm) = MainThreadMarker::new() else { return };
+        let (picker, view) = shown.get(mtm);
+        unsafe {
+            picker.showRelativeToRect_ofView_preferredEdge(
+                view.bounds(),
+                view,
+                NSRectEdge::NSMinYEdge,
+            );
+        }
+    });
 
     Ok(())
 }

@@ -1,5 +1,8 @@
 use std::path::{Path, PathBuf};
 
+#[cfg(target_os = "windows")]
+pub mod windows;
+
 /// The platform-specific location of a file-like item (a file or a content URI).
 ///
 /// Most platforms expose selected or shareable files as normal fs paths,
