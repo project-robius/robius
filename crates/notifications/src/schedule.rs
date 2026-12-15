@@ -81,10 +81,19 @@ pub(crate) fn add(mut options: NotificationOptions) {
 }
 
 /// On the OS thread: hands `options` to `show` in place of its in-process pending showing, which
-/// only goes once the show succeeds.
+/// stays only if the show failed before the OS could take it.
 pub(crate) fn show_now(
+    options: NotificationOptions,
+    show: impl FnOnce(&NotificationOptions) -> Result<()>,
+) -> Result<()> {
+    show_now_with(options, show, sys::show_may_have_happened)
+}
+
+/// `show_now` with the backend's `show_may_have_happened` passed in, so tests can fake it.
+fn show_now_with(
     mut options: NotificationOptions,
     show: impl FnOnce(&NotificationOptions) -> Result<()>,
+    may_have_happened: impl FnOnce() -> bool,
 ) -> Result<()> {
     let pending_replace_only = SCHEDULE.with_borrow(|schedule| {
         schedule
@@ -96,11 +105,12 @@ pub(crate) fn show_now(
     if let Some(pending_replace_only) = pending_replace_only {
         options.replace_only &= pending_replace_only;
     }
-    show(&options)?;
-    if pending_replace_only.is_some() {
+    let result = show(&options);
+    // A show the OS took before failing may be on screen, and the pending one would be a second.
+    if pending_replace_only.is_some() && (result.is_ok() || may_have_happened()) {
         remove(&options.id);
     }
-    Ok(())
+    result
 }
 
 /// On the OS thread: removes `id`'s pending showing.
@@ -203,6 +213,27 @@ mod tests {
         assert!(is_scheduled());
 
         assert!(show_now(options, |_| Ok(())).is_ok());
+        assert!(!is_scheduled());
+    }
+
+    #[test]
+    fn show_that_may_have_happened_drops_the_pending_showing() {
+        let notification = Notification::new().set_id("may-have-test").set_title("t");
+        let pending = notification
+            .clone()
+            .set_scheduled_time(SystemTime::now() + Duration::from_secs(600));
+        add(pending.options);
+        let is_scheduled =
+            || SCHEDULE.with_borrow(|schedule| schedule.entries.contains_key("may-have-test"));
+        let failed = || Err(Error::Platform("failed".to_owned()));
+
+        let options = notification.options;
+        assert!(show_now_with(options.clone(), |_| failed(), || false).is_err());
+        assert!(is_scheduled());
+
+        // The app still hears of the failure.
+        let result = show_now_with(options, |_| failed(), || true);
+        assert!(matches!(result, Err(Error::Platform(_))));
         assert!(!is_scheduled());
     }
 

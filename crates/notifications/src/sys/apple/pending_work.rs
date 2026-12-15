@@ -4,7 +4,7 @@
 use std::{
     panic::{catch_unwind, AssertUnwindSafe},
     ptr::NonNull,
-    sync::{Once, OnceLock},
+    sync::{Mutex, Once, OnceLock},
 };
 
 use block2::RcBlock;
@@ -16,7 +16,7 @@ use super::CompletionInner;
 use crate::{
     completion::Completion,
     interaction::{self, Interaction, InteractionKind},
-    Error, Result,
+    lifetime, lock, Error, Result,
 };
 
 /// What the task's identifier adds to the bundle id.
@@ -24,6 +24,9 @@ const TASK_ID_SUFFIX: &str = ".robius-notifications.pending-work";
 
 /// The task's identifier, once its launch handler is registered.
 static TASK_ID: OnceLock<String> = OnceLock::new();
+/// Makes reading the pending-work flag and asking iOS to match it one step. Nothing under it
+/// may call back into the crate or take another lock.
+static UPDATE: Mutex<()> = Mutex::new(());
 
 /// Registers the task's launch handler, which iOS only takes before launch finishes.
 pub(super) fn register() {
@@ -81,12 +84,14 @@ pub(super) fn register() {
     });
 }
 
-/// On the OS thread: asks iOS for a run once there's a network, or drops that request.
-pub(super) fn set_has_pending_work(has_pending_work: bool) -> Result<()> {
+/// Asks iOS for a run once there's a network while the app has pending work, or drops that
+/// request. Safe from any thread: whichever call runs last applies the latest value.
+pub(super) fn update_request() -> Result<()> {
     let Some(task_id) = TASK_ID.get() else {
         return Ok(());
     };
-    if has_pending_work {
+    let _update = lock(&UPDATE);
+    if lifetime::has_pending_work() {
         return schedule_task();
     }
     unsafe {
@@ -97,7 +102,7 @@ pub(super) fn set_has_pending_work(has_pending_work: bool) -> Result<()> {
 }
 
 /// Asks iOS to start the app again once there's a network.
-pub(super) fn schedule_task() -> Result<()> {
+fn schedule_task() -> Result<()> {
     let Some(task_id) = TASK_ID.get() else {
         return Ok(());
     };

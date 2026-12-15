@@ -58,6 +58,11 @@ pub(crate) fn show(_options: &NotificationOptions) -> Result<()> {
     Err(Error::Unsupported)
 }
 
+/// Right after a failed `show`: whether the OS may have taken it anyway.
+pub(crate) fn show_may_have_happened() -> bool {
+    false
+}
+
 /// Dropped if the notification isn't showing.
 pub(crate) fn update_progress(_options: &NotificationOptions) -> Result<()> {
     Err(Error::Unsupported)
