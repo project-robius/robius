@@ -16,7 +16,7 @@ use windows::{
 };
 
 use super::{delete_file, keep_first_error};
-use crate::{hash_fnv1a, read_image_extension, Result};
+use crate::{check_readable_file, hash_fnv1a, read_image_extension, Result};
 
 /// The copies' folder, inside the app's own.
 pub(super) const FOLDER: &str = "images";
@@ -35,6 +35,7 @@ impl ToastImage {
     /// The file a toast shows for `image`: the image itself when its name says its type, else a
     /// copy in `folder` named with the type its first bytes call for.
     pub(super) fn new(image: &Path, folder: Option<&Path>) -> Result<Self> {
+        check_readable_file(image)?;
         let source = fs::canonicalize(image)?;
         let says_type = source
             .extension()

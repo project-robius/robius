@@ -167,7 +167,9 @@ pub fn unregister_app(identity: &AppIdentity) -> Result<()> {
 pub(crate) fn set_launch(launch: Launch) {
     if launch == Launch::Exit {
         LAUNCH.store(Launch::Exit as u8, SeqCst);
-    } else if LAUNCH.compare_exchange(Launch::Normal as u8, launch as u8, SeqCst, SeqCst).is_ok()
+    } else if LAUNCH
+        .compare_exchange(Launch::Normal as u8, launch as u8, SeqCst, SeqCst)
+        .is_ok()
         && launch == Launch::Notification
     {
         lifetime::watch_for_idle();

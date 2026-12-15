@@ -71,7 +71,8 @@ Message layout below).
   API level is 26 (Android 8.0).
 - **iOS and macOS** use `UNUserNotificationCenter`, with buttons and quick
   replies through notification categories. Interactions also arrive when they
-  launched the app.
+  launched the app. The minimum iOS version is 13: the crate links Apple's
+  BackgroundTasks framework, and older iOS can't start an app that does.
 - **Windows** uses WinRT toasts with a COM activator, so a click reaches the
   app even after it exited: Windows starts it again, and `register_app` returns
   `Launch::Notification`.
@@ -212,8 +213,9 @@ and a quiet update shouldn't bring back one the user dismissed:
 - `set_only_alert_once(true)` alerts only if nothing with this id is showing.
 - `set_replace_only(true)` shows it only if a notification with this id is
   still showing or queued, and otherwise shows nothing. It needs an id set with
-  `set_id`. A scheduled one checks when it's due on Android and Linux, but when
-  `show` is called on Apple and Windows.
+  `set_id`.
+- For a scheduled notification, Android and Linux check both of these when it's
+  due, but Apple and Windows check them when `show` is called.
 
 ## Progress, scheduling, and other modes
 
@@ -503,6 +505,7 @@ is listed here:
 | Requirement | Needed for | Where |
 | ----------- | ---------- | ----- |
 | `minSdk` 26, compile SDK (`android.jar`) 33 or newer | the whole crate on Android | Android build config |
+| iOS 13 or newer as the app's minimum version (`MinimumOSVersion` in Info.plist, `IPHONEOS_DEPLOYMENT_TARGET` for the build) | the whole crate on iOS (older iOS can't start an app that links BackgroundTasks) | iOS build config |
 | `POST_NOTIFICATIONS`, `RECEIVE_BOOT_COMPLETED` and `ACCESS_NETWORK_STATE` permissions, plus the toolkit's four components | notifications on Android 13+, and interactions and retries after the process died | added by cargo-makepad from this crate's `[package.metadata.android-manifest]`; other hosts add them by hand |
 | `SCHEDULE_EXACT_ALARM` permission (optional) | scheduled notifications on time on Android 12+ | Android manifest |
 | `ACCESS_NOTIFICATION_POLICY` permission, plus the user's grant | `set_bypass_do_not_disturb` on Android | Android manifest and the user |
@@ -553,6 +556,11 @@ runs, and a reply typed after it died opens the app instead.
 - The app must run from a bundled `.app`; a bare binary (`cargo run` on macOS)
   gets `Error::NoAppBundle` from every call that would reach the OS, while
   setting the handlers still succeeds.
+- `BGTaskSchedulerPermittedIdentifiers` in Info.plist, which cargo-makepad adds
+  for this crate, turns off iOS's deprecated background fetch
+  (`setMinimumBackgroundFetchInterval:` and
+  `application:performFetchWithCompletionHandler:`). An app that still uses it
+  should move to `BGAppRefreshTask`.
 - `Urgency::High` is more prominent (a higher relevance score) and
   `Urgency::Critical` is time-sensitive, which needs its entitlement.
 - Dismissals are never reported, since a dismiss action would launch the app.

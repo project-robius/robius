@@ -16,7 +16,8 @@ import java.util.Random;
 
 /*
  * A notification's tap, buttons and removal. They only become PendingIntents right before it's
- * posted, since those replace the extras of the intents the showing notification already has.
+ * posted, so posts are numbered in the order they go out, a timeout counts from the post, their
+ * intents carry the current secret, and a post merged into a newer one makes none.
  */
 final class Interactions {
     /* These must be kept in sync with `mod.rs`. */
@@ -101,8 +102,8 @@ final class Interactions {
             // A fallback-mode reply opens the app to deliver its text.
             boolean showsUserInterface = (actionFlags[i] & ACTION_FLAG_FOREGROUND) != 0
                     || (isReply && !InteractionIntents.isToolkitMode());
-            PendingIntent pending = InteractionIntents.actionIntent(
-                    context, id, actionIds[i], isReply, showsUserInterface, keys, values);
+            PendingIntent pending = InteractionIntents.actionIntent(context, id, actionIds[i],
+                    isReply, showsUserInterface, postNumber, keys, values);
             if (pending == null) {
                 continue;
             }

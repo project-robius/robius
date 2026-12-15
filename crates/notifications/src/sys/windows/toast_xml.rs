@@ -6,7 +6,7 @@ use std::{
 };
 
 use crate::{
-    escape_xml, hash_fnv1a,
+    escape_xml, get_escaped_xml_prefix, hash_fnv1a,
     notification::{ActionKind, NotificationOptions, MESSAGE_ID_SEPARATOR},
     split, Error, Progress, Result, Sound, Urgency,
 };
@@ -212,6 +212,20 @@ pub(super) fn format_progress_value(progress: Progress) -> String {
     }
 }
 
+/// The id a quick reply's text comes back under: `action_id` as Windows parses it from the XML,
+/// which can't hold the other C0 controls, U+FFFE or U+FFFF, and reads tabs and line breaks (a
+/// CRLF as one) as spaces.
+pub(super) fn get_input_id(action_id: &str) -> String {
+    action_id
+        .replace("\r\n", " ")
+        .chars()
+        .map(|c| match c {
+            '\0'..='\u{1F}' | '\u{FFFE}' | '\u{FFFF}' => ' ',
+            c => c,
+        })
+        .collect()
+}
+
 /// What a toast shows, kept apart from its XML so the budget can cut it and build it again.
 struct Content {
     launch: String,
@@ -241,7 +255,7 @@ struct ActionContent {
     title: String,
     arguments: String,
     activation_type: &'static str,
-    /// A quick reply's input, which shares the action's id.
+    /// A quick reply's input, with its action's id as [`get_input_id`] gives it.
     input: Option<Input>,
 }
 
@@ -341,7 +355,7 @@ impl Content {
                     "background"
                 },
                 input: (action.kind == ActionKind::Reply).then(|| Input {
-                    id: action.id.clone(),
+                    id: get_input_id(&action.id),
                     placeholder: action.placeholder.clone(),
                     is_beside_button: true,
                 }),
@@ -562,18 +576,102 @@ fn shorten_or_drop(text: &mut Option<String>, overflow: usize) {
     }
 }
 
-/// Cuts `text` by at least `overflow` bytes on a char boundary, marking the cut with an ellipsis.
+/// Cuts `text` by at least `overflow` bytes of escaped XML, marking the cut with an ellipsis.
 fn shorten(text: &mut String, overflow: usize) {
+    let escaped_len = escape_xml(text).len();
     // Escaped, even a short text can outweigh the ellipsis.
-    if escape_xml(text).len() <= ELLIPSIS.len() {
+    if escaped_len <= ELLIPSIS.len() {
         return;
     }
-    let mut end = text.len().saturating_sub(overflow + ELLIPSIS.len());
-    while !text.is_char_boundary(end) {
-        end -= 1;
-    }
+    let end =
+        get_escaped_xml_prefix(text, escaped_len.saturating_sub(overflow + ELLIPSIS.len())).len();
     text.truncate(end);
     let trimmed = text.trim_end().len();
     text.truncate(trimmed);
     text.push_str(ELLIPSIS);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{Action, InteractionKind, Notification};
+
+    /// The value of the attribute that starts after `prefix` in `xml`, with its entities undone.
+    fn read_attribute(xml: &str, prefix: &str) -> String {
+        let start = xml.find(prefix).unwrap() + prefix.len();
+        let end = start + xml[start..].find('"').unwrap();
+        // `&amp;` goes last, so `&amp;lt;` becomes `&lt;`, not `<`.
+        xml[start..end]
+            .replace("&lt;", "<")
+            .replace("&gt;", ">")
+            .replace("&quot;", "\"")
+            .replace("&apos;", "'")
+            .replace("&amp;", "&")
+    }
+
+    #[test]
+    fn escaped_text_is_cut_to_fill_the_budget() {
+        // U+FFFE escapes to a single byte, so it takes more of them to overflow.
+        for (ch, count) in [('<', 2000), ('&', 2000), ('"', 2000), ('\u{FFFE}', 6000)] {
+            let escaped = escape_xml(&ch.to_string());
+            let options = Notification::new()
+                .set_id("id")
+                .set_title("T")
+                .set_body(ch.to_string().repeat(count))
+                .options;
+            let xml = build_toast_xml(&options, None, None, None, false, false).unwrap();
+            assert!(xml.len() <= MAX_XML_LEN);
+            // Not even one more of them would have fit.
+            assert!(MAX_XML_LEN - xml.len() < escaped.len());
+            assert!(xml.contains(&format!("<text>{escaped}")));
+        }
+    }
+
+    #[test]
+    fn escaped_subtitle_is_cut_rather_than_dropped() {
+        let options = Notification::new()
+            .set_id("id")
+            .set_title("T")
+            .set_subtitle("&".repeat(2000))
+            .options;
+        let xml = build_toast_xml(&options, None, None, None, false, false).unwrap();
+        // The launch arguments have an `&amp;` of their own.
+        assert!(xml.contains("<text>&amp;"));
+    }
+
+    #[test]
+    fn reply_text_comes_back_under_any_action_id() {
+        let ids = [
+            "reply",
+            "x\u{1}y",
+            "a\tb",
+            "a\r\nb",
+            "a\r\r\nb",
+            "x\u{FFFE}y",
+            "a&b<c>\"d'e",
+            "ünï 😀",
+        ];
+        for id in ids {
+            let options = Notification::new()
+                .set_id("n")
+                .set_title("t")
+                .add_action(Action::reply(id, "Reply"))
+                .options;
+            let xml = build_toast_xml(&options, None, None, None, false, false).unwrap();
+            let input_id = read_attribute(&xml, r#"<input id=""#);
+            // Windows would read these as spaces, if its parser took them at all.
+            assert!(!input_id.contains(|c: char| c < ' ' || c == '\u{FFFE}' || c == '\u{FFFF}'));
+            let arguments = read_attribute(&xml, r#" arguments=""#);
+            let interaction = super::super::activator::parse_interaction(&arguments, |key| {
+                (key == input_id).then(|| "hi".to_owned())
+            });
+            assert_eq!(
+                interaction.kind,
+                InteractionKind::Reply {
+                    action_id: id.to_owned(),
+                    text: "hi".to_owned(),
+                }
+            );
+        }
+    }
 }

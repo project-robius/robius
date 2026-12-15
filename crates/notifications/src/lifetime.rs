@@ -59,8 +59,9 @@ pub fn set_has_pending_work(has_pending_work: bool) -> Result<()> {
     HAS_PENDING_WORK.store(has_pending_work, SeqCst);
     // Without notifications nothing can be resumed.
     if sys::ensure_available().is_ok() {
-        dispatch::queue(move || {
-            if let Err(error) = sys::set_has_pending_work(has_pending_work) {
+        dispatch::queue(|| {
+            // Not the argument: racing calls can queue jobs in a different order than their stores.
+            if let Err(error) = sys::set_has_pending_work(HAS_PENDING_WORK.load(SeqCst)) {
                 log_error!("couldn't tell the OS about pending notification work: {error}");
             }
         })?;

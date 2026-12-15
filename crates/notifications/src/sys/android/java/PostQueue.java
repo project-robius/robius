@@ -321,21 +321,12 @@ final class PostQueue {
             readRecords(manager);
         }
         // A summary whose group emptied while it waited would be an empty notification.
-        if (post.isSummary) {
-            boolean hasMembers = false;
-            for (Record record : records.values()) {
-                hasMembers |= !record.isSummary && post.group.equals(record.group);
-            }
-            if (!hasMembers) {
-                return;
-            }
+        if (post.isSummary && !hasMembers(post.group)) {
+            return;
         }
         Record previous = records.get(post.key());
-        if (previous == null) {
-            if (post.replacesOnly) {
-                return;
-            }
-            makeRoom(manager);
+        if (previous == null && post.replacesOnly) {
+            return;
         }
         // Right before the post, so a queued removal of the conversation can't come between them.
         if (post.conversation != null && Build.VERSION.SDK_INT >= 30) {
@@ -343,6 +334,14 @@ final class PostQueue {
                     context, post.conversation[0], post.conversation[1], post.conversation[2]);
         }
         Notification notification = post.build(context);
+        // Only once it's built, so a post that fails to build takes nothing away.
+        if (previous == null) {
+            makeRoom(manager);
+            // Making room may have taken the group's last notification.
+            if (post.isSummary && !hasMembers(post.group)) {
+                return;
+            }
+        }
         notifyNow(manager, post.tag, post.id, notification);
         if (post.isSummary) {
             summariesMayExist = true;
@@ -540,6 +539,16 @@ final class PostQueue {
 
     private static boolean hasSummary(String group) {
         return group != null && !group.equals(Post.SILENT_GROUP);
+    }
+
+    /* Whether a notification that isn't a summary is in `group`, as far as we know. */
+    private static boolean hasMembers(String group) {
+        for (Record record : records.values()) {
+            if (!record.isSummary && group.equals(record.group)) {
+                return true;
+            }
+        }
+        return false;
     }
 
     /*

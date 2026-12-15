@@ -28,12 +28,14 @@ thread_local! {
 pub(super) fn seed(center: &UNUserNotificationCenter) {
     CATEGORIES.with_borrow_mut(|categories| {
         if categories.is_none() {
-            *categories = Some(get_seed_categories(center));
+            // Stays unset if UN never answers, so the next call asks again.
+            *categories = get_seed_categories(center);
         }
     });
 }
 
-/// The category for `actions`, registered first if it's new; `None` without actions.
+/// The category for `actions`, registered first if it's new and UN answers; `None` without
+/// actions.
 pub(super) fn get_category_id(
     center: &UNUserNotificationCenter,
     actions: &[Action],
@@ -65,7 +67,14 @@ pub(super) fn get_category_id(
     let hash = hash_fnv1a(fields.flat_map(|field| field.bytes().chain(std::iter::once(0))));
     let id = format!("{CATEGORY_ID_PREFIX}actions-{hash:016x}");
     CATEGORIES.with_borrow_mut(|categories| {
-        let categories = categories.get_or_insert_with(|| get_seed_categories(center));
+        if categories.is_none() {
+            *categories = get_seed_categories(center);
+        }
+        let Some(categories) = categories else {
+            // Writing over a set we couldn't read would erase every category in it.
+            log_warn!("couldn't read the notification categories, so {id} may show no actions");
+            return;
+        };
         let is_registered = categories
             .iter()
             .any(|category| category.identifier().to_string() == id);
@@ -116,17 +125,20 @@ pub(super) fn get_category_id(
     Some(id)
 }
 
-/// The system's categories, minus the crate's own ones that no notification uses any more.
+/// The system's categories, minus the crate's own ones that no notification uses any more,
+/// or `None` if UN never answers.
 ///
 /// The crate's ones that stay lose any dismiss action, since that would launch or wake the app.
-fn get_seed_categories(center: &UNUserNotificationCenter) -> Vec<Retained<UNNotificationCategory>> {
+fn get_seed_categories(
+    center: &UNUserNotificationCenter,
+) -> Option<Vec<Retained<UNNotificationCategory>>> {
     let system_categories = super::wait_for_answer(
         |block| center.getNotificationCategoriesWithCompletionHandler(block),
         |categories: NonNull<NSSet<UNNotificationCategory>>| {
             SystemCategories(unsafe { categories.as_ref() }.to_vec())
         },
-    )
-    .map_or_else(Vec::new, |categories| categories.0);
+    )?
+    .0;
     // Without both answers we can't tell which ones are unused, so none get dropped.
     // Pending goes first, so a request that fires in between still shows up in one of them.
     let used_ids: Option<HashSet<String>> = super::get_pending_requests(center)
@@ -167,7 +179,7 @@ fn get_seed_categories(center: &UNUserNotificationCenter) -> Vec<Retained<UNNoti
     if is_changed {
         register(center, &categories);
     }
-    categories
+    Some(categories)
 }
 
 struct SystemCategories(Vec<Retained<UNNotificationCategory>>);

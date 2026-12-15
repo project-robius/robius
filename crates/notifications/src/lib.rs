@@ -137,6 +137,69 @@ pub(crate) fn read_image_extension(path: &Path) -> Option<&'static str> {
     }
 }
 
+/// Fails unless `path` is a regular file that opens, so not e.g. a folder or a FIFO.
+pub(crate) fn check_readable_file(path: &Path) -> std::io::Result<()> {
+    // Opening a FIFO waits for a writer, so the type comes first.
+    if !std::fs::metadata(path)?.is_file() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "not a regular file",
+        ));
+    }
+    File::open(path).map(drop)
+}
+
+#[cfg(test)]
+mod readable_file_tests {
+    use std::{fs, io::ErrorKind, path::PathBuf};
+
+    use super::check_readable_file;
+
+    /// A new, empty folder for `test` that no other test or process uses.
+    fn create_folder(test: &str) -> PathBuf {
+        let name = format!("robius-notifications-{test}-{}", std::process::id());
+        let folder = std::env::temp_dir().join(name);
+        let _ = fs::remove_dir_all(&folder);
+        fs::create_dir_all(&folder).unwrap();
+        folder
+    }
+
+    #[test]
+    fn only_regular_files_are_readable() {
+        let folder = create_folder("readable-file");
+        fs::write(folder.join("image.png"), b"\x89PNG").unwrap();
+        fs::create_dir(folder.join("folder.png")).unwrap();
+        let check =
+            |name: &str| check_readable_file(&folder.join(name)).map_err(|error| error.kind());
+
+        assert_eq!(check("image.png"), Ok(()));
+        assert_eq!(check("folder.png"), Err(ErrorKind::InvalidInput));
+        assert_eq!(check("missing.png"), Err(ErrorKind::NotFound));
+        let _ = fs::remove_dir_all(&folder);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_fifo_is_unreadable_without_blocking() {
+        use std::{process::Command, sync::mpsc, thread, time::Duration};
+
+        let folder = create_folder("readable-fifo");
+        let fifo = folder.join("fifo.png");
+        // Without mkfifo there's no FIFO to try.
+        let made = Command::new("mkfifo").arg(&fifo).status();
+        if made.is_ok_and(|status| status.success()) {
+            let (sender, receiver) = mpsc::channel();
+            // On a thread, so a check that blocks fails the test instead of hanging it.
+            thread::spawn(move || {
+                sender.send(check_readable_file(&fifo).map_err(|error| error.kind()))
+            });
+            let result = receiver.recv_timeout(Duration::from_secs(10));
+            assert_eq!(result, Ok(Err(ErrorKind::InvalidInput)));
+        }
+        let _ = fs::remove_dir_all(&folder);
+    }
+}
+
 /// Locks `mutex`, even if a panic poisoned it.
 pub(crate) fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
@@ -172,23 +235,73 @@ pub(crate) fn hash_fnv1a(bytes: impl IntoIterator<Item = u8>) -> u64 {
 pub(crate) fn escape_xml(text: &str) -> String {
     let mut escaped = String::with_capacity(text.len());
     for ch in text.chars() {
-        match ch {
-            '&' => escaped.push_str("&amp;"),
-            '<' => escaped.push_str("&lt;"),
-            '>' => escaped.push_str("&gt;"),
-            '"' => escaped.push_str("&quot;"),
-            '\'' => escaped.push_str("&apos;"),
-            // XML 1.0 can't hold these even escaped, so a parser would reject the whole text.
-            c if (c < ' ' && c != '\t' && c != '\n' && c != '\r')
-                || c == '\u{FFFE}'
-                || c == '\u{FFFF}' =>
-            {
-                escaped.push(' ')
-            }
-            c => escaped.push(c),
+        match get_xml_escape(ch) {
+            Some(escape) => escaped.push_str(escape),
+            None => escaped.push(ch),
         }
     }
     escaped
+}
+
+/// The longest start of `text` that [`escape_xml`] turns into at most `max_len` bytes.
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+pub(crate) fn get_escaped_xml_prefix(text: &str, max_len: usize) -> &str {
+    let mut len = 0;
+    for (end, ch) in text.char_indices() {
+        len += get_xml_escape(ch).map_or(ch.len_utf8(), str::len);
+        if len > max_len {
+            return &text[..end];
+        }
+    }
+    text
+}
+
+/// What [`escape_xml`] turns `ch` into, or `None` where it stays as it is.
+fn get_xml_escape(ch: char) -> Option<&'static str> {
+    match ch {
+        '&' => Some("&amp;"),
+        '<' => Some("&lt;"),
+        '>' => Some("&gt;"),
+        '"' => Some("&quot;"),
+        '\'' => Some("&apos;"),
+        // XML 1.0 can't hold these even escaped, so a parser would reject the whole text.
+        c if (c < ' ' && c != '\t' && c != '\n' && c != '\r')
+            || c == '\u{FFFE}'
+            || c == '\u{FFFF}' =>
+        {
+            Some(" ")
+        }
+        _ => None,
+    }
+}
+
+#[cfg(test)]
+mod xml_escape_tests {
+    use super::*;
+
+    #[test]
+    fn escaped_prefix_is_the_longest_that_fits() {
+        assert_eq!(get_escaped_xml_prefix(&"<".repeat(2000), 4991).len(), 1247);
+        let cases = [
+            ("a&b", 5, "a"),
+            ("a&b", 6, "a&"),
+            ("通😀", 6, "通"),
+            ("\"'", 11, "\""),
+            ("abc", 0, ""),
+            ("abc", 99, "abc"),
+        ];
+        for (text, max_len, prefix) in cases {
+            assert_eq!(get_escaped_xml_prefix(text, max_len), prefix);
+        }
+    }
+
+    #[test]
+    fn escape_xml_replaces_what_xml_cannot_hold() {
+        assert_eq!(
+            escape_xml("&<>\"'\u{1}\t\n\r\u{FFFE}\u{FFFF}é"),
+            "&amp;&lt;&gt;&quot;&apos; \t\n\r  é"
+        );
+    }
 }
 
 #[cfg(test)]
@@ -205,33 +318,51 @@ mod tests {
             Err(Error::Empty)
         ));
         assert!(matches!(
-            Notification::new().set_title("  ").set_body("").options.validate(),
+            Notification::new()
+                .set_title("  ")
+                .set_body("")
+                .options
+                .validate(),
             Err(Error::Empty)
         ));
     }
 
     #[test]
     fn title_or_body_alone_is_valid() {
-        assert!(Notification::new().set_title("t").options.validate().is_ok());
+        assert!(Notification::new()
+            .set_title("t")
+            .options
+            .validate()
+            .is_ok());
         assert!(Notification::new().set_body("b").options.validate().is_ok());
     }
 
     #[test]
     fn empty_and_duplicate_action_ids_are_invalid() {
         let invalid_notifications = [
-            Notification::new().set_title("t").add_action(Action::button("", "OK")),
-            Notification::new().set_title("t").add_action(Action::button("ok", " ")),
+            Notification::new()
+                .set_title("t")
+                .add_action(Action::button("", "OK")),
+            Notification::new()
+                .set_title("t")
+                .add_action(Action::button("ok", " ")),
             Notification::new()
                 .set_title("t")
                 .add_action(Action::button("ok", "OK"))
                 .add_action(Action::reply("ok", "Reply")),
+            Notification::new()
+                .set_title("t")
+                .add_action(Action::button("a", "A"))
+                .add_action(Action::button("b", "B"))
+                .add_action(Action::reply("c", "Reply"))
+                .add_action(Action::button("a", "A again")),
             Notification::new().set_title("t").add_metadata("", "value"),
             Notification::new()
                 .set_title("t")
                 .set_channel(NotificationChannel::new("", "Messages")),
-            Notification::new()
-                .set_title("t")
-                .set_channel(NotificationChannel::new("messages", "Messages").set_group("", "Work")),
+            Notification::new().set_title("t").set_channel(
+                NotificationChannel::new("messages", "Messages").set_group("", "Work"),
+            ),
             Notification::new()
                 .set_title("t")
                 .set_conversation(Conversation::new("", "Chat")),
@@ -262,8 +393,7 @@ mod tests {
                     .set_group("work", "Work account"),
             )
             .set_conversation(
-                Conversation::new("chat-42", "Team chat")
-                    .set_group_conversation(true),
+                Conversation::new("chat-42", "Team chat").set_group_conversation(true),
             )
             .set_urgency(Urgency::Critical)
             .set_sound(Sound::Default)
@@ -280,7 +410,11 @@ mod tests {
     #[test]
     fn settings_scopes_validate_their_ids() {
         assert!(SettingsScope::App.validate().is_ok());
-        assert!(SettingsScope::Channel { channel_id: "messages".to_owned() }.validate().is_ok());
+        assert!(SettingsScope::Channel {
+            channel_id: "messages".to_owned()
+        }
+        .validate()
+        .is_ok());
         assert!(SettingsScope::Conversation {
             channel_id: "messages".to_owned(),
             conversation_id: "chat-42".to_owned(),
@@ -289,7 +423,9 @@ mod tests {
         .is_ok());
 
         let invalid_scopes = [
-            SettingsScope::Channel { channel_id: " ".to_owned() },
+            SettingsScope::Channel {
+                channel_id: " ".to_owned(),
+            },
             SettingsScope::Conversation {
                 channel_id: "messages".to_owned(),
                 conversation_id: "".to_owned(),
@@ -309,7 +445,10 @@ mod tests {
         assert!(matches!(
             Notification::new()
                 .set_title("t")
-                .set_progress(Progress::Determinate { current: 0, total: 0 })
+                .set_progress(Progress::Determinate {
+                    current: 0,
+                    total: 0
+                })
                 .options
                 .validate(),
             Err(Error::InvalidNotification)

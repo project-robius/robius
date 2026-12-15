@@ -100,13 +100,17 @@ impl Drop for CompletionInner {
             if !finish_work(&self.state) {
                 return;
             }
-            let state = Arc::clone(&self.state);
-            let end = move || end_hold(&state);
             if MainThreadMarker::new().is_some() {
-                end();
-            } else {
-                DispatchQueue::main().exec_async(end);
+                end_hold(&self.state);
+                return;
             }
+            // Still pending until UN's handler has run, so an idle launch can't end before it.
+            crate::completion::add_pending();
+            let state = Arc::clone(&self.state);
+            DispatchQueue::main().exec_async(move || {
+                end_hold(&state);
+                crate::completion::remove_pending();
+            });
         });
     }
 }
@@ -403,3 +407,44 @@ struct Notice {
 // SAFETY: requests can't change once made, so any thread may use them.
 #[cfg(target_os = "ios")]
 unsafe impl Send for Notice {}
+
+#[cfg(all(test, target_os = "macos"))]
+mod tests {
+    use std::{
+        sync::{
+            atomic::{AtomicBool, Ordering::SeqCst},
+            Arc,
+        },
+        time::Duration,
+    };
+
+    use block2::RcBlock;
+
+    use super::CompletionInner;
+    use crate::{
+        completion::{get_pending_count, Completion, PENDING_TESTS},
+        dispatch,
+        interaction::InteractionKind,
+        lock,
+    };
+
+    // The hold drops on the OS thread, and nothing runs the main queue in a test binary, so UN's
+    // handler waits there the way it would behind a busy main thread.
+    #[test]
+    fn released_hold_stays_pending_until_un_handler_has_run() {
+        let is_called = Arc::new(AtomicBool::new(false));
+        let handler = RcBlock::new({
+            let is_called = Arc::clone(&is_called);
+            move || is_called.store(true, SeqCst)
+        });
+        let _pending = lock(&PENDING_TESTS);
+        let before = get_pending_count();
+        drop(Completion::new(CompletionInner::for_response(
+            &handler,
+            &InteractionKind::Activated,
+        )));
+        assert!(dispatch::flush(Duration::from_secs(5)));
+        assert!(!is_called.load(SeqCst));
+        assert_eq!(get_pending_count(), before + 1);
+    }
+}

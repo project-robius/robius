@@ -340,6 +340,19 @@ impl Progress {
     }
 }
 
+/// `current` out of `total`, with `current` capped at `total` and a `total` past `max` scaled
+/// down to `max` with its ratio kept. It rounds down, so the bar only fills once done.
+#[cfg_attr(not(target_os = "android"), allow(dead_code))]
+pub(crate) fn scale_progress(current: u32, total: u32, max: u32) -> (u32, u32) {
+    let current = current.min(total);
+    if total <= max {
+        return (current, total);
+    }
+    // Multiplying before dividing keeps the precision, and the product always fits in a u64.
+    let scaled = u64::from(current) * u64::from(max) / u64::from(total);
+    (scaled as u32, max)
+}
+
 /// How much of a notification a locked device shows (Android).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum LockScreenVisibility {
@@ -447,6 +460,8 @@ pub enum MessageLayout {
 pub(crate) struct NotificationOptions {
     /// Never empty once `show` hands the options to a backend.
     pub(crate) id: String,
+    /// `show` generated `id`, so nothing had it before that show: there's nothing to replace.
+    pub(crate) has_generated_id: bool,
     pub(crate) title: Option<String>,
     pub(crate) body: Option<String>,
     pub(crate) subtitle: Option<String>,
@@ -492,15 +507,11 @@ impl NotificationOptions {
             is_valid_notification_id(&self.id)
         };
 
+        let mut action_ids = HashSet::new();
         let actions_are_valid = self.actions.iter().all(|action| {
             is_valid_id(&action.id)
                 && !action.title.trim().is_empty()
-                && self
-                    .actions
-                    .iter()
-                    .filter(|other| other.id == action.id)
-                    .count()
-                    == 1
+                && action_ids.insert(action.id.as_str())
         });
 
         // Where a notification splits, each message's metadata goes on top of this, so every
@@ -703,4 +714,33 @@ fn is_blank(text: &Option<String>) -> bool {
 fn is_empty_path(path: &Option<PathBuf>) -> bool {
     path.as_deref()
         .is_some_and(|path| path.as_os_str().is_empty())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn progress_past_java_ints_keeps_its_ratio() {
+        let max = i32::MAX as u32;
+        // Totals that fit stay exact, and past the end is done.
+        assert_eq!(scale_progress(30, 100, max), (30, 100));
+        assert_eq!(scale_progress(max - 1, max, max), (max - 1, max));
+        assert_eq!(scale_progress(200, 100, max), (100, 100));
+        // Bigger totals keep their ratio and only fill once done.
+        assert_eq!(scale_progress(0, u32::MAX, max), (0, max));
+        assert_eq!(scale_progress(max, u32::MAX, max), (max / 2, max));
+        assert_eq!(scale_progress(u32::MAX - 1, u32::MAX, max), (max - 1, max));
+        assert_eq!(scale_progress(max, max + 1, max), (max - 1, max));
+        assert_eq!(scale_progress(u32::MAX, u32::MAX, max), (max, max));
+        assert_eq!(scale_progress(u32::MAX, max + 1, max), (max, max));
+
+        let mut last = 0;
+        for current in (0..3_000_000_000).step_by(7_919_993) {
+            let (scaled, total) = scale_progress(current, 3_000_000_000, max);
+            assert_eq!(total, max);
+            assert!(scaled >= last && scaled < max, "{current} of 3,000,000,000");
+            last = scaled;
+        }
+    }
 }

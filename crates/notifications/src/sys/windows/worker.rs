@@ -70,8 +70,6 @@ pub(super) struct State {
     long_tags: HashMap<String, String>,
     /// Each progress toast's last data sequence number, which an update has to exceed.
     progress: HashMap<String, u32>,
-    /// Tags of scheduled toasts that may still be pending, read from Windows when first needed.
-    scheduled: Option<HashSet<String>>,
     /// Toasts with in-process event handlers, kept alive so their events keep coming.
     shown: HashMap<String, ToastNotification>,
     /// Whether this Windows takes `scenario="urgent"`.
@@ -99,7 +97,6 @@ impl State {
             group: HSTRING::from(GROUP),
             long_tags: HashMap::new(),
             progress: HashMap::new(),
-            scheduled: None,
             shown: HashMap::new(),
             urgent_scenario: version.dwBuildNumber >= URGENT_SCENARIO_BUILD,
             copy_folder: identity::get_app_folder(identity.packaged, &identity.aumid)
@@ -133,7 +130,7 @@ impl State {
         let is_showing = shown
             .iter()
             .any(|toast| toast.tag == tag || toast.is_message_of(&options.id));
-        // A toast we scheduled counts while it's still waiting to show.
+        // A toast scheduled by any of the app's processes counts while it's still waiting to show.
         if options.replace_only && !is_showing && !self.is_scheduled(&tag)? {
             return Ok(());
         }
@@ -213,8 +210,6 @@ impl State {
         self.long_tags.clear();
         self.progress.clear();
         self.shown.clear();
-        // Read again from Windows next time, since a removal above may have failed.
-        self.scheduled = None;
         keep_first_error([scheduled, shown])
     }
 
@@ -367,16 +362,18 @@ impl State {
         if let Err(error) = self.remove_scheduled(tag) {
             log_warn!("couldn't remove the scheduled toast that {tag} replaces: {error}");
         }
+        // Windows shows it without us, so as on Apple, what's showing now decides if it's quiet.
+        let quiet = options.alerts_once() && is_showing;
         let [logo, hero] = self.get_image_uris(options)?;
         let xml =
-            toast_xml::build_toast_xml(options, None, logo, hero, false, self.urgent_scenario)?;
+            toast_xml::build_toast_xml(options, None, logo, hero, quiet, self.urgent_scenario)?;
         let toast = ScheduledToastNotification::CreateScheduledToastNotification(
             &parse_xml_document(&xml)?,
             to_datetime(time),
         )?;
         toast.SetTag(&HSTRING::from(tag))?;
         toast.SetGroup(&self.group)?;
-        if options.urgency == Some(Urgency::Low) {
+        if quiet || options.urgency == Some(Urgency::Low) {
             toast.SetSuppressPopup(true)?;
         }
         if let Some(expiration) = get_expiration(options, time) {
@@ -385,9 +382,6 @@ impl State {
         }
         match self.notifier.AddToSchedule(&toast) {
             Ok(()) => {
-                if let Ok(scheduled) = self.get_or_load_scheduled_tags() {
-                    scheduled.insert(tag.to_owned());
-                }
                 if toast_xml::is_hashed(tag) {
                     self.long_tags.insert(tag.to_owned(), options.id.clone());
                 }
@@ -584,16 +578,13 @@ impl State {
         keep_first_error([scheduled, shown])
     }
 
-    fn is_scheduled(&mut self, tag: &str) -> Result<bool> {
-        let is_scheduled = self.get_or_load_scheduled_tags()?.contains(tag)
-            && self
-                .read_our_scheduled_toasts()?
-                .iter()
-                .any(|toast| toast.Tag().is_ok_and(|toast_tag| toast_tag == tag));
-        if !is_scheduled {
-            self.get_or_load_scheduled_tags()?.remove(tag);
-        }
-        Ok(is_scheduled)
+    /// Whether a toast with `tag` waits for its time. Only Windows knows, since any of the app's
+    /// processes may have scheduled it.
+    fn is_scheduled(&self, tag: &str) -> Result<bool> {
+        Ok(self
+            .read_our_scheduled_toasts()?
+            .iter()
+            .any(|toast| toast.Tag().is_ok_and(|toast_tag| toast_tag == tag)))
     }
 
     /// The crate's toasts in Notification Center, each with its id where that can be told.
@@ -624,8 +615,13 @@ impl State {
     /// Drops what's kept for toasts that are neither in `shown` nor scheduled.
     fn remove_gone_toast_entries(&mut self, shown: &[ShownToast]) {
         let mut live_tags: HashSet<String> = shown.iter().map(|toast| toast.tag.clone()).collect();
-        if let Ok(scheduled) = self.get_or_load_scheduled_tags() {
-            live_tags.extend(scheduled.iter().cloned());
+        if let Ok(scheduled) = self.read_our_scheduled_toasts() {
+            live_tags.extend(
+                scheduled
+                    .iter()
+                    .filter_map(|toast| toast.Tag().ok())
+                    .map(|tag| tag.to_string_lossy()),
+            );
         }
         // Toasts the user removed send us nothing, so this is where their entries go.
         self.long_tags.retain(|tag, _| live_tags.contains(tag));
@@ -633,32 +629,15 @@ impl State {
         self.shown.retain(|tag, _| live_tags.contains(tag));
     }
 
-    /// Removes the pending scheduled toast with `tag`, if the crate scheduled one.
-    fn remove_scheduled(&mut self, tag: &str) -> Result<()> {
-        if !self.get_or_load_scheduled_tags()?.contains(tag) {
-            return Ok(());
-        }
+    /// Removes the pending scheduled toasts with `tag`, whichever of the app's processes
+    /// scheduled them.
+    fn remove_scheduled(&self, tag: &str) -> Result<()> {
         for toast in self.read_our_scheduled_toasts()? {
             if toast.Tag().is_ok_and(|toast_tag| toast_tag == tag) {
                 ignore_not_found(self.notifier.RemoveFromSchedule(&toast))?;
             }
         }
-        self.get_or_load_scheduled_tags()?.remove(tag);
         Ok(())
-    }
-
-    /// The tags of the crate's pending scheduled toasts, which only Windows knows at first.
-    fn get_or_load_scheduled_tags(&mut self) -> Result<&mut HashSet<String>> {
-        if self.scheduled.is_none() {
-            let tags = self
-                .read_our_scheduled_toasts()?
-                .iter()
-                .filter_map(|toast| toast.Tag().ok())
-                .map(|tag| tag.to_string_lossy())
-                .collect();
-            self.scheduled = Some(tags);
-        }
-        Ok(self.scheduled.get_or_insert_with(HashSet::new))
     }
 
     fn read_our_scheduled_toasts(&self) -> Result<Vec<ScheduledToastNotification>> {

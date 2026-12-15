@@ -50,7 +50,10 @@ pub fn update_progress(id: &str, progress: Progress) -> Result<()> {
         return Err(Error::InvalidNotification);
     }
     let mut cache = lock(get_progress_cache());
-    let options = cache.entries.get_mut(id).ok_or(Error::InvalidNotification)?;
+    let options = cache
+        .entries
+        .get_mut(id)
+        .ok_or(Error::InvalidNotification)?;
     options.progress = Some(progress);
     let options = options.clone();
     dispatch::queue(move || {
@@ -256,8 +259,7 @@ fn show(
         let result = if scheduled_in_process {
             sys::check_available().map(|()| schedule::add(options))
         } else {
-            schedule::remove_replaced(&mut options);
-            sys::show(&options)
+            schedule::show_now(options, sys::show)
         };
         match on_shown {
             Some(on_shown) => on_shown.send(result),
@@ -281,9 +283,14 @@ fn prepare(mut options: NotificationOptions) -> Result<NotificationOptions> {
         .messages
         .len()
         .saturating_sub(MAX_CONVERSATION_MESSAGES);
-    options.messages.drain(..excess);
+    // Only the newest are kept, without the room the rest took.
+    if excess > 0 {
+        options.messages.drain(..excess);
+        options.messages.shrink_to_fit();
+    }
     if options.id.is_empty() {
         options.id = generate_id();
+        options.has_generated_id = true;
     }
     let due_now = options.scheduled_time.map_or(true, |time| {
         time.duration_since(SystemTime::now())
@@ -330,4 +337,37 @@ struct ProgressCache {
     entries: HashMap<String, NotificationOptions>,
     /// The `progress_generation` the latest show with progress got.
     last_generation: u64,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{Conversation, Message, Person};
+
+    #[test]
+    fn prepare_keeps_only_the_newest_messages() {
+        let sender = Person::new("p", "Pat");
+        let conversation = Conversation::new("c", "Chat");
+        let mut notification = Notification::new().set_conversation(conversation);
+        for i in 0..1000 {
+            let message = Message::new(sender.clone(), "Hi", SystemTime::UNIX_EPOCH);
+            notification = notification.add_message(message.set_id(format!("m{i}")));
+        }
+        let messages = prepare(notification.options).unwrap().messages;
+        assert_eq!(messages.len(), MAX_CONVERSATION_MESSAGES);
+        assert_eq!(messages[0].id.as_deref(), Some("m975"));
+        assert_eq!(messages.last().unwrap().id.as_deref(), Some("m999"));
+        assert!(messages.capacity() < 2 * MAX_CONVERSATION_MESSAGES);
+    }
+
+    #[test]
+    fn prepare_marks_only_a_generated_id() {
+        let options = prepare(Notification::new().set_title("t").options).unwrap();
+        assert!(!options.id.is_empty());
+        assert!(options.has_generated_id);
+
+        let options = prepare(Notification::new().set_id("a").set_title("t").options).unwrap();
+        assert_eq!(options.id, "a");
+        assert!(!options.has_generated_id);
+    }
 }

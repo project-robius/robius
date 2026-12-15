@@ -22,7 +22,10 @@ fn main() {
             .filter(|path| path.extension().is_some_and(|ext| ext == "java"))
             .collect();
         java_files.sort();
-        assert!(!java_files.is_empty(), "no .java files found in {JAVA_SOURCES_DIR}");
+        assert!(
+            !java_files.is_empty(),
+            "no .java files found in {JAVA_SOURCES_DIR}"
+        );
 
         // Classes from an earlier build's sources would otherwise land in the dex too.
         let classes_dir = out_dir.join("robius").join("notifications");

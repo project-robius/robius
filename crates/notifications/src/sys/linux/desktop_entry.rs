@@ -62,8 +62,8 @@ pub(super) fn find(app_id: &str) -> Option<DesktopEntry> {
         return named;
     }
     // A child of another AppImage inherits its APPIMAGE, so it's only ours if we run from APPDIR.
-    let runs_from_appdir = appdir
-        .is_some_and(|appdir| env::current_exe().is_ok_and(|exe| exe.starts_with(appdir)));
+    let runs_from_appdir =
+        appdir.is_some_and(|appdir| env::current_exe().is_ok_and(|exe| exe.starts_with(appdir)));
     if !runs_from_appdir {
         return None;
     }
@@ -72,7 +72,10 @@ pub(super) fn find(app_id: &str) -> Option<DesktopEntry> {
         let mut paths: Vec<PathBuf> = fs::read_dir(dir)
             .ok()?
             .filter_map(|entry| Some(entry.ok()?.path()))
-            .filter(|path| path.extension().is_some_and(|extension| extension == "desktop"))
+            .filter(|path| {
+                path.extension()
+                    .is_some_and(|extension| extension == "desktop")
+            })
             .collect();
         // Within a directory, the first entry by file name wins.
         paths.sort();
@@ -113,7 +116,13 @@ pub(super) fn find(app_id: &str) -> Option<DesktopEntry> {
 }
 
 pub(super) fn get_executable_name() -> Option<String> {
-    Some(env::current_exe().ok()?.file_name()?.to_string_lossy().into_owned())
+    Some(
+        env::current_exe()
+            .ok()?
+            .file_name()?
+            .to_string_lossy()
+            .into_owned(),
+    )
 }
 
 /// The keys the crate reads from a desktop file's `[Desktop Entry]` group.
