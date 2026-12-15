@@ -33,6 +33,7 @@ use super::{
 };
 use crate::{
     callback::Callback,
+    check_readable_file,
     completion::Completion,
     dispatch, escape_xml, hash_fnv1a,
     identity::AppIdentity,
@@ -365,7 +366,13 @@ impl State {
         let connection = self.get_or_open_connection()?;
         let names: Vec<String> = self.check(
             connection
-                .call_method(Some(DESTINATION), PATH, Some(INTERFACE), "GetCapabilities", &())
+                .call_method(
+                    Some(DESTINATION),
+                    PATH,
+                    Some(INTERFACE),
+                    "GetCapabilities",
+                    &(),
+                )
                 .and_then(|reply| reply.body().deserialize()),
         )?;
         let has = |capability: &str| names.iter().any(|name| name == capability);
@@ -414,9 +421,7 @@ impl State {
         // reload can change.
         let capabilities = match self.capabilities {
             Some(capabilities) if escaped == body => capabilities,
-            _ => self
-                .query_capabilities()
-                .unwrap_or(Capabilities::UNKNOWN),
+            _ => self.query_capabilities().unwrap_or(Capabilities::UNKNOWN),
         };
         let body = if capabilities.body_markup {
             escaped
@@ -443,9 +448,12 @@ impl State {
         }
 
         // The notification's own image, which has to be readable, else the conversation's or the
-        // sender's avatar, if there's one on disk.
+        // sender's avatar, if one can be read.
         let image = match &options.image {
-            Some(image) => fs::canonicalize(image)?.into_os_string().into_string().ok(),
+            Some(image) => {
+                check_readable_file(image)?;
+                fs::canonicalize(image)?.into_os_string().into_string().ok()
+            }
             None => options
                 .conversation
                 .iter()
@@ -456,7 +464,12 @@ impl State {
                         .and_then(|message| message.sender.icon.as_ref()),
                 )
                 .find_map(|avatar| {
-                    fs::canonicalize(avatar).ok()?.into_os_string().into_string().ok()
+                    check_readable_file(avatar).ok()?;
+                    fs::canonicalize(avatar)
+                        .ok()?
+                        .into_os_string()
+                        .into_string()
+                        .ok()
                 }),
         };
         let desktop_entry = self.get_desktop_entry().cloned();
@@ -531,8 +544,13 @@ impl State {
             hints,
             expire_timeout,
         );
-        let reply =
-            connection.call_method(Some(DESTINATION), PATH, Some(INTERFACE), "Notify", &arguments);
+        let reply = connection.call_method(
+            Some(DESTINATION),
+            PATH,
+            Some(INTERFACE),
+            "Notify",
+            &arguments,
+        );
         let reply = self.check(reply)?;
         let server_id: u32 = self.check(reply.body().deserialize())?;
         // Daemons answer 0 for a notification they dropped, which can't be replaced or closed.
@@ -578,7 +596,9 @@ impl State {
             }
             versions.clear();
         }
-        self.tracked.server_ids.insert(options.id.clone(), server_id);
+        self.tracked
+            .server_ids
+            .insert(options.id.clone(), server_id);
         versions.push(Shown {
             id: options.id.clone(),
             metadata: options.metadata.clone(),
@@ -685,7 +705,11 @@ impl State {
                     .find_version(server_id, position)
                     .and_then(|shown| shown.inline_reply_action_id.clone());
                 if let Some(action_id) = action_id {
-                    self.act(server_id, position, InteractionKind::Reply { action_id, text });
+                    self.act(
+                        server_id,
+                        position,
+                        InteractionKind::Reply { action_id, text },
+                    );
                 }
             }
             // Daemons send it right before the click's action, which takes it.
@@ -718,7 +742,10 @@ impl State {
                 // An update replaced it after it closed, so the daemon re-created it.
                 // Only a show that isn't an update stays, sent fresh since KDE may have dropped it.
                 let should_show = newer.iter().any(|shown| !shown.replace_only);
-                if newer.last().is_some_and(|newest| newest.replaced_at.is_some()) {
+                if newer
+                    .last()
+                    .is_some_and(|newest| newest.replaced_at.is_some())
+                {
                     // The newer ones were replaced in turn, so they wait for their own signals.
                     self.tracked.shown.insert(server_id, newer);
                 } else if let Some(mut newest) = newer.pop() {

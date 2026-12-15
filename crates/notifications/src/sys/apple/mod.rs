@@ -105,8 +105,7 @@ pub(crate) fn show(options: &NotificationOptions) -> Result<()> {
         let center = get_notification_center()?;
         // Without our delegate installed, a foregrounded app shows nothing.
         ensure_delegate(center);
-        // Where messages split, even a combined show takes the place of its message notifications.
-        let listed = if splits_messages() || options.replace_only || options.alerts_once() {
+        let listed = if needs_listing(options) {
             list_notifications_of(center, &options.id)?
         } else {
             Vec::new()
@@ -136,6 +135,13 @@ pub(crate) fn show(options: &NotificationOptions) -> Result<()> {
         let is_showing = listed.iter().any(|listed| listed.is_delivered);
         add_request(center, options, is_showing && options.alerts_once(), None)
     })
+}
+
+/// Whether a show needs what UN has for its id. A generated id has nothing to replace.
+fn needs_listing(options: &NotificationOptions) -> bool {
+    // Where messages split, even a combined show takes the place of its message notifications.
+    !options.has_generated_id
+        && (splits_messages() || options.replace_only || options.alerts_once())
 }
 
 /// Hands UN the request for `options`, with a message notification's `fingerprint` in it.
@@ -630,6 +636,7 @@ fn get_metadata(content: &UNNotificationContent) -> Vec<(String, String)> {
 // files get copied), so hand it a throwaway copy and keep the caller's file intact.
 // An image UN won't take is left out, so the notification still shows.
 fn attach_image(content: &UNMutableNotificationContent, image: &Path) -> Result<Option<PathBuf>> {
+    crate::check_readable_file(image)?;
     // UN infers the type from the extension, so if the image's own isn't one it knows,
     // the copy gets the one its first bytes call for.
     let extension = image.extension().and_then(|extension| extension.to_str());
@@ -929,5 +936,25 @@ mod tests {
             super::ensure_app_bundle(),
             Err(crate::Error::NoAppBundle)
         ));
+    }
+
+    // No UN call, and the same answers on every OS version.
+    #[test]
+    fn generated_ids_skip_listing() {
+        let mut options = crate::Notification::new().set_only_alert_once(true).options;
+        options.has_generated_id = true;
+        assert!(!super::needs_listing(&options));
+
+        let mut options = crate::Notification::new()
+            .set_progress(crate::Progress::Indeterminate)
+            .options;
+        options.has_generated_id = true;
+        assert!(!super::needs_listing(&options));
+
+        let options = crate::Notification::new()
+            .set_id("a")
+            .set_only_alert_once(true)
+            .options;
+        assert!(super::needs_listing(&options));
     }
 }

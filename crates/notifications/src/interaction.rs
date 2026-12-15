@@ -3,7 +3,6 @@
 use std::{
     collections::VecDeque,
     fmt,
-    panic::{catch_unwind, AssertUnwindSafe},
     sync::{
         atomic::{AtomicBool, Ordering::SeqCst},
         Arc, Condvar, Mutex, PoisonError,
@@ -13,6 +12,7 @@ use std::{
 use crate::{
     callback,
     completion::{add_pending, remove_pending, Completion},
+    lazy_thread::catch_panic,
     lifetime, lock, sys, Error, Result,
 };
 
@@ -230,8 +230,8 @@ fn pump() {
     while let Some(step) = take_next_step() {
         match step {
             Step::Background(handler, interaction, completion) => {
-                let delivery = catch_unwind(AssertUnwindSafe(|| handler(interaction, completion)));
-                if let Ok(Delivery::DeferToUi(interaction)) = delivery {
+                let delivery = catch_panic(|| handler(interaction, completion));
+                if let Some(Delivery::DeferToUi(interaction)) = delivery {
                     add_pending();
                     lock(&ROUTING).deferred.push_back(interaction);
                 }
@@ -239,7 +239,7 @@ fn pump() {
                 remove_pending();
             }
             Step::Ui(handler, interaction, completion) => {
-                let _ = catch_unwind(AssertUnwindSafe(|| handler(interaction)));
+                catch_panic(|| handler(interaction));
                 lock(&ROUTING).ui_call_in_progress = false;
                 UI_CALL_FINISHED.notify_all();
                 drop(completion);
@@ -278,6 +278,7 @@ mod tests {
 
     #[test]
     fn interactions_are_queued_until_a_handler_is_set() {
+        let _pending = lock(&crate::completion::PENDING_TESTS);
         let interaction = Interaction {
             notification_id: "queued".to_owned(),
             kind: InteractionKind::Action {

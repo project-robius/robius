@@ -8,7 +8,7 @@ use std::{
     time::{Duration, SystemTime},
 };
 
-use crate::{dispatch, notification::NotificationOptions, sys};
+use crate::{dispatch, notification::NotificationOptions, sys, Result};
 
 thread_local! {
     static SCHEDULE: RefCell<Schedule> = RefCell::new(Schedule::default());
@@ -80,11 +80,27 @@ pub(crate) fn add(mut options: NotificationOptions) {
     update_alarm();
 }
 
-/// On the OS thread: removes the pending showing `options` replaces, since it shows now instead.
-pub(crate) fn remove_replaced(options: &mut NotificationOptions) {
-    if SCHEDULE.with_borrow_mut(|schedule| schedule.remove_replaced(options)) {
-        update_alarm();
+/// On the OS thread: hands `options` to `show` in place of its in-process pending showing, which
+/// only goes once the show succeeds.
+pub(crate) fn show_now(
+    mut options: NotificationOptions,
+    show: impl FnOnce(&NotificationOptions) -> Result<()>,
+) -> Result<()> {
+    let pending_replace_only = SCHEDULE.with_borrow(|schedule| {
+        schedule
+            .entries
+            .get(&options.id)
+            .map(|(pending, _)| pending.replace_only)
+    });
+    // Stays replace-only only if the pending one was too, since one that wasn't would have shown.
+    if let Some(pending_replace_only) = pending_replace_only {
+        options.replace_only &= pending_replace_only;
     }
+    show(&options)?;
+    if pending_replace_only.is_some() {
+        remove(&options.id);
+    }
+    Ok(())
 }
 
 /// On the OS thread: removes `id`'s pending showing.
@@ -154,7 +170,7 @@ fn update_alarm() {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::Notification;
+    use crate::{Error, Notification};
 
     #[test]
     fn remove_drops_a_scheduled_notification() {
@@ -170,5 +186,57 @@ mod tests {
 
         remove("scheduled-test");
         assert!(!is_scheduled());
+    }
+
+    #[test]
+    fn failed_show_keeps_the_pending_showing() {
+        let notification = Notification::new().set_id("keep-test").set_title("t");
+        let pending = notification
+            .clone()
+            .set_scheduled_time(SystemTime::now() + Duration::from_secs(600));
+        add(pending.options);
+        let is_scheduled =
+            || SCHEDULE.with_borrow(|schedule| schedule.entries.contains_key("keep-test"));
+
+        let options = notification.options;
+        assert!(show_now(options.clone(), |_| Err(Error::PermissionDenied)).is_err());
+        assert!(is_scheduled());
+
+        assert!(show_now(options, |_| Ok(())).is_ok());
+        assert!(!is_scheduled());
+    }
+
+    #[test]
+    fn show_now_is_replace_only_only_if_the_pending_one_was() {
+        let notification = |replace_only| {
+            Notification::new()
+                .set_id("replace-only-test")
+                .set_title("t")
+                .set_replace_only(replace_only)
+        };
+        let add_pending = |replace_only| {
+            let pending = notification(replace_only)
+                .set_scheduled_time(SystemTime::now() + Duration::from_secs(600));
+            add(pending.options);
+        };
+        let shown_replace_only = || {
+            let mut shown = None;
+            show_now(notification(true).options, |options| {
+                shown = Some(options.replace_only);
+                Ok(())
+            })
+            .unwrap();
+            shown
+        };
+
+        add_pending(false);
+        assert_eq!(shown_replace_only(), Some(false));
+        add_pending(true);
+        assert_eq!(shown_replace_only(), Some(true));
+        let is_pending =
+            || SCHEDULE.with_borrow(|schedule| schedule.entries.contains_key("replace-only-test"));
+        // Nothing is pending now.
+        assert!(!is_pending());
+        assert_eq!(shown_replace_only(), Some(true));
     }
 }

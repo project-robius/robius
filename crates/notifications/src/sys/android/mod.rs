@@ -22,7 +22,7 @@ use crate::{
     dispatch,
     identity::{AppIdentity, Launch},
     lifetime::Pause,
-    notification::{ActionKind, NotificationOptions},
+    notification::{scale_progress, ActionKind, NotificationOptions},
     show::ReplyUpdateOptions,
     Error, LockScreenVisibility, NotificationSettings, PermissionOptions, Progress, Result,
     SemanticAction, SettingsScope, Sound, Urgency,
@@ -133,9 +133,9 @@ pub(crate) fn init_os_thread() {
 }
 
 pub(crate) fn show(options: &NotificationOptions) -> Result<()> {
-    // An image that's missing is the app's to hear about.
+    // An image that can't be read is the app's to hear about.
     if let Some(image) = &options.image {
-        std::fs::metadata(image)?;
+        crate::check_readable_file(image)?;
         image.to_str().ok_or(Error::InvalidNotification)?;
     }
     with_java(ContextKind::Application, |env, context, class| {
@@ -567,9 +567,10 @@ fn prepare_post<'local>(
     let (progress_current, progress_total) = match options.progress {
         None => (0, -1),
         Some(Progress::Indeterminate) => (0, 0),
+        // Java takes ints, so a `total` past `jint::MAX` is scaled down with its ratio kept.
         Some(Progress::Determinate { current, total }) => {
-            let total = total.min(jint::MAX as u32);
-            (current.min(total) as jint, total as jint)
+            let (current, total) = scale_progress(current, total, jint::MAX as u32);
+            (current as jint, total as jint)
         }
     };
     let timeout = options.timeout.map_or(-1, |timeout| {

@@ -146,8 +146,8 @@ pub(super) fn parse_interaction(
     let kind = if action_id.is_empty() {
         InteractionKind::Activated
     } else {
-        // A quick reply's input has its action's id.
-        match input(&action_id) {
+        // A quick reply's input has its action's id, as the toast's XML could hold it.
+        match input(&toast_xml::get_input_id(&action_id)) {
             Some(text) => InteractionKind::Reply { action_id, text },
             None => InteractionKind::Action { id: action_id },
         }

@@ -69,5 +69,66 @@ impl<T: Send + 'static> LazyThread<T> {
 
 /// Runs `job`, so a panic inside it can't take down the thread and every later job with it.
 pub(crate) fn run_caught(job: impl FnOnce()) {
-    let _ = catch_unwind(AssertUnwindSafe(job));
+    catch_panic(job);
+}
+
+/// Runs `job` and returns its result, or `None` if it panicked. A panic from dropping that
+/// panic's payload is caught too, and its own payload is leaked, so this can't recurse.
+pub(crate) fn catch_panic<R>(job: impl FnOnce() -> R) -> Option<R> {
+    match catch_unwind(AssertUnwindSafe(job)) {
+        Ok(value) => Some(value),
+        Err(payload) => {
+            if let Err(nested) = catch_unwind(AssertUnwindSafe(move || drop(payload))) {
+                std::mem::forget(nested);
+            }
+            None
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::{panic::panic_any, time::Duration};
+
+    use super::*;
+
+    type Job = Box<dyn FnOnce() + Send>;
+
+    /// A panic payload that panics again when it's dropped.
+    struct PanicsWhenDropped;
+
+    impl Drop for PanicsWhenDropped {
+        fn drop(&mut self) {
+            panic!("dropped a panic payload");
+        }
+    }
+
+    fn run_jobs(jobs: Receiver<Job>) {
+        for job in jobs {
+            run_caught(job);
+        }
+    }
+
+    #[test]
+    fn catch_panic_contains_a_payload_that_panics_when_dropped() {
+        assert_eq!(catch_panic(|| 7), Some(7));
+        assert_eq!(catch_panic(|| panic_any(PanicsWhenDropped)), None::<()>);
+    }
+
+    #[test]
+    fn thread_survives_a_payload_that_panics_when_dropped() {
+        // Its own thread, so the crate's threads that other tests use are left alone.
+        static THREAD: LazyThread<Job> = LazyThread::new("lazy-thread-test", run_jobs);
+
+        THREAD
+            .send(Box::new(|| panic_any(PanicsWhenDropped)))
+            .unwrap();
+        let (done, finished) = mpsc::channel();
+        THREAD
+            .send(Box::new(move || {
+                let _ = done.send(());
+            }))
+            .unwrap();
+        assert_eq!(finished.recv_timeout(Duration::from_secs(10)), Ok(()));
+    }
 }

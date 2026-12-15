@@ -258,11 +258,15 @@ final class InteractionIntents {
     /*
      * A button or quick reply; null when the app has nowhere to receive it. One that shows the
      * app's UI starts an activity, since Android 12+ won't let a receiver bring the app forward.
+     * Each post gets its own PendingIntent through the request code, barring a hash collision, so
+     * an older post's button or reply keeps its metadata. The data URI is the same in every post,
+     * so SystemUI keeps a reply being typed open on the update's matching action.
      */
     static PendingIntent actionIntent(
             Context context, String id, String actionId, boolean isReply,
-            boolean showsUserInterface, String[] keys, String[] values) {
+            boolean showsUserInterface, long postNumber, String[] keys, String[] values) {
         String discriminator = "action:" + actionId;
+        int code = requestCode(id, discriminator + "\u0000" + postNumber);
         int kind = isReply ? KIND_REPLY : KIND_ACTION;
         // RemoteInput fills in the reply, so it needs a mutable PendingIntent (default before 12).
         int mutability = !isReply
@@ -273,14 +277,13 @@ final class InteractionIntents {
             Intent intent = interactionIntent(id, kind, actionId, keys, values, discriminator);
             if (showsUserInterface) {
                 // RemoteInput fills in the last intent, which is the route.
-                return PendingIntent.getActivities(context, requestCode(id, discriminator),
+                return PendingIntent.getActivities(context, code,
                         buildRoutedIntents(context, intent), flags);
             }
             // A manifest receiver, so Android starts the app's process for it if it has to.
             intent.setComponent(new ComponentName(context, receiverClass))
                     .addFlags(Intent.FLAG_RECEIVER_FOREGROUND);
-            return PendingIntent.getBroadcast(
-                    context, requestCode(id, discriminator), intent, flags);
+            return PendingIntent.getBroadcast(context, code, intent, flags);
         }
         if (showsUserInterface) {
             // The launcher activity, which also keeps a reply typed after the process died from
@@ -290,13 +293,12 @@ final class InteractionIntents {
                 return null;
             }
             putFallbackTap(launch, id, kind, actionId, keys, values, discriminator);
-            return PendingIntent.getActivity(
-                    context, requestCode(id, discriminator), launch, flags);
+            return PendingIntent.getActivity(context, code, launch, flags);
         }
         Intent intent = interactionIntent(id, kind, actionId, keys, values, discriminator)
                 .setPackage(context.getPackageName())
                 .addFlags(Intent.FLAG_RECEIVER_FOREGROUND);
-        return PendingIntent.getBroadcast(context, requestCode(id, discriminator), intent, flags);
+        return PendingIntent.getBroadcast(context, code, intent, flags);
     }
 
     /*

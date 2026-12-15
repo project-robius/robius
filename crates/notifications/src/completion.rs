@@ -9,8 +9,11 @@ use std::{
 use crate::{dispatch, lifetime, show, sys, Error, Notification, Result};
 
 /// Live `Completion`s, interactions inside a handler call or deferred to the UI, and on Windows
-/// the activators COM holds.
+/// the activators COM holds. On Apple a released hold counts until its main-queue release has run.
 static PENDING: AtomicUsize = AtomicUsize::new(0);
+/// Held by tests that change the pending count, since there's one per process.
+#[cfg(test)]
+pub(crate) static PENDING_TESTS: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 /// Tells the OS when the app is done with one interaction: drop it once the work is finished.
 /// The OS lets go only after every crate call made before the drop has reached it.

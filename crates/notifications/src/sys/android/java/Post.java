@@ -64,8 +64,9 @@ final class Post {
                 true, channelId, 0, false, true, false);
     }
 
+    /* An untagged notification gets a key of its own, apart from the app id "null". */
     static String key(int id, String tag) {
-        return id + ":" + tag;
+        return tag == null ? Integer.toString(id) : id + ":" + tag;
     }
 
     String key() {
