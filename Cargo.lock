@@ -749,6 +749,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "objc2-io-kit"
+version = "0.3.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "33fafba39597d6dc1fb709123dfa8289d39406734be322956a69f0931c73bb15"
+dependencies = [
+ "libc",
+ "objc2-core-foundation",
+]
+
+[[package]]
 name = "objc2-local-authentication"
 version = "0.3.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1079,6 +1089,25 @@ dependencies = [
  "robius-android-env",
  "robius-common",
  "robius-directories",
+]
+
+[[package]]
+name = "robius-haptics"
+version = "0.3.1"
+dependencies = [
+ "dispatch2",
+ "jni",
+ "objc2",
+ "objc2-app-kit",
+ "objc2-core-foundation",
+ "objc2-foundation",
+ "objc2-io-kit",
+ "objc2-ui-kit",
+ "robius-android-env",
+ "robius-common",
+ "windows 0.56.0",
+ "windows-core 0.56.0",
+ "zbus",
 ]
 
 [[package]]

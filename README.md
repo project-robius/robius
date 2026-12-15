@@ -27,6 +27,9 @@ There's also a [status table](#crate--platform-status-table) that shows what eac
   * On desktop, this is a thin wrapper around [`rfd`].
   * On iOS, we use `UIDocumentPickerViewController` and `PHPickerViewController`.
   * On Android, it uses `ACTION_OPEN_DOCUMENT`/`ACTION_CREATE_DOCUMENT`, the system Photo Picker, or `MediaStore.Downloads` based on the current Android version (that's automatic, you don't have to pick it yourself).
+* [`robius-haptics`](crates/haptics/): plays native haptic feedback, e.g., for a long press, a selection change, or a gesture that crosses its threshold, and vibrates in patterns.
+  * This uses UIKit's feedback generators and Core Haptics (or the system's vibration on older iPhones) on iOS, `View.performHapticFeedback` and the `Vibrator` on Android, `NSHapticFeedbackManager` on macOS (for Force Touch trackpads), `InputHapticsManager` on Windows (for haptic touchpads, mice, and pens), and feedbackd on Linux phones, or hfd-service on Ubuntu Touch.
+  * Its feedback types are named like their counterparts in the platform SDKs (e.g., `LongPress`, `Success`), and each platform plays its native haptic for each one, or else its closest one, a short pattern of vibrations on Linux phones, or nothing where its own apps play nothing.
 * [`robius-location`](crates/location/): gets the device's geolocation from the OS, and handles the permission prompts for you.
   * Differentiates between an OS's cached location and a fresh (just-retrieved) location.
 * [`robius-notifications`](crates/notifications/): shows system notifications and handles user interactions with them: clicks/taps, button presses, quick replies, etc.
@@ -55,6 +58,7 @@ Symbol legend: ✅ fully supported · ⚠️ partial, or has issues · 🚧 unde
 | [`robius-authentication`](crates/authentication/) | ✅ `LAContext` (LocalAuthentication): TouchID + username/password | ✅ `LAContext` (LocalAuthentication): TouchID / FaceID / PIN | ✅ `BiometricPrompt` + screen lock | ✅ `UserConsentVerifier` (WinRT) for Windows Hello, with username/password fallback | ✅ `polkit` prompt via the desktop's auth agent (needs a `.policy` file) |
 | [`robius-directories`](crates/directories/) | ✅ Apple Standard Directories (`~/Library/...`) | ✅ Apple Standard Directories (in app sandbox) | ✅ `Context.getFilesDir()`, `getCacheDir()` etc. via [`robius-android-env`] | ✅ Known Folders API | ✅ XDG Base Directory / User Directory |
 | [`robius-file-picker`](crates/file-picker/) | ✅ `NSOpenPanel`, `NSSavePanel` (via [`rfd`]) | ✅ `UIDocumentPickerViewController`, `PHPickerViewController` | ✅ `ACTION_OPEN_DOCUMENT`, `ACTION_CREATE_DOCUMENT`, system Photo Picker, `MediaStore.Downloads` | ✅ `IFileDialog` (via [`rfd`]) | ✅ XDG portal `FileChooser` (via [`rfd`]) |
+| [`robius-haptics`](crates/haptics/) | ✅ `NSHapticFeedbackManager` (Force Touch trackpads) | ✅ `UIImpactFeedbackGenerator`, `UISelectionFeedbackGenerator`, `UINotificationFeedbackGenerator`, and Core Haptics (`CHHapticEngine`), or the system's vibration before iOS 13 and on older iPhones, for vibrations | ✅ `View.performHapticFeedback`, and `Vibrator` for vibrations and weaker feedback | ✅ `InputHapticsManager` (Windows 11 24H2+, with its 2026 updates) for haptic touchpads, mice, and pens; nothing for touchscreens | ✅ feedbackd (D-Bus) on Linux phones, or hfd-service (D-Bus) on Ubuntu Touch, without vibrations; no haptics API for desktop apps |
 | [`robius-location`](crates/location/) | ✅ `CLLocationManager` (CoreLocation) | ✅ `CLLocationManager` (CoreLocation) | ✅ `LocationManager` | ✅ `Geolocator` (`Windows.Devices.Geolocation`, WinRT) | ✅ XDG Location portal, with a `GeoClue` fallback |
 | [`robius-notifications`](crates/notifications/) | ✅ `UNUserNotificationCenter` (UserNotifications) | ✅ `UNUserNotificationCenter` (UserNotifications) | ✅ `NotificationManager` + notification channels | ✅ WinRT toasts (`ToastNotificationManager`) + a COM activator | ✅ `org.freedesktop.Notifications` (D-Bus) |
 | [`robius-open`](crates/open/) | ✅ `NSWorkspace.openURL` | ✅ `UIApplication.openURL` | ✅ `Intent` (`ACTION_VIEW`) | ✅ `Launcher.LaunchUriAsync` (WinRT) | ✅ `xdg-open` |
@@ -75,6 +79,7 @@ On Android, most crates support API Level 26 and up (Android 8.0), but we're alw
 | `robius-authentication` | 1.77 | 28 for biometrics, 29 for password fallback |
 | `robius-directories` | 1.64 | None |
 | `robius-file-picker` | 1.88 | 26 |
+| `robius-haptics` | 1.77 | None (30 for weaker feedback) |
 | `robius-location` | 1.77 | 26 |
 | `robius-notifications` | 1.77 | 26 |
 | `robius-open` | 1.72 | None |
