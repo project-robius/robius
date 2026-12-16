@@ -664,6 +664,9 @@ unsafe extern "system" fn create_instance(
     )
 }
 
+/// COM may lock the factory while a client holds it, which no known toast caller does, so the
+/// lock is ignored. Counting it would keep a background launch alive while any client holds a
+/// factory proxy.
 unsafe extern "system" fn lock_server(_this: *mut c_void, _lock: BOOL) -> HRESULT {
     S_OK
 }

@@ -7,6 +7,7 @@ use std::{
     fs,
     future::poll_fn,
     io,
+    path::Path,
     pin::Pin,
     sync::{
         atomic::{AtomicBool, Ordering::SeqCst},
@@ -14,7 +15,7 @@ use std::{
     },
     task::{Poll, Waker},
     thread,
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use zbus::{
@@ -22,7 +23,7 @@ use zbus::{
     export::futures_core::Stream,
     fdo::DBusProxy,
     message::{Flags, Sequence},
-    names::{BusName, ErrorName},
+    names::{BusName, ErrorName, OwnedUniqueName, UniqueName},
     zvariant::Value,
     DBusError, Message, Proxy,
 };
@@ -50,6 +51,9 @@ const INTERFACE: &str = "org.freedesktop.Notifications";
 /// D-Bus's own default, so a hung daemon can't hold up the OS thread for good.
 const METHOD_TIMEOUT: Duration = Duration::from_secs(25);
 const EXIT_TIMEOUT: Duration = Duration::from_secs(1);
+/// How long `notify` keeps to the daemon's answer about markup, so a burst of shows or progress
+/// updates asks once.
+const CAPABILITIES_MAX_AGE: Duration = Duration::from_secs(1);
 
 const DEFAULT_ACTION: &str = "default";
 const INLINE_REPLY_ACTION: &str = "inline-reply";
@@ -58,6 +62,9 @@ const BUTTON_PREFIX: &str = "app.";
 const REPLY_BUTTON_PREFIX: &str = "reply.";
 /// `NotificationClosed`'s reason for a notification the user dismissed.
 const DISMISSED_BY_USER: u32 = 2;
+/// KDE Plasma's answer to a `Notify` with the same text as the one it took last, within a second.
+const EXCESS_NOTIFICATION_GENERATION: &str =
+    "org.freedesktop.Notifications.Error.ExcessNotificationGeneration";
 
 const LAUNCHER_ENTRY_PATH: &str = "/com/canonical/unity/launcherentry";
 const LAUNCHER_ENTRY_INTERFACE: &str = "com.canonical.Unity.LauncherEntry";
@@ -68,6 +75,8 @@ thread_local! {
 
 /// Set at exit: nothing shown after that could be clicked.
 static EXITING: AtomicBool = AtomicBool::new(false);
+/// Set once the daemon dropped a notification, which is logged only the first time.
+static DROPPED_ANY: AtomicBool = AtomicBool::new(false);
 /// The connection and the server ids of its open notifications, for `run_exit_steps` to close.
 static OPEN_AT_EXIT: Mutex<Option<(Connection, Vec<u32>)>> = Mutex::new(None);
 
@@ -83,6 +92,8 @@ struct State {
     generation: u64,
     /// Forgotten whenever the daemon or the connection changes.
     capabilities: Option<Capabilities>,
+    /// When the daemon was asked for `capabilities`.
+    capabilities_asked_at: Option<Instant>,
     /// The last count the app set, sent again on a new connection.
     badge: Option<u32>,
     tracked: Tracked,
@@ -106,6 +117,19 @@ impl Capabilities {
         body_markup: true,
         inline_reply: true,
     };
+}
+
+/// What a `Notify` sends. Only the app's own show fails on an image it can't use, so the app
+/// hears about it, while what the crate sends on the app's behalf goes without that image.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Post {
+    /// The app's own show, or a scheduled one that came due, whose image the scheduler has
+    /// already left out if it couldn't be used.
+    Show,
+    /// A progress update.
+    Progress,
+    /// A reply notice, or a show sent again.
+    Notice,
 }
 
 /// The notifications the current connection showed that are still open, and the versions updates
@@ -135,6 +159,10 @@ struct Shown {
     activation_token: Option<String>,
     /// When the daemon answered the `Notify` that showed this version.
     shown_at: Sequence,
+    /// The daemon that answered it, the only one whose signals are about this version.
+    owner: Option<OwnedUniqueName>,
+    /// Whether the daemon gave it a new id, rather than showing it in place of an open one.
+    has_new_id: bool,
     /// When a newer version took its place, after which no signal is about this one.
     replaced_at: Option<Sequence>,
     /// Kept by the newest version while it has older ones, to show it again if one of those turns
@@ -166,7 +194,7 @@ pub(super) fn connect() {
 }
 
 pub(crate) fn show(options: &NotificationOptions) -> Result<()> {
-    with_state(|state| state.notify(options, options.replace_only))
+    with_state(|state| state.notify(options, options.replace_only, Post::Show))
 }
 
 /// A `Notify` that timed out or lost its connection may still have shown.
@@ -176,7 +204,7 @@ pub(crate) fn show_may_have_happened() -> bool {
 
 /// Sent as an update, since a dismissed or expired notification has no bar left to move.
 pub(crate) fn update_progress(options: &NotificationOptions) -> Result<()> {
-    with_state(|state| state.notify(options, true))
+    with_state(|state| state.notify(options, true, Post::Progress))
 }
 
 pub(crate) fn cancel(id: &str) -> Result<()> {
@@ -187,8 +215,14 @@ pub(crate) fn cancel_all() -> Result<()> {
     with_state(|state| {
         let server_ids: Vec<u32> = state.tracked.server_ids.values().copied().collect();
         state.tracked.clear();
+        // Sent without waiting, so a hung daemon can't hold up the OS thread for each one.
         for server_id in server_ids {
-            if let Err(error) = state.close_server_id(server_id) {
+            // Gone once a close found it broken, and a new one couldn't close what it showed.
+            let Some(connection) = &state.connection else {
+                break;
+            };
+            let sent = send_close(connection, server_id);
+            if let Err(error) = state.check(sent) {
                 log_error!("couldn't close notification {server_id}: {error}");
             }
         }
@@ -203,10 +237,9 @@ pub(crate) fn update_after_reply(id: &str, update: ReplyUpdateOptions) -> Result
         } else {
             Ok(())
         };
-        let shown = update
-            .notice
-            .as_ref()
-            .map_or(Ok(()), |notice| state.notify(notice, notice.replace_only));
+        let shown = update.notice.as_ref().map_or(Ok(()), |notice| {
+            state.notify(notice, notice.replace_only, Post::Notice)
+        });
         closed.and(shown)
     })
 }
@@ -256,14 +289,7 @@ pub(crate) fn run_exit_steps() {
         .name("robius-notifications-exit".to_owned())
         .spawn(move || {
             for server_id in server_ids {
-                let sent = Message::method_call(PATH, "CloseNotification")
-                    .and_then(|call| call.destination(DESTINATION))
-                    .and_then(|call| call.interface(INTERFACE))
-                    .and_then(|call| call.with_flags(Flags::NoReplyExpected))
-                    .and_then(|call| call.with_flags(Flags::NoAutoStart))
-                    .and_then(|call| call.build(&server_id))
-                    .and_then(|call| connection.send(&call));
-                if let Err(error) = sent {
+                if let Err(error) = send_close(&connection, server_id) {
                     log_warn!("couldn't close notification {server_id} at exit: {error}");
                     break;
                 }
@@ -372,6 +398,7 @@ impl State {
     /// Asks the daemon what it supports, remembering only an answer.
     fn query_capabilities(&mut self) -> Result<Capabilities> {
         let connection = self.get_or_open_connection()?;
+        let asked_at = Instant::now();
         let names: Vec<String> = self.check(
             connection
                 .call_method(
@@ -390,13 +417,25 @@ impl State {
             inline_reply: has("inline-reply"),
         };
         self.capabilities = Some(capabilities);
+        self.capabilities_asked_at = Some(asked_at);
         Ok(capabilities)
     }
 
     /// Shows `options`, replacing the notification with its id while that one's still open.
     /// A `replace_only` update shows nothing when there's no open one to replace.
-    fn notify(&mut self, options: &NotificationOptions, replace_only: bool) -> Result<()> {
+    fn notify(
+        &mut self,
+        options: &NotificationOptions,
+        replace_only: bool,
+        post: Post,
+    ) -> Result<()> {
         self.may_have_shown = false;
+        // An image the app's own show can't use is the app's to hear about, even when nothing
+        // would show.
+        let image = match options.image.as_deref().map(get_image_path).transpose() {
+            Err(error) if post == Post::Show => return Err(error),
+            image => image,
+        };
         if EXITING.load(SeqCst) {
             return Err(Error::Platform("the app is exiting".to_owned()));
         }
@@ -427,9 +466,12 @@ impl State {
         };
         let escaped = escape_xml(&body);
         // Only text the escaping changes depends on the daemon's current answer, which a config
-        // reload can change.
+        // reload can change, so it's asked again unless it just answered.
+        let is_recent = self
+            .capabilities_asked_at
+            .is_some_and(|asked_at| asked_at.elapsed() < CAPABILITIES_MAX_AGE);
         let capabilities = match self.capabilities {
-            Some(capabilities) if escaped == body => capabilities,
+            Some(capabilities) if escaped == body || is_recent => capabilities,
             _ => self.query_capabilities().unwrap_or(Capabilities::UNKNOWN),
         };
         let body = if capabilities.body_markup {
@@ -456,16 +498,18 @@ impl State {
             }
         }
 
-        // The notification's own image, which has to be readable, else the conversation's or the
-        // sender's avatar, if one can be read.
-        let image = match &options.image {
-            Some(image) => {
-                check_readable_file(image)?;
-                let path = fs::canonicalize(image)?.into_os_string();
-                // D-Bus strings are UTF-8, so a path that isn't can't be sent.
-                Some(path.into_string().map_err(|_| Error::InvalidNotification)?)
-            }
-            None => options
+        // What the crate sends on the app's behalf goes as if it had no image it can't use.
+        let image = image.unwrap_or_else(|error| {
+            log_warn!(
+                "couldn't use the image of notification {}, so leaving it out: {error}",
+                options.id
+            );
+            None
+        });
+        // The notification's own image, else the conversation's or the sender's avatar, if one
+        // can be read.
+        let image = image.or_else(|| {
+            options
                 .conversation
                 .iter()
                 .filter_map(|conversation| conversation.icon.as_ref())
@@ -474,15 +518,8 @@ impl State {
                         .newest_message()
                         .and_then(|message| message.sender.icon.as_ref()),
                 )
-                .find_map(|avatar| {
-                    check_readable_file(avatar).ok()?;
-                    fs::canonicalize(avatar)
-                        .ok()?
-                        .into_os_string()
-                        .into_string()
-                        .ok()
-                }),
-        };
+                .find_map(|avatar| get_image_path(avatar).ok())
+        });
         let desktop_entry = self.get_desktop_entry().cloned();
         let mut hints = HashMap::new();
         // Critical (2) never expires, per the spec, so High stays at 1.
@@ -568,10 +605,32 @@ impl State {
             reply,
             Err(zbus::Error::MethodError(..) | zbus::Error::FDO(_))
         );
+        // KDE Plasma turns down the same text again within a second, and it draws no `value` bar,
+        // so a progress update it turned down loses nothing.
+        let is_excess = matches!(
+            &reply,
+            Err(zbus::Error::MethodError(name, ..))
+                if name.as_str() == EXCESS_NOTIFICATION_GENERATION
+        );
+        if is_excess && post == Post::Progress {
+            return Ok(());
+        }
         let reply = self.check(reply)?;
         let server_id: u32 = self.check(reply.body().deserialize())?;
         // Daemons answer 0 for a notification they dropped, which can't be replaced or closed.
         if server_id == 0 {
+            // Once, as dunst does this for every notification one of the user's rules hides.
+            if !DROPPED_ANY.swap(true, SeqCst) {
+                log_warn!(
+                    "the notification daemon dropped notification {} (only the first is logged)",
+                    options.id
+                );
+            }
+            // A new one never showed, so like a closed one it has no bar left to move. One it was
+            // to replace still shows.
+            if replaces_id.is_none() && options.progress.is_some() {
+                show::remove_closed_progress(&options.id, options.progress_generation);
+            }
             return Ok(());
         }
         let shown_at = reply.recv_position();
@@ -628,6 +687,11 @@ impl State {
             action_answered_at: None,
             activation_token: None,
             shown_at,
+            owner: reply
+                .header()
+                .sender()
+                .map(|sender| sender.to_owned().into()),
+            has_new_id: replaces_id != Some(server_id),
             replaced_at: None,
             options: (replaces_id == Some(server_id)).then(|| Box::new(options.clone())),
         });
@@ -653,7 +717,9 @@ impl State {
             "CloseNotification",
             &server_id,
         ) {
-            // Some daemons answer with an error for a notification that's already gone.
+            // The spec has a daemon answer an error it doesn't name for a notification that's
+            // already gone, and GNOME answers `InvalidArgs` for an id the caller no longer owns,
+            // so any error answer means it's gone.
             Err(zbus::Error::MethodError(..)) => Ok(()),
             result => self.check(result).map(drop),
         }
@@ -691,6 +757,7 @@ impl State {
         let Some(member) = header.member() else {
             return;
         };
+        let sender = header.sender();
         let position = signal.recv_position();
         // Signals come in order, so none about a version replaced before this one can still come.
         self.tracked.remove_replaced_up_to(position);
@@ -711,7 +778,7 @@ impl State {
                 } else {
                     return;
                 };
-                self.act(server_id, position, kind);
+                self.act(server_id, position, sender, kind);
             }
             "NotificationReplied" => {
                 let Ok((server_id, text)) = body.deserialize::<(u32, String)>() else {
@@ -719,12 +786,13 @@ impl State {
                 };
                 let action_id = self
                     .tracked
-                    .find_version(server_id, position)
+                    .find_version(server_id, position, sender)
                     .and_then(|shown| shown.inline_reply_action_id.clone());
                 if let Some(action_id) = action_id {
                     self.act(
                         server_id,
                         position,
+                        sender,
                         InteractionKind::Reply { action_id, text },
                     );
                 }
@@ -734,7 +802,7 @@ impl State {
                 let Ok((server_id, token)) = body.deserialize::<(u32, String)>() else {
                     return;
                 };
-                if let Some(shown) = self.tracked.find_version(server_id, position) {
+                if let Some(shown) = self.tracked.find_version(server_id, position, sender) {
                     shown.activation_token = Some(token);
                 }
             }
@@ -742,14 +810,18 @@ impl State {
                 let Ok((server_id, reason)) = body.deserialize::<(u32, u32)>() else {
                     return;
                 };
-                let Some(closed) = self.tracked.find_version(server_id, position) else {
+                let Some(closed) = self.tracked.find_version(server_id, position, sender) else {
                     return;
                 };
                 // Some daemons close a notification after an action, which isn't a dismissal.
                 // They send that close before answering the call `act` makes.
                 let is_for_action = closed.was_acted_on
                     && closed.action_answered_at.map_or(true, |at| position < at);
-                let is_dismissal = reason == DISMISSED_BY_USER && !is_for_action;
+                // A daemon that closes one before even answering its `Notify` goes by its own
+                // rules, whatever reason it gives.
+                let is_before_answer = position < closed.shown_at;
+                let is_dismissal =
+                    reason == DISMISSED_BY_USER && !is_for_action && !is_before_answer;
                 let dismissed = (is_dismissal && closed.reports_dismissal)
                     .then(|| (closed.id.clone(), closed.metadata.clone()));
                 show::remove_closed_progress(&closed.id, closed.progress_generation);
@@ -766,11 +838,13 @@ impl State {
                     // The newer ones were replaced in turn, so they wait for their own signals.
                     self.tracked.shown.insert(server_id, newer);
                 } else if let Some(mut newest) = newer.pop() {
+                    // Closed before it's sent again, since newer KDE Plasma then takes the same
+                    // text at once. Plasma 6.8 and earlier still turn that down within a second.
                     if let Err(error) = self.close_server_id(server_id) {
                         log_error!("couldn't close notification {server_id}: {error}");
                     }
                     if let Some(options) = newest.options.take().filter(|_| should_show) {
-                        if let Err(error) = self.notify(&options, false) {
+                        if let Err(error) = self.notify(&options, false, Post::Notice) {
                             log_error!("couldn't show notification {} again: {error}", options.id);
                         }
                     }
@@ -795,10 +869,17 @@ impl State {
         }
     }
 
-    /// Delivers what the user did with a notification. Daemons remove a non-resident one after
-    /// an action, so it's forgotten, but a replaced version waits for its own close.
-    fn act(&mut self, server_id: u32, position: Sequence, kind: InteractionKind) {
-        let Some(shown) = self.tracked.find_version(server_id, position) else {
+    /// Delivers what the user did with a notification, then closes a non-resident one as the spec
+    /// has daemons do, since dunst and mako can leave it showing. A replaced version waits for its
+    /// own close.
+    fn act(
+        &mut self,
+        server_id: u32,
+        position: Sequence,
+        sender: Option<&UniqueName<'_>>,
+        kind: InteractionKind,
+    ) {
+        let Some(shown) = self.tracked.find_version(server_id, position, sender) else {
             return;
         };
         shown.was_acted_on = true;
@@ -811,12 +892,24 @@ impl State {
         let is_showing = shown.replaced_at.is_none();
         let is_resident = shown.is_resident;
         let reports_later_dismissal = is_showing && is_resident && shown.reports_dismissal;
-        if is_showing && !is_resident {
+        let should_close = is_showing && !is_resident;
+        if should_close {
             let progress_generation = shown.progress_generation;
             self.tracked.remove_server_id(server_id);
             show::remove_closed_progress(&interaction.notification_id, progress_generation);
         }
         deliver(interaction);
+        if should_close {
+            // Sent without waiting, so a hung daemon can't hold up the OS thread for each click.
+            // It still goes out before anything the handler queues.
+            if let Some(connection) = self.connection.clone() {
+                let sent = send_close(&connection, server_id);
+                if let Err(error) = self.check(sent) {
+                    log_error!("couldn't close notification {server_id}: {error}");
+                }
+            }
+            return;
+        }
         // A resident one can stay, and daemons that close it for this action send that close
         // before answering this call, so a close after the answer is the user's own.
         let connection = match &self.connection {
@@ -837,25 +930,36 @@ impl State {
                 None
             }
         };
-        if let Some(shown) = self.tracked.find_version(server_id, position) {
+        if let Some(shown) = self.tracked.find_version(server_id, position, sender) {
             shown.action_answered_at = answered_at;
         }
     }
 }
 
 impl Tracked {
-    /// Finds the version showing under `server_id` when the daemon sent a signal at `position`.
-    fn find_version(&mut self, server_id: u32, position: Sequence) -> Option<&mut Shown> {
-        self.shown
-            .get_mut(&server_id)?
-            .iter_mut()
-            .rev()
-            .find(|shown| shown.shown_at < position)
-            .filter(|shown| {
-                shown
+    /// Finds the version showing under `server_id` when `sender` sent a signal at `position`.
+    fn find_version(
+        &mut self,
+        server_id: u32,
+        position: Sequence,
+        sender: Option<&UniqueName<'_>>,
+    ) -> Option<&mut Shown> {
+        let versions = self.shown.get_mut(&server_id)?;
+        let index = match versions.iter().rposition(|shown| shown.shown_at < position) {
+            Some(index) => index,
+            // A daemon never reuses an id, so what it sent about a new one before answering with
+            // it is about that notification.
+            None if versions.first().is_some_and(|first| first.has_new_id) => 0,
+            None => return None,
+        };
+        // A restarted daemon may hand out the same ids again, so only the one that answered sends
+        // signals about this version.
+        Some(&mut versions[index]).filter(|shown| {
+            shown.owner.as_deref() == sender
+                && shown
                     .replaced_at
                     .map_or(true, |replaced_at| position < replaced_at)
-            })
+        })
     }
 
     /// Drops the versions replaced at or before `position`, once no signal about them can come.
@@ -990,6 +1094,27 @@ fn submit_if_current(generation: u64, f: impl FnOnce(&mut State) + Send + 'stati
 
 fn deliver(interaction: Interaction) {
     interaction::deliver(interaction, Completion::new(CompletionInner::default()));
+}
+
+/// Sends `CloseNotification` without waiting for an answer, so a hung daemon can't hold up the
+/// caller. It starts no daemon either, since one that isn't running shows nothing of ours.
+fn send_close(connection: &Connection, server_id: u32) -> zbus::Result<()> {
+    let call = Message::method_call(PATH, "CloseNotification")?
+        .destination(DESTINATION)?
+        .interface(INTERFACE)?
+        .with_flags(Flags::NoReplyExpected)?
+        .with_flags(Flags::NoAutoStart)?
+        .build(&server_id)?;
+    connection.send(&call)
+}
+
+/// `image` as the `image-path` hint takes it, or an error if it can't be read or sent.
+/// `schedule::check_image` checks the same, so the two must stay alike.
+fn get_image_path(image: &Path) -> Result<String> {
+    check_readable_file(image)?;
+    let path = fs::canonicalize(image)?.into_os_string();
+    // D-Bus strings are UTF-8, so a path that isn't can't be sent.
+    path.into_string().map_err(|_| Error::InvalidNotification)
 }
 
 /// Maps a zbus error, with `NoService` for no daemon on the bus and none it could start.

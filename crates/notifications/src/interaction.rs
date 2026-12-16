@@ -68,7 +68,8 @@ pub enum InteractionKind {
         /// The [`Conversation`](crate::Conversation)'s id.
         conversation_id: String,
     },
-    /// Android or iOS started the app to finish work it reported with `set_has_pending_work`.
+    /// iOS, or Android with Makepad, started the app to finish work it reported with
+    /// `set_has_pending_work`.
     ResumeWork,
 }
 
@@ -82,7 +83,8 @@ pub enum Delivery {
 }
 
 /// Keeps the UI handler installed; dropping it waits for a call in progress, then removes it,
-/// and on Windows hands new clicks to the next launch until a UI handler is set again.
+/// and on Windows hands new clicks to the next launch until a UI handler is set again, though one
+/// that comes just after the drop can still reach this process.
 #[must_use = "dropping the guard removes the UI handler"]
 pub struct UiHandlerGuard {
     _private: (),

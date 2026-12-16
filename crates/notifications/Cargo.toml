@@ -166,8 +166,9 @@ windows = { workspace = true, features = [
 ] }
 
 
-## What this crate needs in an Android app's manifest. cargo-makepad adds it to any manifest;
-## other hosts add the permissions and the four components by hand (see the README).
+## What this crate needs in an Android app's manifest. cargo-makepad adds it to any manifest,
+## and Makepad fills the four components for an app that depends on `robius-use-makepad`.
+## Other hosts add the permissions by hand, and the crate runs in the README's fallback mode.
 [package.metadata.android-manifest]
 uses-permissions = [
     "android.permission.POST_NOTIFICATIONS",

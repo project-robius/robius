@@ -13,10 +13,10 @@ use std::{
     path::{Path, PathBuf},
     ptr::NonNull,
     sync::{
-        atomic::{AtomicU32, Ordering},
+        atomic::{AtomicBool, AtomicU32, Ordering},
         mpsc, Mutex, OnceLock,
     },
-    time::{Duration, SystemTime},
+    time::{Duration, Instant, SystemTime},
 };
 
 use block2::{DynBlock, RcBlock};
@@ -101,6 +101,17 @@ pub(crate) fn run_exit_steps() {}
 pub(crate) fn init_os_thread() {}
 
 pub(crate) fn show(options: &NotificationOptions) -> Result<()> {
+    // An image the app's own show can't read or copy is the app's to hear about, and one it
+    // can't read fails it even when nothing would show, as on the other platforms.
+    if let Some(image) = &options.image {
+        crate::check_readable_file(image)?;
+    }
+    show_with(options, true)
+}
+
+/// Shows `options`, leaving out an image it can't read or copy unless `is_image_required`. A
+/// split show still fails on an image it can't read, which its plan checks before any step.
+fn show_with(options: &NotificationOptions, is_image_required: bool) -> Result<()> {
     autoreleasepool(|_| {
         let center = get_notification_center()?;
         // Without our delegate installed, a foregrounded app shows nothing.
@@ -118,10 +129,14 @@ pub(crate) fn show(options: &NotificationOptions) -> Result<()> {
                     removed_any = true;
                     Ok(())
                 }
-                Step::Post(post) => {
-                    build_request(center, &post.options, post.is_quiet, Some(post.fingerprint))
-                        .and_then(|request| add_request(center, request))
-                }
+                Step::Post(post) => build_request(
+                    center,
+                    &post.options,
+                    post.is_quiet,
+                    Some(post.fingerprint),
+                    is_image_required,
+                )
+                .and_then(|request| add_request(center, request)),
             });
             if removed_any {
                 wait_until_sent(center);
@@ -132,7 +147,8 @@ pub(crate) fn show(options: &NotificationOptions) -> Result<()> {
             return Ok(());
         }
         let is_showing = listed.iter().any(|listed| listed.is_delivered);
-        let request = build_request(center, options, is_showing && options.alerts_once(), None)?;
+        let is_quiet = is_showing && options.alerts_once();
+        let request = build_request(center, options, is_quiet, None, is_image_required)?;
         // Its message notifications go after UN has taken it, so a failed show leaves them.
         // UN may still add one it never answers, but a duplicate beats losing them.
         add_request(center, request)?;
@@ -152,16 +168,27 @@ fn needs_listing(options: &NotificationOptions) -> bool {
         && (splits_messages() || options.replace_only || options.alerts_once())
 }
 
-/// The request for `options`, with a message notification's `fingerprint` in it.
+/// The request for `options`, with a message notification's `fingerprint` in it. An image it
+/// can't read or copy fails it if `is_image_required`, and is otherwise left out.
 fn build_request(
     center: &UNUserNotificationCenter,
     options: &NotificationOptions,
     is_quiet: bool,
     fingerprint: Option<u64>,
+    is_image_required: bool,
 ) -> Result<BuiltRequest> {
     let content = build_content(center, options, is_quiet, fingerprint);
     let image_copy = match &options.image {
-        Some(image) => attach_image(&content, image)?,
+        Some(image) => match attach_image(&content, image) {
+            Err(error) if !is_image_required => {
+                log_warn!(
+                    "couldn't use the image of notification {}, so leaving it out: {error}",
+                    options.id
+                );
+                None
+            }
+            result => result?,
+        },
         None => None,
     };
     // Conversation notifications get the full communication treatment
@@ -472,19 +499,47 @@ fn map_setting(setting: UNNotificationSetting) -> Option<bool> {
 fn ensure_delegate(center: &UNUserNotificationCenter) {
     // The center only holds its delegate weakly, so this static keeps ours alive forever.
     static DELEGATE: OnceLock<DelegateHolder> = OnceLock::new();
-    DELEGATE.get_or_init(|| {
+    // Another delegate that takes the center over is only reported once.
+    static IS_DISPLACED: AtomicBool = AtomicBool::new(false);
+    let mut is_new = false;
+    let ours = DELEGATE.get_or_init(|| {
         let delegate = DelegateHolder(Delegate::new());
-        let protocol: &ProtocolObject<dyn UNUserNotificationCenterDelegate> =
-            ProtocolObject::from_ref(&*delegate.0);
-        center.setDelegate(Some(protocol));
+        // The center has one delegate, which gets every response and foreground presentation.
+        if center.delegate().is_some() {
+            log_warn!(
+                "replacing another UNUserNotificationCenter delegate, so its responses and \
+                 foreground presentations, push ones included, come to robius-notifications"
+            );
+        }
+        center.setDelegate(Some(delegate.as_protocol()));
+        is_new = true;
         delegate
     });
+    if is_new || IS_DISPLACED.load(Ordering::Relaxed) {
+        return;
+    }
+    // Ours isn't set again, which would only start a tug-of-war with the other one.
+    let is_ours = center
+        .delegate()
+        .is_some_and(|current| std::ptr::eq(&*current, ours.as_protocol()));
+    if !is_ours && !IS_DISPLACED.swap(true, Ordering::Relaxed) {
+        log_warn!(
+            "robius-notifications' UNUserNotificationCenter delegate was replaced, so taps, \
+             buttons and replies no longer reach the app's handlers"
+        );
+    }
 }
 
 // After setup the delegate is only ever poked by ObjC callbacks, never from Rust.
 struct DelegateHolder(Retained<Delegate>);
 unsafe impl Send for DelegateHolder {}
 unsafe impl Sync for DelegateHolder {}
+
+impl DelegateHolder {
+    fn as_protocol(&self) -> &ProtocolObject<dyn UNUserNotificationCenterDelegate> {
+        ProtocolObject::from_ref(&*self.0)
+    }
+}
 
 // A bare binary can carry an embedded Info.plist with a bundle id (Makepad adds one),
 // so only a `.app` path shows the system knows the app.
@@ -527,7 +582,11 @@ unsafe impl Sync for CenterHolder {}
 /// The app's `UIApplication`, or `None` before `UIApplicationMain` made it.
 #[cfg(target_os = "ios")]
 fn get_shared_application() -> Option<Retained<objc2_ui_kit::UIApplication>> {
-    // SAFETY: `sharedApplication` takes nothing and returns the app or nil.
+    // SAFETY: `sharedApplication` takes nothing and only returns the app UIKit made, or nil.
+    // The handle is typed main-thread-only, as the app is, except that Apple documents
+    // `beginBackgroundTaskWithName:expirationHandler:` and `endBackgroundTask:` as safe to call
+    // from a non-main thread. Off the main thread, those two are all a caller may use it for
+    // (not even `mtm()`), which is why the badge and settings callers use it on the main queue.
     unsafe { msg_send![objc2_ui_kit::UIApplication::class(), sharedApplication] }
 }
 
@@ -662,7 +721,7 @@ fn get_metadata(content: &UNNotificationContent) -> Vec<(String, String)> {
 
 // The system MOVES the attached file into its own store (only bundle-internal
 // files get copied), so hand it a throwaway copy and keep the caller's file intact.
-// An image UN won't take is left out, so the notification still shows.
+// An image UN won't attach is left out, so the notification still shows.
 fn attach_image(content: &UNMutableNotificationContent, image: &Path) -> Result<Option<PathBuf>> {
     crate::check_readable_file(image)?;
     // UN infers the type from the extension, so if the image's own isn't one it knows,
@@ -686,7 +745,11 @@ fn attach_image(content: &UNMutableNotificationContent, image: &Path) -> Result<
         name.push_str(extension);
     }
     let copy = std::env::temp_dir().join(name);
-    std::fs::copy(image, &copy)?;
+    if let Err(error) = std::fs::copy(image, &copy) {
+        // A copy that failed partway would otherwise stay behind.
+        let _ = std::fs::remove_file(&copy);
+        return Err(error.into());
+    }
     let attachment = match NSURL::from_file_path(&copy) {
         // An empty identifier makes the system generate one.
         Some(url) => unsafe {
@@ -722,23 +785,45 @@ fn wait_for_answer<A: EncodeArgument, T: Send + 'static>(
     call: impl FnOnce(&DynBlock<dyn Fn(A)>),
     answer: impl Fn(A) -> T + Send + 'static,
 ) -> Option<T> {
+    wait_for_answer_until(None, call, answer)
+}
+
+/// Like [`wait_for_answer`], but also `None` once `deadline` passes.
+fn wait_for_answer_until<A: EncodeArgument, T: Send + 'static>(
+    deadline: Option<Instant>,
+    call: impl FnOnce(&DynBlock<dyn Fn(A)>),
+    answer: impl Fn(A) -> T + Send + 'static,
+) -> Option<T> {
     let (sender, receiver) = mpsc::channel();
     let block = RcBlock::new(move |argument: A| {
+        // After the deadline no one receives it, so the answer is just dropped.
         let _ = sender.send(answer(argument));
     });
     call(&block);
     // Only the OS's copy of the block may keep the channel open.
     drop(block);
-    receiver.recv().ok()
+    match deadline {
+        Some(deadline) => receiver
+            .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+            .ok(),
+        None => receiver.recv().ok(),
+    }
 }
 
 /// Waits until UN has sent the server every call made before this one.
-// UN sends calls in order and answers this query only after sending it.
 fn wait_until_sent(center: &UNUserNotificationCenter) {
-    wait_for_answer(
+    wait_until_sent_by(center, None);
+}
+
+/// Like [`wait_until_sent`], but gives up at `deadline`; false if UN didn't answer in time.
+// UN sends calls in order and answers this query only after sending it.
+fn wait_until_sent_by(center: &UNUserNotificationCenter, deadline: Option<Instant>) -> bool {
+    wait_for_answer_until(
+        deadline,
         |block| center.getNotificationSettingsWithCompletionHandler(block),
         |_: NonNull<UNNotificationSettings>| {},
-    );
+    )
+    .is_some()
 }
 
 /// The ids of a delivered or pending request and of its category.
@@ -768,7 +853,16 @@ impl RequestIds {
 
 /// Waits for the app's delivered notifications, or `None` if UN never answers.
 fn get_delivered_requests(center: &UNUserNotificationCenter) -> Option<Vec<RequestIds>> {
-    wait_for_answer(
+    get_delivered_requests_until(center, None)
+}
+
+/// Like [`get_delivered_requests`], but also `None` once `deadline` passes.
+fn get_delivered_requests_until(
+    center: &UNUserNotificationCenter,
+    deadline: Option<Instant>,
+) -> Option<Vec<RequestIds>> {
+    wait_for_answer_until(
+        deadline,
         |block| center.getDeliveredNotificationsWithCompletionHandler(block),
         |notifications: NonNull<NSArray<UNNotification>>| {
             let notifications = unsafe { notifications.as_ref() };
@@ -782,7 +876,16 @@ fn get_delivered_requests(center: &UNUserNotificationCenter) -> Option<Vec<Reque
 
 /// Waits for the app's scheduled notifications, or `None` if UN never answers.
 fn get_pending_requests(center: &UNUserNotificationCenter) -> Option<Vec<RequestIds>> {
-    wait_for_answer(
+    get_pending_requests_until(center, None)
+}
+
+/// Like [`get_pending_requests`], but also `None` once `deadline` passes.
+fn get_pending_requests_until(
+    center: &UNUserNotificationCenter,
+    deadline: Option<Instant>,
+) -> Option<Vec<RequestIds>> {
+    wait_for_answer_until(
+        deadline,
         |block| center.getPendingNotificationRequestsWithCompletionHandler(block),
         |requests: NonNull<NSArray<UNNotificationRequest>>| {
             let requests = unsafe { requests.as_ref() };
@@ -799,14 +902,23 @@ fn list_notifications_of(
     center: &UNUserNotificationCenter,
     id: &str,
 ) -> Result<Vec<split::Listed>> {
+    list_notifications_of_until(center, id, None).ok_or_else(build_never_answered_error)
+}
+
+/// Like [`list_notifications_of`], but `None` if UN never answers, or not before `deadline`.
+fn list_notifications_of_until(
+    center: &UNUserNotificationCenter,
+    id: &str,
+    deadline: Option<Instant>,
+) -> Option<Vec<split::Listed>> {
     // Pending goes first, so a request that fires in between still shows up in one of them.
-    let pending = get_pending_requests(center).ok_or_else(build_never_answered_error)?;
-    let delivered = get_delivered_requests(center).ok_or_else(build_never_answered_error)?;
+    let pending = get_pending_requests_until(center, deadline)?;
+    let delivered = get_delivered_requests_until(center, deadline)?;
     let requests = pending
         .into_iter()
         .map(|request| (request, false))
         .chain(delivered.into_iter().map(|request| (request, true)));
-    Ok(requests
+    let listed = requests
         .filter(|(request, _)| {
             request.id == id || split::is_message_notification_of(&request.id, id)
         })
@@ -815,7 +927,8 @@ fn list_notifications_of(
             is_delivered,
             fingerprint: request.fingerprint,
         })
-        .collect())
+        .collect();
+    Some(listed)
 }
 
 /// Removes the delivered and pending notifications with these ids.
@@ -891,7 +1004,11 @@ fn delete_donations(_conversation_id: Option<&str>) -> Result<()> {
 
 // There's no status line here, so the notice tells the user how the reply is going.
 pub(crate) fn update_after_reply(id: &str, update: ReplyUpdateOptions) -> Result<()> {
-    let shown = update.notice.as_ref().map_or(Ok(()), show);
+    // The crate shows the notice on the app's behalf, so it goes without an image it can't use.
+    let shown = update
+        .notice
+        .as_ref()
+        .map_or(Ok(()), |notice| show_with(notice, false));
     let is_replaced = update.notice.is_some_and(|notice| notice.id == id);
     let removed = if update.is_sent && !is_replaced {
         autoreleasepool(|_| {
@@ -960,6 +1077,14 @@ pub(crate) fn cancel_wake() {}
 
 #[cfg(test)]
 mod tests {
+    use std::{
+        sync::mpsc,
+        thread,
+        time::{Duration, Instant},
+    };
+
+    use block2::DynBlock;
+
     // A `cargo test` binary isn't a .app bundle, so the guard must say no, since touching
     // UNUserNotificationCenter here would throw an ObjC exception and kill the process.
     #[test]
@@ -988,5 +1113,32 @@ mod tests {
             .set_only_alert_once(true)
             .options;
         assert!(super::needs_listing(&options));
+    }
+
+    // UN may keep a block without ever calling it, so a bounded wait has to end by itself.
+    #[test]
+    fn bounded_wait_ends_at_its_deadline() {
+        let (sender, receiver) = mpsc::channel();
+        // On a thread, so a wait that ignores its deadline fails the test instead of hanging it.
+        thread::spawn(move || {
+            let deadline = Instant::now() + Duration::from_millis(50);
+            let called = super::wait_for_answer_until(
+                Some(deadline),
+                |block: &DynBlock<dyn Fn(i32)>| block.call((1,)),
+                |argument| argument,
+            );
+            let mut kept = None;
+            let uncalled = super::wait_for_answer_until(
+                Some(deadline),
+                |block: &DynBlock<dyn Fn(i32)>| kept = Some(block.copy()),
+                |argument| argument,
+            );
+            let is_past_deadline = Instant::now() >= deadline;
+            // The answer then comes with no one waiting, which mustn't panic.
+            kept.expect("the call keeps the block").call((2,));
+            sender.send((called, uncalled, is_past_deadline))
+        });
+        let result = receiver.recv_timeout(Duration::from_secs(10));
+        assert_eq!(result, Ok((Some(1), None, true)));
     }
 }

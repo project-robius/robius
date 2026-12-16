@@ -276,7 +276,7 @@ pub(crate) fn encode_fingerprint(fingerprint: u64) -> String {
     format!("{fingerprint:016x}")
 }
 
-/// The inverse of [`encode_fingerprint`]; anything else gives `None`.
+/// Reads what [`encode_fingerprint`] wrote; text that isn't 16 hex digits gives `None`.
 pub(crate) fn decode_fingerprint(text: &str) -> Option<u64> {
     if text.len() != 16 || !text.bytes().all(|byte| byte.is_ascii_hexdigit()) {
         return None;
@@ -441,5 +441,150 @@ mod tests {
         assert_eq!(steps, expected);
         let tracked = TRACKED.with_borrow(|all_tracked| all_tracked.get("readable").cloned());
         assert_eq!(tracked, Some(HashSet::from([m1, m2])));
+    }
+
+    /// The options for showing `id`'s messages with `message_ids`, oldest first, as one
+    /// notification each.
+    fn build_options(id: &str, message_ids: &[&str]) -> NotificationOptions {
+        let sender = Person::new("p", "Pat");
+        let mut notification = Notification::new()
+            .set_id(id)
+            .set_conversation(Conversation::new("c", "Chat"))
+            .set_message_layout(MessageLayout::Native);
+        for &message_id in message_ids {
+            let text = format!("Message {message_id}");
+            let message = Message::new(sender.clone(), text, SystemTime::UNIX_EPOCH);
+            notification = notification.add_message(message.set_id(message_id));
+        }
+        notification.options
+    }
+
+    /// Shows `options` on an OS that has `listed`, which the steps change as a backend's would,
+    /// and returns what each step did. Unlike `run_plan`, it adds "quietly" after a quiet post,
+    /// so a bare "post" here alerts.
+    fn run_show(options: &NotificationOptions, listed: &mut Vec<Listed>) -> Vec<String> {
+        let mut steps = Vec::new();
+        let plan = plan_show(options, listed);
+        plan.run(|step| {
+            steps.push(match step {
+                Step::Remove(id) => {
+                    listed.retain(|listed| listed.id != id);
+                    format!("remove {id}")
+                }
+                Step::Post(post) => {
+                    let id = &post.options.id;
+                    listed.retain(|listed| listed.id != *id);
+                    listed.push(Listed {
+                        id: id.clone(),
+                        is_delivered: true,
+                        fingerprint: Some(post.fingerprint),
+                    });
+                    let quietly = if post.is_quiet { " quietly" } else { "" };
+                    format!("post {id}{quietly}")
+                }
+            });
+            Ok(())
+        })
+        .unwrap();
+        steps
+    }
+
+    #[test]
+    fn fingerprints_round_trip_and_malformed_text_is_rejected() {
+        assert_eq!(encode_fingerprint(0xab), "00000000000000ab");
+        for fingerprint in [0, 1, 0x0123_4567_89ab_cdef, u64::MAX] {
+            let text = encode_fingerprint(fingerprint);
+            assert_eq!(decode_fingerprint(&text), Some(fingerprint), "{text:?}");
+        }
+        // `u64::from_str_radix` would take a leading '+'.
+        let invalid = [
+            "",
+            "123456789abcdef",
+            "0123456789abcdef0",
+            "0123456789abcdeg",
+            "+123456789abcdef",
+        ];
+        for text in invalid {
+            assert_eq!(decode_fingerprint(text), None, "{text:?}");
+        }
+    }
+
+    #[test]
+    fn child_ids_map_back_to_their_parent() {
+        let child = get_message_notification_id("chat", "m1");
+        assert_eq!(get_parent_id(&child), "chat");
+        assert_eq!(get_parent_id("chat"), "chat");
+        assert!(is_message_notification_of(&child, "chat"));
+        // The whole parent id has to match, not just a prefix.
+        assert!(!is_message_notification_of(&child, "cha"));
+        assert!(!is_message_notification_of("chat", "chat"));
+        // In the order they last come instead, a would go before b.
+        let ids = [
+            get_message_notification_id("b", "1"),
+            "a".to_owned(),
+            get_message_notification_id("a", "3"),
+            get_message_notification_id("b", "2"),
+        ];
+        assert_eq!(get_parent_ids(ids), ["b", "a"]);
+    }
+
+    #[test]
+    fn first_show_posts_oldest_first_and_alerts_only_for_the_newest() {
+        let options = build_options("first", &["m1", "m2", "m3"]);
+        let steps = run_show(&options, &mut Vec::new());
+        let [m1, m2, m3] = ["m1", "m2", "m3"].map(|id| get_message_notification_id("first", id));
+        let expected = [
+            format!("post {m1} quietly"),
+            format!("post {m2} quietly"),
+            format!("post {m3}"),
+        ];
+        assert_eq!(steps, expected);
+    }
+
+    #[test]
+    fn identical_repeat_does_nothing() {
+        let options = build_options("repeat", &["m1", "m2"]);
+        let mut listed = Vec::new();
+        run_show(&options, &mut listed);
+        let steps = run_show(&options, &mut listed);
+        assert!(steps.is_empty(), "{steps:?}");
+    }
+
+    #[test]
+    fn dismissed_child_stays_gone_while_a_newer_message_alerts() {
+        let [m1, m3] = ["m1", "m3"].map(|id| get_message_notification_id("dismissed", id));
+        let mut listed = Vec::new();
+        run_show(&build_options("dismissed", &["m1", "m2"]), &mut listed);
+        // The user dismisses m1.
+        listed.retain(|listed| listed.id != m1);
+        let options = build_options("dismissed", &["m1", "m2", "m3"]);
+        let steps = run_show(&options, &mut listed);
+        assert_eq!(steps, [format!("post {m3}")]);
+    }
+
+    #[test]
+    fn stale_children_and_the_parent_are_removed_and_nothing_else() {
+        let [m1, m3] = ["m1", "m3"].map(|id| get_message_notification_id("stale", id));
+        let mut listed = Vec::new();
+        run_show(&build_options("stale", &["m1", "m2", "m3"]), &mut listed);
+        // The parent shown combined, and a child of a parent whose id starts the same.
+        let other_ids = [
+            "stale".to_owned(),
+            get_message_notification_id("stale-other", "m1"),
+        ];
+        listed.extend(other_ids.map(|id| Listed {
+            id,
+            is_delivered: true,
+            fingerprint: None,
+        }));
+        let mut steps = run_show(&build_options("stale", &["m2"]), &mut listed);
+        // Removals come in the order the OS listed them, so compare them sorted.
+        steps.sort();
+        let expected = [
+            "remove stale".to_owned(),
+            format!("remove {m1}"),
+            format!("remove {m3}"),
+        ];
+        assert_eq!(steps, expected);
     }
 }

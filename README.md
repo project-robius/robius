@@ -72,6 +72,8 @@ Symbol legend: ✅ fully supported · ⚠️ partial, or has issues · 🚧 unde
 
 Each crate has its own Minimum Supported Rust Version (MSRV), typically 1.77, but we try to keep it as low as possible.
 
+MSRVs are checked with this repo's `Cargo.lock`. Cargo picks the newest dependency versions whatever Rust they need, unless it's 1.84 or newer and set to fall back (`resolver = "3"`, which edition 2024 implies, or `incompatible-rust-versions = "fallback"`). So to build with an older toolchain, set your app's `rust-version` to that toolchain's version, generate the lockfile with a newer Cargo (`CARGO_RESOLVER_INCOMPATIBLE_RUST_VERSIONS=fallback cargo +stable generate-lockfile`), then build with the old one.
+
 On Android, most crates support API Level 26 and up (Android 8.0), but we're always extremely careful to check the API level at runtime and only use features that are available. So you generally don't need to worry about that at all.
 
 | Crate | MSRV | Android API Level |

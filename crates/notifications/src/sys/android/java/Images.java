@@ -42,7 +42,8 @@ final class Images {
             BitmapFactory.Options options = new BitmapFactory.Options();
             options.inSampleSize = sampleSize;
             return BitmapFactory.decodeFile(path, options);
-        } catch (RuntimeException e) {
+        } catch (RuntimeException | OutOfMemoryError e) {
+            // A picture too big for the memory left costs the notification only the picture.
             Log.w(Notifications.TAG, "Couldn't decode a notification image", e);
             return null;
         }

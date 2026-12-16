@@ -5,8 +5,11 @@ use std::sync::{Arc, Mutex};
 #[cfg(target_os = "ios")]
 use std::{
     panic::{catch_unwind, AssertUnwindSafe},
-    sync::Weak,
-    time::Duration,
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Weak,
+    },
+    time::{Duration, Instant},
 };
 
 use block2::{DynBlock, RcBlock};
@@ -35,6 +38,9 @@ const NOTICE_DELAY: Duration = Duration::from_secs(10);
 /// How often work that's still running pushes its notice back.
 #[cfg(target_os = "ios")]
 const NOTICE_PUSH_BACK_INTERVAL: Duration = Duration::from_secs(5);
+/// The most an expiration handler waits on UN, since iOS gives the handler only a second or so.
+#[cfg(target_os = "ios")]
+const EXPIRY_WAIT_BUDGET: Duration = Duration::from_millis(500);
 
 /// What a `Completion` holds here; dropping it releases the hold.
 #[derive(Default)]
@@ -205,7 +211,10 @@ impl CompletionInner {
         };
         let state = Arc::clone(&self.state);
         let on_expiry = RcBlock::new(move || expire(&state));
-        // UIKit allows this from any thread.
+        // UN may call the delegate off the main thread, and Apple documents
+        // `beginBackgroundTaskWithName:expirationHandler:` and `endBackgroundTask:` as safe to
+        // call from a non-main thread. They're all that `app` gets here, since the rest of it is
+        // main-thread-only.
         let id = app.beginBackgroundTaskWithName_expirationHandler(
             Some(ns_string!("robius-notifications")),
             Some(&on_expiry),
@@ -231,6 +240,11 @@ impl CompletionInner {
             };
             // Without the image, since UN takes an image's file away at the first add.
             let content = super::build_content(center, &notice, false, None);
+            // Logged only once, since every notice with an image goes without it.
+            static HAS_WARNED: AtomicBool = AtomicBool::new(false);
+            if notice.image.is_some() && !HAS_WARNED.swap(true, Ordering::Relaxed) {
+                log_warn!("an iOS unfinished notice shows without its image");
+            }
             let id = NSString::from_str(&notice.id);
             let trigger = UNTimeIntervalNotificationTrigger::triggerWithTimeInterval_repeats(
                 NOTICE_DELAY.as_secs_f64(),
@@ -330,6 +344,10 @@ fn expire(state: &Mutex<State>) {
     // Nothing may unwind into the OS, which calls this.
     let _ = catch_unwind(AssertUnwindSafe(|| {
         autoreleasepool(|_| {
+            // One budget for every wait on UN below, so a stalled UN can't hold the handler up.
+            let deadline = Instant::now() + EXPIRY_WAIT_BUDGET;
+            // The hold ends last, even if a step below panics.
+            let _end_hold = EndHoldOnDrop(state);
             let (shown_id, was_notice_set, has_task) = {
                 let mut guard = lock(state);
                 let was_finished = std::mem::replace(&mut guard.is_finished, true);
@@ -353,15 +371,16 @@ fn expire(state: &Mutex<State>) {
             // Like a combined show of its id, the notice replaces that id's message notifications.
             let shown_id = shown_id.filter(|_| super::splits_messages());
             if let (Some(id), Ok(center)) = (shown_id, super::get_notification_center()) {
-                match super::list_notifications_of(center, &id) {
-                    Ok(listed) => {
+                match super::list_notifications_of_until(center, &id, Some(deadline)) {
+                    Some(listed) => {
                         super::remove_message_notifications(center, &id, &listed);
                         // Their tracking lives on the OS thread, so we forget it there.
                         dispatch::submit(move || split::remove_tracked(&id));
                     }
-                    Err(error) => {
+                    None => {
                         log_warn!(
-                            "couldn't list the message notifications the notice replaces: {error}"
+                            "UN didn't list the message notifications the notice replaces in \
+                             time, or at all"
                         );
                     }
                 }
@@ -369,16 +388,31 @@ fn expire(state: &Mutex<State>) {
             // So every notice call reaches UN before iOS suspends us.
             if was_notice_set {
                 if let Ok(center) = super::get_notification_center() {
-                    super::wait_until_sent(center);
+                    if !super::wait_until_sent_by(center, Some(deadline)) {
+                        log_warn!(
+                            "UN didn't answer in time, or at all, so the notice's calls may \
+                             reach it late"
+                        );
+                    }
                 }
             }
             // Not queued on the OS thread, since iOS must have the request before the hold ends.
             if has_task {
                 update_pending_work_request();
             }
-            end_hold(state);
         })
     }));
+}
+
+/// Ends the hold when it drops, so a panic before then can't keep it.
+#[cfg(target_os = "ios")]
+struct EndHoldOnDrop<'a>(&'a Mutex<State>);
+
+#[cfg(target_os = "ios")]
+impl Drop for EndHoldOnDrop<'_> {
+    fn drop(&mut self) {
+        end_hold(self.0);
+    }
 }
 
 /// Asks iOS for another run while the app has pending work, or drops that request.

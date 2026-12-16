@@ -426,7 +426,8 @@ pub(super) fn get_app_folder(packaged: bool, aumid: &HSTRING) -> Option<PathBuf>
     )
 }
 
-/// The AUMID as a folder name, with the characters Windows doesn't allow in one replaced.
+/// The AUMID as a folder name, with the characters Windows doesn't allow in one replaced. Only
+/// an AUMID from a package's manifest could have any, since the app's own id can't.
 fn get_folder_name(aumid: &HSTRING) -> String {
     aumid
         .to_string_lossy()

@@ -5,7 +5,7 @@ use std::{
     hash::BuildHasher,
     sync::{
         atomic::{AtomicUsize, Ordering::Relaxed},
-        Mutex, OnceLock,
+        Arc, Mutex, OnceLock,
     },
     time::{Duration, SystemTime},
 };
@@ -32,6 +32,8 @@ impl Notification {
     }
 
     /// Like `show`, and `on_shown` gets the OS's answer later, on the crate's callback thread.
+    /// On Android that answer covers the crate's checks and queueing: a failure once the queued
+    /// post goes out is only logged.
     pub fn show_then<F>(self, on_shown: F) -> Result<String>
     where
         F: FnOnce(Result<()>) + Send + 'static,
@@ -40,31 +42,45 @@ impl Notification {
     }
 }
 
-/// Moves a showing notification's progress bar without alerting again; dropped if it isn't showing.
+/// Moves a showing notification's progress bar without alerting again; dropped if it isn't showing
+/// or a later showing of its id is scheduled. An update made while an earlier one still waits for
+/// the OS thread merges into it, so only the newest shows, and one still waiting when its id is
+/// shown again or cancelled is dropped.
 ///
-/// Returns `Error::InvalidNotification` for an id without a progress bar, or one cancelled or
-/// closed since, where the crate hears of the close.
+/// Returns `Error::InvalidNotification` for an id without a progress bar, or one cancelled, closed
+/// or whose show failed since, where the crate hears of it.
 pub fn update_progress(id: &str, progress: Progress) -> Result<()> {
     sys::ensure_available()?;
     if !is_valid_notification_id(id) || !progress.is_valid() {
         return Err(Error::InvalidNotification);
     }
-    let mut cache = lock(get_progress_cache());
-    let options = cache
-        .entries
-        .get_mut(id)
-        .ok_or(Error::InvalidNotification)?;
-    options.progress = Some(progress);
-    let options = options.clone();
-    cache.changes += 1;
-    dispatch::queue(move || {
-        if let Err(error) = sys::update_progress(&options) {
-            log_error!(
-                "couldn't update the progress of notification {}: {error}",
-                options.id
-            );
-        }
+    lock(get_progress_cache()).record_update(id, progress, |slot| {
+        dispatch::queue(move || {
+            if let Err(error) = update_now(get_progress_cache(), &slot, sys::update_progress) {
+                log_error!(
+                    "couldn't update the progress of notification {}: {error}",
+                    slot.options.id
+                );
+            }
+        })
     })
+}
+
+/// On the OS thread: moves `slot`'s bar to the newest progress it got, unless the cache moved on
+/// from its showing. `update` is the backend's call, passed in so tests can fake it.
+fn update_now(
+    cache: &Mutex<ProgressCache>,
+    slot: &ProgressSlot,
+    update: impl FnOnce(&NotificationOptions) -> Result<()>,
+) -> Result<()> {
+    let progress = lock(cache).take_update(slot);
+    // These are the options of a later showing that isn't due yet, which mustn't show early.
+    let Some(progress) = progress.filter(|_| !schedule::is_pending(&slot.options.id)) else {
+        return Ok(());
+    };
+    let mut options = slot.options.clone();
+    options.progress = Some(progress);
+    update(&options)
 }
 
 /// Sets the app's badge; 0 clears it. Shown each platform's way, and ignored where launchers
@@ -114,14 +130,19 @@ pub fn cancel_all() -> Result<()> {
     })
 }
 
-/// Removes what the OS keeps about a conversation (Android shortcut and channels, Apple donations).
-/// Call it when the user leaves the conversation, not when they read it.
+/// Removes what the OS keeps about a conversation: its Android shortcut and channels, and with
+/// `apple-communication` the interactions donated with its id as their group identifier. Call it
+/// when the user leaves the conversation, not when they read it.
 pub fn remove_conversation(conversation_id: &str) -> Result<()> {
     sys::ensure_available()?;
     if !is_valid_id(conversation_id) {
         return Err(Error::InvalidNotification);
     }
     let conversation_id = conversation_id.to_owned();
+    // Progress updates made after this land after it, since on Android one that shows the
+    // conversation again publishes its shortcut, which this would remove.
+    let mut cache = lock(get_progress_cache());
+    cache.seal_all();
     dispatch::queue(move || {
         if let Err(error) = sys::remove_conversation(&conversation_id) {
             log_error!("couldn't remove conversation {conversation_id}: {error}");
@@ -129,9 +150,16 @@ pub fn remove_conversation(conversation_id: &str) -> Result<()> {
     })
 }
 
-/// Like `remove_conversation`, for every conversation. Call it at logout.
+/// Like `remove_conversation`, for the whole app, even what it published outside the crate: on
+/// Android every conversation shortcut it published (pinned ones are disabled) and every
+/// per-conversation channel, and with `apple-communication` every interaction it donated. Call it
+/// at logout. When one of several accounts logs out, call `remove_conversation` for each of its
+/// conversations instead.
 pub fn remove_all_conversations() -> Result<()> {
     sys::ensure_available()?;
+    // As in `remove_conversation`.
+    let mut cache = lock(get_progress_cache());
+    cache.seal_all();
     dispatch::queue(|| {
         if let Err(error) = sys::remove_all_conversations() {
             log_error!("couldn't remove every conversation: {error}");
@@ -182,6 +210,13 @@ pub fn update_after_reply(id: &str, update: ReplyUpdate) -> Result<()> {
         is_sent,
     };
     let id = id.to_owned();
+    let mut cache = lock(get_progress_cache());
+    // Progress updates made after this land after it, so they can't merge into one before it.
+    // That goes for the notice's id too, which this may show.
+    cache.seal(&id);
+    if let Some(notice) = &update.notice {
+        cache.seal(&notice.id);
+    }
     dispatch::queue(move || {
         if let Err(error) = sys::update_after_reply(&id, update) {
             log_error!("couldn't update notification {id} after a reply: {error}");
@@ -197,17 +232,13 @@ pub(crate) fn prepare_notice(mut options: NotificationOptions) -> Result<Notific
     prepare(options)
 }
 
-/// A backend saw progress notification `id` close: drops its progress, unless it was shown again.
-#[cfg_attr(target_vendor = "apple", allow(dead_code))]
+/// A backend saw progress notification `id` close, or the scheduler couldn't show it when due:
+/// drops its progress, unless it was shown again.
 pub(crate) fn remove_closed_progress(id: &str, progress_generation: u64) {
     let mut cache = lock(get_progress_cache());
     // Counted even when nothing goes, as what closed may be what a failed show would put back.
     cache.changes += 1;
-    if cache
-        .entries
-        .get(id)
-        .is_some_and(|options| options.progress_generation == progress_generation)
-    {
+    if cache.is_current(id, progress_generation) {
         cache.entries.remove(id);
     }
 }
@@ -254,10 +285,12 @@ fn show(
     // Updated now rather than on the OS thread, so an update made right after this applies to it.
     let mut cache = lock(get_progress_cache());
     let (replaced, changes) = cache.record_show(&mut options);
+    let generation = options.progress_generation;
     dispatch::submit(move || {
         // A failed show didn't happen, so the id's earlier entry comes back if nothing in the
-        // cache changed since.
-        let undo_show = || lock(get_progress_cache()).undo_show(&shown_id, replaced, changes);
+        // cache changed since, and otherwise its own entry goes, as after a close.
+        let undo_show =
+            || lock(get_progress_cache()).undo_show(&shown_id, generation, replaced, changes);
         let result = show_or_schedule(
             options,
             scheduled_in_process,
@@ -289,8 +322,10 @@ fn show_or_schedule(
     undo_show: impl FnOnce(),
 ) -> Result<()> {
     if scheduled_in_process {
-        // No show was tried, so `may_have_happened` would answer for an earlier call.
-        check_available()
+        // Its image fails it now, as it would an immediate show. No show was tried, so
+        // `may_have_happened` would answer for an earlier call.
+        schedule::check_image(&options)
+            .and_then(|()| check_available())
             .map(|()| schedule::add(options))
             .inspect_err(|_| undo_show())
     } else {
@@ -349,7 +384,8 @@ fn sanitize(mut text: String) -> String {
 
 /// The options of every notification shown or scheduled with progress, so `update_progress`
 /// can re-render one with only its bar moved. Shows, updates and cancels queue their job
-/// before unlocking it, so it changes in the same order the OS thread runs them.
+/// before unlocking it, so it changes in the same order the OS thread runs them. An update
+/// whose showing has a job queued already only hands that job its progress.
 fn get_progress_cache() -> &'static Mutex<ProgressCache> {
     static CACHE: OnceLock<Mutex<ProgressCache>> = OnceLock::new();
     CACHE.get_or_init(|| {
@@ -364,13 +400,29 @@ fn get_progress_cache() -> &'static Mutex<ProgressCache> {
 }
 
 struct ProgressCache {
-    /// The key is a notification's id, and the value is its options, with its latest progress.
-    entries: HashMap<String, NotificationOptions>,
+    /// The key is a notification's id, and the value is the showing its updates go to.
+    entries: HashMap<String, Arc<ProgressSlot>>,
     /// The `progress_generation` the latest show with progress got.
     last_generation: u64,
     /// Counts every change and every `undo_show`, so a show that fails can tell whether
     /// anything came after it.
     changes: u64,
+}
+
+/// One showing of a progress notification, shared with the update job queued for it.
+struct ProgressSlot {
+    options: NotificationOptions,
+    /// The newest progress no job has taken yet. Only an update that finds none queues a job.
+    pending: Mutex<Option<Progress>>,
+}
+
+impl ProgressSlot {
+    fn new(options: NotificationOptions) -> Arc<Self> {
+        Arc::new(Self {
+            options,
+            pending: Mutex::new(None),
+        })
+    }
 }
 
 impl ProgressCache {
@@ -379,11 +431,12 @@ impl ProgressCache {
     fn record_show(
         &mut self,
         options: &mut NotificationOptions,
-    ) -> (Option<NotificationOptions>, u64) {
+    ) -> (Option<Arc<ProgressSlot>>, u64) {
         let replaced = if options.progress.is_some() {
             self.last_generation += 1;
             options.progress_generation = self.last_generation;
-            self.entries.insert(options.id.clone(), options.clone())
+            self.entries
+                .insert(options.id.clone(), ProgressSlot::new(options.clone()))
         } else {
             self.entries.remove(&options.id)
         };
@@ -391,16 +444,82 @@ impl ProgressCache {
         (replaced, self.changes)
     }
 
-    /// After a show of `id` failed, puts back the entry it replaced, unless anything came after
-    /// it. The failure counts too, so a later show can't put back this one's entry.
-    fn undo_show(&mut self, id: &str, replaced: Option<NotificationOptions>, changes: u64) {
+    /// After a show of `id` with `generation` failed, puts back the entry it replaced, unless
+    /// anything came after it. Then its own entry goes instead, if it's still there, as after a
+    /// close. The failure counts too, so a later show can't put back this one's entry.
+    fn undo_show(
+        &mut self,
+        id: &str,
+        generation: u64,
+        replaced: Option<Arc<ProgressSlot>>,
+        changes: u64,
+    ) {
         if self.changes == changes {
             match replaced {
                 Some(replaced) => self.entries.insert(id.to_owned(), replaced),
                 None => self.entries.remove(id),
             };
+        } else if self.is_current(id, generation) {
+            self.entries.remove(id);
         }
         self.changes += 1;
+    }
+
+    /// Gives `id`'s showing `progress` next. Only an update that finds no progress waiting
+    /// queues a job, with `queue`, so the ones before that job runs just replace what it shows.
+    fn record_update(
+        &mut self,
+        id: &str,
+        progress: Progress,
+        queue: impl FnOnce(Arc<ProgressSlot>) -> Result<()>,
+    ) -> Result<()> {
+        let slot = self.entries.get(id).ok_or(Error::InvalidNotification)?;
+        self.changes += 1;
+        let mut pending = lock(&slot.pending);
+        // Set only once the job is queued, so a failed queue can't leave updates waiting on it.
+        if pending.is_none() {
+            queue(slot.clone())?;
+        }
+        *pending = Some(progress);
+        Ok(())
+    }
+
+    /// Gives `id`'s showing a new slot if a job is queued for its current one, so later updates
+    /// queue a job of their own.
+    fn seal(&mut self, id: &str) {
+        if let Some(slot) = self.entries.get_mut(id) {
+            if lock(&slot.pending).is_some() {
+                *slot = ProgressSlot::new(slot.options.clone());
+            }
+        }
+    }
+
+    /// Like `seal`, for every showing.
+    fn seal_all(&mut self) {
+        for slot in self.entries.values_mut() {
+            if lock(&slot.pending).is_some() {
+                *slot = ProgressSlot::new(slot.options.clone());
+            }
+        }
+    }
+
+    /// Takes the progress waiting in `slot`, which only shows while the cache still has its
+    /// showing for its id: not after a failed show, a cancel or a newer show. The showing is
+    /// told by its generation, which a slot from `seal` keeps. An update made just before a
+    /// cancel or a newer show is dropped too, so the earlier bar stays a step behind if that
+    /// show waits for its time or fails.
+    fn take_update(&self, slot: &ProgressSlot) -> Option<Progress> {
+        // Taken either way, so a slot that a failed show puts back queues jobs again.
+        let progress = lock(&slot.pending).take();
+        progress.filter(|_| self.is_current(&slot.options.id, slot.options.progress_generation))
+    }
+
+    /// Whether `id`'s entry is from the show that got `generation`. One without progress has 0,
+    /// which no entry has.
+    fn is_current(&self, id: &str, generation: u64) -> bool {
+        self.entries
+            .get(id)
+            .is_some_and(|slot| slot.options.progress_generation == generation)
     }
 }
 
@@ -457,28 +576,39 @@ mod tests {
         options
     }
 
+    /// Each entry's id and the generation of the show it's from, in id order.
+    fn list_entries(cache: &ProgressCache) -> Vec<(String, u64)> {
+        let mut entries: Vec<(String, u64)> = cache
+            .entries
+            .iter()
+            .map(|(id, slot)| (id.clone(), slot.options.progress_generation))
+            .collect();
+        entries.sort();
+        entries
+    }
+
     #[test]
     fn failed_progress_show_puts_back_the_entry_it_replaced() {
         let mut cache = create_cache();
-        let before = cache.entries.clone();
+        let before = list_entries(&cache);
         // An id that had no entry is left with none.
         for id in ["a", "new"] {
             let mut failed = build_options(id, "Failed", PROGRESS);
             let (replaced, changes) = cache.record_show(&mut failed);
-            assert_ne!(cache.entries, before);
-            cache.undo_show(id, replaced, changes);
-            assert_eq!(cache.entries, before);
+            assert_ne!(list_entries(&cache), before);
+            cache.undo_show(id, failed.progress_generation, replaced, changes);
+            assert_eq!(list_entries(&cache), before);
         }
     }
 
     #[test]
     fn failed_show_without_progress_puts_back_the_entry_it_removed() {
         let mut cache = create_cache();
-        let before = cache.entries.clone();
+        let before = list_entries(&cache);
         let (replaced, changes) = cache.record_show(&mut build_options("a", "Failed", None));
         assert!(!cache.entries.contains_key("a"));
-        cache.undo_show("a", replaced, changes);
-        assert_eq!(cache.entries, before);
+        cache.undo_show("a", 0, replaced, changes);
+        assert_eq!(list_entries(&cache), before);
     }
 
     #[test]
@@ -490,31 +620,54 @@ mod tests {
             |cache| {
                 cache.record_show(&mut build_options("a", "Later", None));
             },
-            // An update, cancel or close, even one that leaves the entry as the show did.
-            |cache| cache.changes += 1,
+            // A cancel, as `cancel` makes it.
+            |cache| {
+                cache.entries.remove("a");
+                cache.changes += 1;
+            },
         ];
         for progress in [PROGRESS, None] {
             for later_change in later_changes {
                 let mut cache = create_cache();
-                let (replaced, changes) =
-                    cache.record_show(&mut build_options("a", "Failed", progress));
+                let mut failed = build_options("a", "Failed", progress);
+                let (replaced, changes) = cache.record_show(&mut failed);
                 later_change(&mut cache);
-                let after = cache.entries.clone();
-                cache.undo_show("a", replaced, changes);
-                assert_eq!(cache.entries, after);
+                let after = list_entries(&cache);
+                cache.undo_show("a", failed.progress_generation, replaced, changes);
+                assert_eq!(list_entries(&cache), after);
             }
         }
 
         // A later show that fails too doesn't put back the entry of the failed one before it.
         let mut cache = create_cache();
-        let (first_replaced, first_changes) =
-            cache.record_show(&mut build_options("a", "First", PROGRESS));
+        let mut first = build_options("a", "First", PROGRESS);
+        let (first_replaced, first_changes) = cache.record_show(&mut first);
         let (second_replaced, second_changes) =
             cache.record_show(&mut build_options("a", "Second", None));
-        let after = cache.entries.clone();
-        cache.undo_show("a", first_replaced, first_changes);
-        cache.undo_show("a", second_replaced, second_changes);
-        assert_eq!(cache.entries, after);
+        let after = list_entries(&cache);
+        cache.undo_show(
+            "a",
+            first.progress_generation,
+            first_replaced,
+            first_changes,
+        );
+        cache.undo_show("a", 0, second_replaced, second_changes);
+        assert_eq!(list_entries(&cache), after);
+    }
+
+    #[test]
+    fn failed_show_after_a_later_change_drops_its_own_entry() {
+        for progress in [PROGRESS, None] {
+            let mut cache = create_cache();
+            let mut failed = build_options("a", "Failed", progress);
+            let (replaced, changes) = cache.record_show(&mut failed);
+            // An update, or the close of the showing it replaced, which leaves its entry alone.
+            cache.changes += 1;
+            cache.undo_show("a", failed.progress_generation, replaced, changes);
+            // It counts as closed, so neither its entry nor the one it replaced is left.
+            assert!(!cache.entries.contains_key("a"));
+            assert!(cache.entries.contains_key("other"));
+        }
     }
 
     #[test]
@@ -538,10 +691,11 @@ mod tests {
     #[test]
     fn failed_scheduling_puts_back_the_entry_it_replaced() {
         let mut cache = create_cache();
-        let before = cache.entries.clone();
+        let before = list_entries(&cache);
         let mut options = build_options("a", "Scheduled", PROGRESS);
         options.scheduled_time = Some(SystemTime::now() + Duration::from_secs(600));
         let (replaced, changes) = cache.record_show(&mut options);
+        let generation = options.progress_generation;
         // No show was tried, so whether one may have happened is never asked.
         let result = show_or_schedule(
             options,
@@ -549,9 +703,145 @@ mod tests {
             || Err(Error::PermissionDenied),
             |_| unreachable!(),
             || unreachable!(),
-            || cache.undo_show("a", replaced, changes),
+            || cache.undo_show("a", generation, replaced, changes),
         );
         assert!(matches!(result, Err(Error::PermissionDenied)));
-        assert_eq!(cache.entries, before);
+        assert_eq!(list_entries(&cache), before);
+    }
+
+    #[test]
+    fn scheduling_with_an_unreadable_image_fails_at_once() {
+        let mut options = build_options("unreadable-image-test", "Scheduled", None);
+        options.scheduled_time = Some(SystemTime::now() + Duration::from_secs(600));
+        let image = format!("robius-notifications-missing-{}.png", std::process::id());
+        options.image = Some(std::env::temp_dir().join(image));
+        let mut is_undone = false;
+        // As an immediate show would, before anything else is asked.
+        let result = show_or_schedule(
+            options,
+            true,
+            || unreachable!(),
+            |_| unreachable!(),
+            || unreachable!(),
+            || is_undone = true,
+        );
+        assert!(matches!(result, Err(Error::Io(_))));
+        assert!(is_undone);
+        assert!(!schedule::is_pending("unreadable-image-test"));
+    }
+
+    fn determinate(current: u32) -> Progress {
+        Progress::Determinate { current, total: 10 }
+    }
+
+    /// Updates `id`'s bar in `cache`, returning the slot of the job it queued, if it queued one.
+    fn update(
+        cache: &Mutex<ProgressCache>,
+        id: &str,
+        progress: Progress,
+    ) -> Option<Arc<ProgressSlot>> {
+        let mut queued = None;
+        lock(cache)
+            .record_update(id, progress, |slot| {
+                queued = Some(slot);
+                Ok(())
+            })
+            .unwrap();
+        queued
+    }
+
+    /// Runs the job queued for `slot`, returning the progress it showed, if it showed any.
+    fn run_job(cache: &Mutex<ProgressCache>, slot: &ProgressSlot) -> Option<Progress> {
+        let mut shown = None;
+        update_now(cache, slot, |options| {
+            shown = options.progress;
+            Ok(())
+        })
+        .unwrap();
+        shown
+    }
+
+    #[test]
+    fn updates_before_their_job_runs_merge_into_it() {
+        let cache = Mutex::new(create_cache());
+        let job = update(&cache, "a", determinate(1)).unwrap();
+        // Another notification's updates get a job of their own.
+        let other_job = update(&cache, "other", determinate(9)).unwrap();
+        assert!(update(&cache, "a", determinate(2)).is_none());
+        assert!(update(&cache, "a", determinate(3)).is_none());
+        // One backend call, with the newest progress.
+        assert_eq!(run_job(&cache, &job), Some(determinate(3)));
+        assert_eq!(run_job(&cache, &other_job), Some(determinate(9)));
+
+        // Once it ran, the next update queues a job again.
+        let job = update(&cache, "a", determinate(4)).unwrap();
+        assert_eq!(run_job(&cache, &job), Some(determinate(4)));
+    }
+
+    #[test]
+    fn show_cancel_and_reply_update_seal_the_queued_job() {
+        // A newer show's updates get a job of their own, and the one before shows nothing.
+        let cache = Mutex::new(create_cache());
+        let earlier = update(&cache, "a", determinate(1)).unwrap();
+        lock(&cache).record_show(&mut build_options("a", "Newer", PROGRESS));
+        let newer = update(&cache, "a", determinate(2)).unwrap();
+        assert_eq!(run_job(&cache, &earlier), None);
+        assert_eq!(run_job(&cache, &newer), Some(determinate(2)));
+
+        // After a cancel, as `cancel` makes it, there's nothing to update.
+        let earlier = update(&cache, "a", determinate(3)).unwrap();
+        lock(&cache).entries.remove("a");
+        let result = lock(&cache).record_update("a", determinate(4), |_| unreachable!());
+        assert!(matches!(result, Err(Error::InvalidNotification)));
+        assert_eq!(run_job(&cache, &earlier), None);
+
+        // A reply update keeps the updates before it apart from the ones after it.
+        let earlier = update(&cache, "other", determinate(5)).unwrap();
+        lock(&cache).seal("other");
+        let later = update(&cache, "other", determinate(6)).unwrap();
+        assert_eq!(run_job(&cache, &earlier), Some(determinate(5)));
+        assert_eq!(run_job(&cache, &later), Some(determinate(6)));
+
+        // A conversation's removal does that for every notification.
+        let earlier = update(&cache, "other", determinate(7)).unwrap();
+        lock(&cache).seal_all();
+        let later = update(&cache, "other", determinate(8)).unwrap();
+        assert_eq!(run_job(&cache, &earlier), Some(determinate(7)));
+        assert_eq!(run_job(&cache, &later), Some(determinate(8)));
+    }
+
+    #[test]
+    fn job_for_a_showing_the_cache_moved_on_from_shows_nothing() {
+        // An update queued before its failed show was undone.
+        let cache = Mutex::new(create_cache());
+        let mut failed = build_options("a", "Failed", PROGRESS);
+        let (replaced, changes) = lock(&cache).record_show(&mut failed);
+        let job = update(&cache, "a", determinate(1)).unwrap();
+        lock(&cache).undo_show("a", failed.progress_generation, replaced, changes);
+        assert_eq!(run_job(&cache, &job), None);
+
+        // An update for the showing a failed show replaced, which comes back after the job ran.
+        let cache = Mutex::new(create_cache());
+        let job = update(&cache, "a", determinate(2)).unwrap();
+        let mut failed = build_options("a", "Failed", PROGRESS);
+        let (replaced, changes) = lock(&cache).record_show(&mut failed);
+        assert_eq!(run_job(&cache, &job), None);
+        lock(&cache).undo_show("a", failed.progress_generation, replaced, changes);
+        // Its slot takes updates again.
+        let job = update(&cache, "a", determinate(3)).unwrap();
+        assert_eq!(run_job(&cache, &job), Some(determinate(3)));
+    }
+
+    #[test]
+    fn job_for_a_showing_that_isnt_due_yet_shows_nothing() {
+        let cache = Mutex::new(create_cache());
+        let mut scheduled = build_options("not-due-test", "Scheduled", PROGRESS);
+        lock(&cache).record_show(&mut scheduled);
+        let job = update(&cache, "not-due-test", determinate(1)).unwrap();
+        // Pending on this thread, which stands in for the OS thread.
+        schedule::add_without_alarm(scheduled, SystemTime::now() + Duration::from_secs(600));
+        assert_eq!(run_job(&cache, &job), None);
+        // Its progress went all the same, so the next update queues a job again.
+        assert!(update(&cache, "not-due-test", determinate(2)).is_some());
     }
 }

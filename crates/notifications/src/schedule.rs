@@ -5,10 +5,20 @@
 use std::{
     cell::RefCell,
     collections::HashMap,
+    sync::atomic::{AtomicBool, Ordering::Relaxed},
     time::{Duration, SystemTime},
 };
 
-use crate::{dispatch, notification::NotificationOptions, sys, Result};
+use crate::{
+    dispatch, lazy_thread::catch_panic, notification::NotificationOptions, show, sys, Error, Result,
+};
+
+/// The longest the crate's own timer waits, as it doesn't count time spent suspended: the
+/// scheduler looks at the wall clock again at least this often.
+const MAX_TIMER_DELAY: Duration = Duration::from_secs(60);
+
+/// Set once the backend's alarm couldn't be set, which is logged only the first time.
+static ALARM_FAILED: AtomicBool = AtomicBool::new(false);
 
 thread_local! {
     static SCHEDULE: RefCell<Schedule> = RefCell::new(Schedule::default());
@@ -19,8 +29,11 @@ struct Schedule {
     /// The notifications waiting to be shown.
     /// The key is a notification's id, and the value is its options with its wall-clock deadline.
     entries: HashMap<String, (NotificationOptions, SystemTime)>,
-    /// The deadline the backend's alarm (or the crate's own timer) goes off at.
+    /// The deadline the alarm is set for: the backend's, or else the crate's own timer, which
+    /// looks again at least every `MAX_TIMER_DELAY` until then.
     alarm_at: Option<SystemTime>,
+    /// Goes up whenever `alarm_at` changes, so the crate's own timers for an old one stay quiet.
+    alarm_generation: u64,
 }
 
 impl Schedule {
@@ -33,6 +46,14 @@ impl Schedule {
         options.replace_only &= pending.replace_only;
         true
     }
+
+    /// Moves the alarm, which silences the crate's own timers for where it was.
+    fn set_alarm_at(&mut self, alarm_at: Option<SystemTime>) {
+        if alarm_at != self.alarm_at {
+            self.alarm_at = alarm_at;
+            self.alarm_generation += 1;
+        }
+    }
 }
 
 /// The backend's alarm went off: due notifications are shown through the OS thread.
@@ -41,7 +62,7 @@ pub(crate) fn wake() {
         let now = SystemTime::now();
         let mut due: Vec<(NotificationOptions, SystemTime)> =
             SCHEDULE.with_borrow_mut(|schedule| {
-                schedule.alarm_at = None;
+                schedule.set_alarm_at(None);
                 let due_ids: Vec<String> = schedule
                     .entries
                     .iter()
@@ -55,15 +76,65 @@ pub(crate) fn wake() {
             });
         due.sort_by_key(|(_, deadline)| *deadline);
         for (options, _) in due {
-            if let Err(error) = sys::show(&options) {
-                log_error!(
-                    "couldn't show scheduled notification {}: {error}",
-                    options.id
-                );
-            }
+            show_due(options, sys::show, sys::show_may_have_happened);
         }
         update_alarm();
     });
+}
+
+/// Shows `options` now that it's due, with the backend's `show` and `show_may_have_happened`,
+/// passed in so tests can fake them. A panic in `show` stops only this one, so the rest of what's
+/// due still shows and the alarm is set again.
+fn show_due(
+    mut options: NotificationOptions,
+    show: impl FnOnce(&NotificationOptions) -> Result<()>,
+    may_have_happened: impl FnOnce() -> bool,
+) {
+    // Its image was checked when it was scheduled, so one that went since is left out.
+    if let Err(error) = check_image(&options) {
+        log_warn!(
+            "couldn't use the image of notification {}, so leaving it out: {error}",
+            options.id
+        );
+        options.image = None;
+    }
+    match catch_panic(|| show(&options)) {
+        Some(Ok(())) => {}
+        Some(Err(error)) => {
+            log_error!(
+                "couldn't show scheduled notification {}: {error}",
+                options.id
+            );
+            // It never showed, so like a closed one it has no bar left to move.
+            if options.progress.is_some() && !may_have_happened() {
+                show::remove_closed_progress(&options.id, options.progress_generation);
+            }
+        }
+        // It may have shown, so it keeps its bar.
+        None => log_error!("showing scheduled notification {} panicked", options.id),
+    }
+}
+
+/// Fails as the backend's `show` would on an image it can't use, on Android and Linux, which
+/// schedule in the process: with `Error::Io` if it can't be read, and with
+/// `Error::InvalidNotification` if its path isn't UTF-8, since both pass it on as text.
+pub(crate) fn check_image(options: &NotificationOptions) -> Result<()> {
+    let Some(image) = &options.image else {
+        return Ok(());
+    };
+    crate::check_readable_file(image)?;
+    // Linux daemons get the resolved path.
+    #[cfg(all(target_os = "linux", not(target_env = "ohos")))]
+    let image = &std::fs::canonicalize(image)?;
+    if image.to_str().is_none() {
+        return Err(Error::InvalidNotification);
+    }
+    Ok(())
+}
+
+/// On the OS thread: whether `id` has a pending showing.
+pub(crate) fn is_pending(id: &str) -> bool {
+    SCHEDULE.with_borrow(|schedule| schedule.entries.contains_key(id))
 }
 
 /// On the OS thread: shows `options` at its `scheduled_time`, replacing an earlier one with its id.
@@ -78,6 +149,16 @@ pub(crate) fn add(mut options: NotificationOptions) {
             .insert(options.id.clone(), (options, deadline));
     });
     update_alarm();
+}
+
+/// `add` without setting the alarm, so tests across the crate can make a showing pending.
+#[cfg(test)]
+pub(crate) fn add_without_alarm(options: NotificationOptions, deadline: SystemTime) {
+    SCHEDULE.with_borrow_mut(|schedule| {
+        schedule
+            .entries
+            .insert(options.id.clone(), (options, deadline));
+    });
 }
 
 /// On the OS thread: hands `options` to `show` in place of its in-process pending showing, which
@@ -139,7 +220,9 @@ pub(crate) fn clear() {
 pub(crate) fn stop() {
     let had_alarm = SCHEDULE.with_borrow_mut(|schedule| {
         schedule.entries.clear();
-        schedule.alarm_at.take().is_some()
+        let had_alarm = schedule.alarm_at.is_some();
+        schedule.set_alarm_at(None);
+        had_alarm
     });
     if had_alarm {
         sys::cancel_wake();
@@ -148,6 +231,19 @@ pub(crate) fn stop() {
 
 /// Points the alarm at the earliest deadline, or turns it off when nothing is waiting.
 fn update_alarm() {
+    update_alarm_with(sys::wake_at, sys::cancel_wake, |delay, generation| {
+        // A timer can't be taken back, so one for an alarm that has moved since does nothing.
+        dispatch::submit_after(delay, move || wake_if_current(generation, wake));
+    });
+}
+
+/// `update_alarm` with the backend's alarm calls and the crate's own timer passed in, so tests
+/// can fake them. The timer gets its delay and the alarm's generation.
+fn update_alarm_with(
+    wake_at: impl FnOnce(SystemTime) -> Result<()>,
+    cancel_wake: impl FnOnce(),
+    start_timer: impl FnOnce(Duration, u64),
+) {
     let next = SCHEDULE.with_borrow_mut(|schedule| {
         let earliest = schedule
             .entries
@@ -157,30 +253,119 @@ fn update_alarm() {
         if earliest == schedule.alarm_at {
             return None;
         }
-        schedule.alarm_at = earliest;
-        Some(earliest)
+        schedule.set_alarm_at(earliest);
+        Some((earliest, schedule.alarm_generation))
     });
     match next {
         None => {}
-        Some(None) => sys::cancel_wake(),
-        Some(Some(deadline)) => {
-            if let Err(error) = sys::wake_at(deadline) {
-                log_warn!(
-                    "couldn't set the notification alarm, so the app keeps time itself: {error}"
-                );
+        Some((None, _)) => cancel_wake(),
+        Some((Some(deadline), generation)) => {
+            if let Err(error) = wake_at(deadline) {
+                // Once, as the timer comes back here at least every minute.
+                if !ALARM_FAILED.swap(true, Relaxed) {
+                    log_warn!(
+                        "couldn't set the notification alarm, so the app keeps time itself: {error}"
+                    );
+                }
                 let delay = deadline
                     .duration_since(SystemTime::now())
                     .unwrap_or(Duration::ZERO);
-                dispatch::submit_after(delay, wake);
+                // A timer that goes off early finds nothing due, and sets the alarm again.
+                start_timer(delay.min(MAX_TIMER_DELAY), generation);
             }
         }
+    }
+}
+
+/// On the OS thread: calls `wake` if the alarm is still where it was when it got `generation`.
+/// `wake` is passed in so tests can fake it.
+fn wake_if_current(generation: u64, wake: impl FnOnce()) {
+    if SCHEDULE.with_borrow(|schedule| schedule.alarm_generation == generation) {
+        wake();
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{Error, Notification};
+    use crate::Notification;
+
+    #[test]
+    fn is_pending_while_scheduled() {
+        let options = Notification::new()
+            .set_id("is-pending-test")
+            .set_title("t")
+            .options;
+        assert!(!is_pending("is-pending-test"));
+        add_without_alarm(options, SystemTime::now() + Duration::from_secs(600));
+        assert!(is_pending("is-pending-test"));
+        assert!(!is_pending("other-test"));
+        SCHEDULE.with_borrow_mut(|schedule| schedule.entries.remove("is-pending-test"));
+        assert!(!is_pending("is-pending-test"));
+    }
+
+    #[test]
+    fn timer_for_an_alarm_that_moved_stays_quiet() {
+        let options = Notification::new()
+            .set_id("timer-test")
+            .set_title("t")
+            .options;
+        let now = SystemTime::now();
+        let mut timers = Vec::new();
+        // The backend's alarm can't be set, so each change starts a timer of the crate's own.
+        let mut wait_until = |deadline| {
+            add_without_alarm(options.clone(), deadline);
+            update_alarm_with(
+                |_| Err(Error::Platform("failed".to_owned())),
+                || unreachable!(),
+                |delay, generation| timers.push((delay, generation)),
+            );
+        };
+        wait_until(now + Duration::from_secs(600));
+        wait_until(now + Duration::from_secs(30));
+        assert_eq!(timers.len(), 2);
+        let ((first_delay, first), (second_delay, second)) = (timers[0], timers[1]);
+        // Capped, so the wall clock gets a look within a minute, even after a suspend.
+        assert_eq!(first_delay, MAX_TIMER_DELAY);
+        assert!(second_delay <= Duration::from_secs(30));
+        // Only the timer for where the alarm is now wakes the scheduler.
+        let mut woken = Vec::new();
+        for generation in [first, second] {
+            wake_if_current(generation, || woken.push(generation));
+        }
+        assert_eq!(woken, [second]);
+    }
+
+    #[test]
+    fn due_show_leaves_out_an_image_that_went() {
+        let mut options = Notification::new()
+            .set_id("due-image-test")
+            .set_title("t")
+            .options;
+        let image = format!("robius-notifications-gone-{}.png", std::process::id());
+        options.image = Some(std::env::temp_dir().join(image));
+        let mut shown_image = None;
+        show_due(
+            options,
+            |options| {
+                shown_image = Some(options.image.clone());
+                Ok(())
+            },
+            || unreachable!(),
+        );
+        // It still shows, only without the image.
+        assert_eq!(shown_image, Some(None));
+    }
+
+    #[test]
+    fn due_show_that_panics_stops_only_itself() {
+        let options = Notification::new()
+            .set_id("due-panic-test")
+            .set_title("t")
+            .options;
+        // It returns, so the rest of what's due still shows and the alarm is set again.
+        show_due(options, |_| panic!("a backend panicked"), || unreachable!());
+    }
 
     #[test]
     fn remove_drops_a_scheduled_notification() {
