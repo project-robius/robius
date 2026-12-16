@@ -55,7 +55,8 @@ as many utterances as the user speaks. An "utterance" is just a chunk of words s
 
 Calling `stop()` closes the microphone but still allows the final result to arrive,
 whereas `cancel()` (or just dropping the session) discards anything that's still pending.
-Either way, the session ends with exactly one terminal event: `Stopped` or `Error`.
+A session ends with exactly one terminal event, `Stopped` or `Error`,
+unless you cancel it first, which discards that event too.
 Note that it's possible for an in-progress callback to continue executing after you cancel it.
 This crate also provides `cancel_all()` for things like suspending/quitting the app.
 

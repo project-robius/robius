@@ -47,9 +47,11 @@ impl<'a> AuthSession<'a> {
     /// Start the auth session. Any thread can call this.
     ///
     /// Unless this returns [`Error::MalformedUri`], `on_completion` fires once, with
-    /// either the callback URL or an [`Error`]. On platforms other than iOS, it fires
-    /// with [`Error::Unsupported`] on the calling thread, before this returns that
-    /// error too. The returned handle lets you cancel.
+    /// either the callback URL or an [`Error`]. On iOS, it fires on the main thread.
+    /// If iOS refuses to start the session, it fires before this returns
+    /// [`Error::Unknown`]. On other platforms, it fires with [`Error::Unsupported`]
+    /// on the calling thread, before this returns that error too. The returned handle
+    /// lets you cancel.
     pub fn start<F>(self, on_completion: F) -> Result<AuthSessionHandle>
     where
         F: FnOnce(Result<String>) + Send + 'static,
@@ -73,8 +75,12 @@ pub struct AuthSessionHandle {
 }
 
 impl AuthSessionHandle {
-    /// Cancel the session. The completion callback fires with [`Error::UserCancelled`].
-    /// No-op if the session has already finished. Safe to call from any thread.
+    /// Cancel the session. Safe to call from any thread.
+    ///
+    /// This returns right away, even on the main thread. The cancel runs later on the
+    /// main thread, where `on_completion` then fires with [`Error::UserCancelled`],
+    /// unless it already fired. Only the first call on this handle or its clones does
+    /// anything.
     pub fn cancel(&self) {
         self.inner.cancel();
     }

@@ -86,7 +86,7 @@ fn deliver_location(env: JNIEnv<'_>, shared: &Shared, location: JObject<'_>, fre
 // NOTE: The signature of this function must be kept in sync with
 // `PERMISSION_CALLBACK_SIGNATURE`.
 unsafe extern "C" fn rust_permission_callback<'a>(
-    _env: JNIEnv<'a>,
+    env: JNIEnv<'a>,
     _: JObject<'a>,
     callback_ptr: jlong,
     granted: jboolean,
@@ -95,8 +95,8 @@ unsafe extern "C" fn rust_permission_callback<'a>(
         return;
     }
 
-    // SAFETY: this came from `Arc::into_raw` in `request_authorization`, and the fragment calls this
-    // callback exactly once, so we take back exactly one strong reference here.
+    // SAFETY: this came from `Arc::into_raw` in `launch_permission_request`, and Java calls this
+    // callback at most once per pointer, so we take back that one strong reference here, just once.
     let shared = unsafe { Arc::from_raw(callback_ptr as *const Shared) };
 
     // If the `Manager` is gone, drop the reference we took back without touching the handler.
@@ -105,7 +105,13 @@ unsafe extern "C" fn rust_permission_callback<'a>(
             super::handle_permission_result(&shared, granted != 0);
         }));
     }
-    // `shared` (the strong reference we took back) is dropped here.
+    drop(shared);
+
+    // Clear any exception the handler left pending. Thrown from this call, it would make Java
+    // think the delivery failed, and the pointer could then be freed again.
+    if matches!(env.exception_check(), Ok(true)) {
+        let _ = env.exception_clear();
+    }
 }
 
 static CALLBACK_CLASS: OnceLock<GlobalRef> = OnceLock::new();

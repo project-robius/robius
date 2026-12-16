@@ -82,9 +82,12 @@ pub enum Delivery {
     DeferToUi(Interaction),
 }
 
-/// Keeps the UI handler installed; dropping it waits for a call in progress, then removes it,
-/// and on Windows hands new clicks to the next launch until a UI handler is set again, though one
-/// that comes just after the drop can still reach this process.
+/// Keeps the UI handler installed. Dropping it removes the handler. On Windows, in an app
+/// that called `register_app`, it also hands new clicks to the next launch until a UI handler
+/// is set again, though one that comes just after the drop can still reach this process.
+///
+/// Dropping it anywhere but on the crate's callback thread also waits for a UI handler call in
+/// progress, so don't drop it on a thread that the UI handler may be waiting for.
 #[must_use = "dropping the guard removes the UI handler"]
 pub struct UiHandlerGuard {
     _private: (),

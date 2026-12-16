@@ -142,16 +142,19 @@ impl Context {
     ///
     /// Note that the returned `Result` does not indicate whether
     /// authentication was successful. This function returns `Ok(())`
-    /// to indicate that the authentication request was successfully initiated
-    /// (i.e., the prompt was or will be shown), not that the user successfully
-    /// authenticated. On some platforms (Android, Linux, Windows) the prompt is
-    /// shown asynchronously after this function has already returned.
+    /// to indicate that the authentication request was successfully initiated,
+    /// not that the user successfully authenticated. On every platform, this
+    /// function returns without waiting for the user.
     ///
     /// For that purpose, the given `callback` will be called
     /// with a Result indicating whether authentication succeeded.
     /// If this function returns an error, the callback may never be invoked;
     /// if it returns `Ok(())`, the callback will eventually be invoked
     /// with the result of the authentication attempt.
+    ///
+    /// The `callback` runs on a new thread on Apple platforms, Linux, and Windows,
+    /// and on the main thread on Android, so don't block Android's main thread
+    /// waiting for it. It can call this function again, e.g., to retry.
     ///
     /// On Linux: `message` is unused because polkit looks up the prompt text from the
     /// action definition in the installed `.policy` file (its `<message>`/`<description>`).

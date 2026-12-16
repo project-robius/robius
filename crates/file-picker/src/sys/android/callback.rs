@@ -38,12 +38,13 @@ unsafe extern "C" fn rust_callback<'a>(
         return;
     }
 
-    // SAFETY: This pointer was created by `Box::into_raw` in `show`.
-    // The Java fragment invokes this callback at most once.
+    // SAFETY: This pointer was created by `Box::into_raw` in the parent module,
+    // and Java invokes this callback at most once per pointer.
     let callback = *unsafe { Box::from_raw(callback_ptr) };
 
     // All JNI strings must be read here "up front", while we still hold the JNI env
-    // on the Java callback thread (which is the Android main/UI thread).
+    // on the Java thread that called us: either the main UI thread, or the thread
+    // that `FilePickerFragment` started to save a file.
     let result = match result_code {
         RESULT_OK => {
             if uri.as_raw().is_null() {

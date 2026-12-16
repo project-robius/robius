@@ -13,7 +13,7 @@ This crate supports:
   * Requires the `USE_BIOMETRIC` permission in your app's manifest.
   * Requires API level 28 (Android 9) for biometrics, or API level 29 (Android 10) for the password / device-credential fallback.
 * Windows: Windows Hello (face recognition, fingerprint, PIN),
-plus winrt-based fallback for username/password.
+plus a Win32 credential-UI fallback for username/password.
 * Linux: [`polkit`]-based authentication using the desktop environment's prompt.
   * Requires a polkit `.policy` file, whose action ID you pass to `action_ids()`.
     Without one, `PolicyBuilder::build()` returns `None`. See below for the setup.

@@ -72,7 +72,7 @@ Symbol legend: ✅ fully supported · ⚠️ partial, or has issues · 🚧 unde
 
 Each crate has its own Minimum Supported Rust Version (MSRV), typically 1.77, but we try to keep it as low as possible.
 
-MSRVs are checked with this repo's `Cargo.lock`. Cargo picks the newest dependency versions whatever Rust they need, unless it's 1.84 or newer and set to fall back (`resolver = "3"`, which edition 2024 implies, or `incompatible-rust-versions = "fallback"`). So to build with an older toolchain, set your app's `rust-version` to that toolchain's version, generate the lockfile with a newer Cargo (`CARGO_RESOLVER_INCOMPATIBLE_RUST_VERSIONS=fallback cargo +stable generate-lockfile`), then build with the old one.
+MSRVs are checked with this repo's `Cargo.lock`. Cargo picks the newest dependency versions whatever Rust they need, unless it's 1.84 or newer and set to fall back (`resolver = "3"`, which edition 2024 implies, or `incompatible-rust-versions = "fallback"`). So to build with an older toolchain, set your app's `rust-version` to that toolchain's version, generate the lockfile with a newer Cargo (`CARGO_RESOLVER_INCOMPATIBLE_RUST_VERSIONS=fallback cargo +stable generate-lockfile`), then build with the old one. Some dependency versions need a newer Rust without declaring it, so you may still need `cargo update <dependency> --precise <version>` for those.
 
 On Android, most crates support API Level 26 and up (Android 8.0), but we're always extremely careful to check the API level at runtime and only use features that are available. So you generally don't need to worry about that at all.
 
@@ -95,6 +95,7 @@ On Android, most crates support API Level 26 and up (Android 8.0), but we're alw
 ### Calling from any thread
 Any thread can call the functions in `robius` crates, though a few have rules of their own, such as:
 * `robius-notifications`' `register_app()` comes first, once, before any window (on Apple platforms, before launch finishes), on the thread that will create the windows.
+* `robius-notifications` runs its handlers and callbacks on a thread of its own, one at a time, so none may wait for another. Dropping its `UiHandlerGuard` on any other thread, such as the main thread, waits for a UI handler call in progress, so don't drop it on a thread that handler may be waiting for.
 * On Android and Windows, a `robius-location` `Manager` isn't `Send`, so it stays on the thread that created it.
 * On Linux, if any crate in the app turns on zbus's `tokio` feature, don't call `robius` crates, or wait for their callbacks, from a D-Bus method that zbus's blocking API serves: some calls, e.g., into `robius-haptics` or `robius-location`, can hang there.
 

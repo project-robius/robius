@@ -58,8 +58,8 @@ impl Context {
         // WindowsText borrows from the caller, so copy the strings for the thread.
         let title = message.windows.title.to_owned();
         let description = message.windows.description.to_owned();
-        // The availability check and the prompts all block until the user answers,
-        // so run them off the caller thread and don't freeze the UI.
+        // The availability check blocks, and the prompts block until the user
+        // answers, so run them off the caller thread and don't freeze the UI.
         std::thread::Builder::new()
             .name("robius-authentication".into())
             .spawn(move || {

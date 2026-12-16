@@ -17,9 +17,10 @@ use windows::{
             WaitForMultipleObjects, INFINITE, THREAD_SYNCHRONIZE,
         },
         UI::WindowsAndMessaging::{
-            CallNextHookEx, EnumWindows, GetForegroundWindow, GetWindowThreadProcessId,
-            IsWindowVisible, PostThreadMessageW, RegisterWindowMessageW, SetWindowsHookExW,
-            UnhookWindowsHookEx, HC_ACTION, HHOOK, MSG, PM_REMOVE, WH_GETMESSAGE, WM_NULL,
+            CallNextHookEx, EnumWindows, GetClassNameW, GetForegroundWindow,
+            GetWindowThreadProcessId, IsWindowVisible, PostThreadMessageW, RegisterWindowMessageW,
+            SetWindowsHookExW, UnhookWindowsHookEx, HC_ACTION, HHOOK, MSG, PM_REMOVE,
+            WH_GETMESSAGE, WM_NULL,
         },
     },
 };
@@ -38,25 +39,36 @@ static RUN_MESSAGE: AtomicU32 = AtomicU32::new(0);
 /// the same message, so a hook only runs the jobs listed here.
 static POSTED: Mutex<Vec<usize>> = Mutex::new(Vec::new());
 
-/// Runs `f` on the thread that owns this app's foreground window, or else its frontmost visible
-/// top-level window, passing it that window, and waits for it, however long that thread takes.
-/// If the app has neither, `f` runs right here instead and gets `None`. If this can't post `f` to
-/// that thread, or that thread exits before it runs `f`, `f` also runs right here, but still gets
-/// that window. Wherever `f` runs, that window may be destroyed by then, as it always is if its
-/// thread exited.
+/// Runs `f` right here if the calling thread has a visible top-level window, passing it the
+/// foreground window if that's this thread's, or else this thread's frontmost visible top-level
+/// window. Otherwise, this runs `f` on the thread that owns this app's foreground window, or else
+/// its frontmost visible top-level window, passing it that window, and waits for it, however long
+/// that thread takes. If the app has neither, `f` runs right here instead and gets `None`. If this
+/// can't post `f` to that thread, or that thread exits before it runs `f`, `f` also runs right
+/// here, but still gets that window. If `f` gets another thread's window, that window may be
+/// destroyed by then, as it always is if that thread exited. This never picks a console window,
+/// though Windows can report one as this app's.
 pub fn run_on_ui_thread<R: Send>(f: impl FnOnce(Option<HWND>) -> R + Send) -> R {
-    // The foreground window if it's ours, else our frontmost visible one.
-    let mut window = unsafe { GetForegroundWindow() };
-    if !is_own_window(window) {
-        window = HWND::default();
-        // This goes from the top of the Z order down, and stops at the first window we take.
-        let _ = unsafe { EnumWindows(Some(take_if_own_window), LPARAM(&mut window as *mut HWND as isize)) };
-    }
-    if window.0 == 0 {
+    let current_thread = unsafe { GetCurrentThreadId() };
+    let foreground = unsafe { GetForegroundWindow() };
+    // The foreground window if it's this thread's, else this thread's frontmost visible one, since
+    // another of our threads can have a window in front, like a file dialog. Else the foreground
+    // window if it's ours, else our frontmost visible one.
+    let window = if unsafe { GetWindowThreadProcessId(foreground, None) } == current_thread
+        && !is_console_window(foreground)
+    {
+        foreground
+    } else if let Some(window) = frontmost_window(Some(current_thread)) {
+        window
+    } else if is_own_window(foreground) {
+        foreground
+    } else if let Some(window) = frontmost_window(None) {
+        window
+    } else {
         return f(None);
-    }
+    };
     let thread = unsafe { GetWindowThreadProcessId(window, None) };
-    if thread == unsafe { GetCurrentThreadId() } {
+    if thread == current_thread {
         return f(Some(window));
     }
 
@@ -141,11 +153,30 @@ unsafe extern "system" fn run_posted_job(code: i32, wparam: WPARAM, lparam: LPAR
     CallNextHookEx(HHOOK::default(), code, wparam, lparam)
 }
 
-unsafe extern "system" fn take_if_own_window(window: HWND, found: LPARAM) -> BOOL {
-    if !IsWindowVisible(window).as_bool() || !is_own_window(window) {
+/// Returns our frontmost visible top-level window, or the given thread's, if there is one.
+fn frontmost_window(thread: Option<u32>) -> Option<HWND> {
+    let mut search = Search { thread, window: HWND::default() };
+    // This goes from the top of the Z order down, and stops at the first window we take.
+    let _ = unsafe { EnumWindows(Some(take_if_own_window), LPARAM(&mut search as *mut Search as isize)) };
+    Some(search.window).filter(|window| window.0 != 0)
+}
+
+/// The thread whose window `take_if_own_window` takes, or `None` for any of ours, and the window it took.
+struct Search {
+    thread: Option<u32>,
+    window: HWND,
+}
+
+unsafe extern "system" fn take_if_own_window(window: HWND, search: LPARAM) -> BOOL {
+    let search = &mut *(search.0 as *mut Search);
+    let is_wanted = match search.thread {
+        Some(thread) => GetWindowThreadProcessId(window, None) == thread,
+        None => is_own_window(window),
+    };
+    if !IsWindowVisible(window).as_bool() || !is_wanted || is_console_window(window) {
         return TRUE;
     }
-    *(found.0 as *mut HWND) = window;
+    search.window = window;
     FALSE
 }
 
@@ -154,6 +185,19 @@ fn is_own_window(window: HWND) -> bool {
     window.0 != 0
         && unsafe { GetWindowThreadProcessId(window, Some(&mut process)) } != 0
         && process == unsafe { GetCurrentProcessId() }
+        && !is_console_window(window)
+}
+
+/// A console host owns each console window, but Windows can report one as owned by a process
+/// attached to that console, and by the thread that attached it.
+fn is_console_window(window: HWND) -> bool {
+    let mut class = [0u16; 32];
+    let len = unsafe { GetClassNameW(window, &mut class) };
+    let class = &class[..len.max(0) as usize];
+    // Conhost's own window, and the stand-in window it makes for a terminal like Windows Terminal.
+    ["ConsoleWindowClass", "PseudoConsoleWindow"]
+        .iter()
+        .any(|name| class.iter().copied().eq(name.encode_utf16()))
 }
 
 /// Locks a mutex, even if a thread panicked while it held it.
