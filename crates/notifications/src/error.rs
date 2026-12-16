@@ -10,7 +10,8 @@ pub enum Error {
     /// The notification has no title, no body and no messages.
     Empty,
     /// A field was malformed, e.g. an empty or duplicate id, a NUL in an id, or a U+001F in a
-    /// notification's or message's id.
+    /// notification's or message's id. Action ids are compared as Windows reads them, with C0
+    /// controls, U+FFFE and U+FFFF as spaces and a CRLF as one.
     InvalidNotification,
     /// The app identity was malformed, or `register_app` came twice or too late.
     InvalidAppIdentity,

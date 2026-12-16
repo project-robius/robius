@@ -81,6 +81,10 @@ pub(crate) fn show(options: &NotificationOptions) -> Result<()> {
     worker::with_state(|state| state.show(options))
 }
 
+pub(crate) fn show_may_have_happened() -> bool {
+    false
+}
+
 pub(crate) fn update_progress(options: &NotificationOptions) -> Result<()> {
     worker::with_state(|state| state.update_progress(options))
 }

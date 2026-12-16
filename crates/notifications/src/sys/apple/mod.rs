@@ -119,7 +119,8 @@ pub(crate) fn show(options: &NotificationOptions) -> Result<()> {
                     Ok(())
                 }
                 Step::Post(post) => {
-                    add_request(center, &post.options, post.is_quiet, Some(post.fingerprint))
+                    build_request(center, &post.options, post.is_quiet, Some(post.fingerprint))
+                        .and_then(|request| add_request(center, request))
                 }
             });
             if removed_any {
@@ -130,10 +131,12 @@ pub(crate) fn show(options: &NotificationOptions) -> Result<()> {
         if options.replace_only && listed.is_empty() {
             return Ok(());
         }
+        let is_showing = listed.iter().any(|listed| listed.is_delivered);
+        // Built before anything is removed, so a show that fails there leaves everything in place.
+        let request = build_request(center, options, is_showing && options.alerts_once(), None)?;
         remove_message_notifications(center, &options.id, &listed);
         split::remove_tracked(&options.id);
-        let is_showing = listed.iter().any(|listed| listed.is_delivered);
-        add_request(center, options, is_showing && options.alerts_once(), None)
+        add_request(center, request)
     })
 }
 
@@ -144,13 +147,13 @@ fn needs_listing(options: &NotificationOptions) -> bool {
         && (splits_messages() || options.replace_only || options.alerts_once())
 }
 
-/// Hands UN the request for `options`, with a message notification's `fingerprint` in it.
-fn add_request(
+/// The request for `options`, with a message notification's `fingerprint` in it.
+fn build_request(
     center: &UNUserNotificationCenter,
     options: &NotificationOptions,
     is_quiet: bool,
     fingerprint: Option<u64>,
-) -> Result<()> {
+) -> Result<BuiltRequest> {
     let content = build_content(center, options, is_quiet, fingerprint);
     let image_copy = match &options.image {
         Some(image) => attach_image(&content, image)?,
@@ -179,13 +182,27 @@ fn add_request(
         &content,
         trigger.as_deref(),
     );
+    Ok(BuiltRequest {
+        request,
+        image_copy,
+    })
+}
+
+/// A request ready for UN, and the image copy UN takes away once it accepts the request.
+struct BuiltRequest {
+    request: Retained<UNNotificationRequest>,
+    image_copy: Option<PathBuf>,
+}
+
+/// Hands UN a request from [`build_request`].
+fn add_request(center: &UNUserNotificationCenter, built: BuiltRequest) -> Result<()> {
     let result = wait_for_answer(
-        |block| center.addNotificationRequest_withCompletionHandler(&request, Some(block)),
+        |block| center.addNotificationRequest_withCompletionHandler(&built.request, Some(block)),
         |error| check_error(error, "adding the notification"),
     )
     .unwrap_or_else(|| Err(build_never_answered_error()));
     // UN only takes the copy away when it accepts the request.
-    if let (Err(_), Some(copy)) = (&result, image_copy) {
+    if let (Err(_), Some(copy)) = (&result, built.image_copy) {
         let _ = std::fs::remove_file(copy);
     }
     result
@@ -207,6 +224,10 @@ fn enrich_content(
     _options: &NotificationOptions,
 ) -> Retained<UNNotificationContent> {
     Retained::into_super(content)
+}
+
+pub(crate) fn show_may_have_happened() -> bool {
+    false
 }
 
 // Nothing to update: these platforms don't render notification progress,
@@ -887,9 +908,10 @@ pub(crate) fn update_after_reply(id: &str, update: ReplyUpdateOptions) -> Result
     shown.and(removed)
 }
 
+// Completions update the request from other threads too, so the update reads the flag itself.
 #[cfg(target_os = "ios")]
-pub(crate) fn set_has_pending_work(has_pending_work: bool) -> Result<()> {
-    autoreleasepool(|_| pending_work::set_has_pending_work(has_pending_work))
+pub(crate) fn set_has_pending_work(_has_pending_work: bool) -> Result<()> {
+    autoreleasepool(|_| pending_work::update_request())
 }
 
 // A background launch's idle check is all that pending work changes here.

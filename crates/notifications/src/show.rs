@@ -56,6 +56,7 @@ pub fn update_progress(id: &str, progress: Progress) -> Result<()> {
         .ok_or(Error::InvalidNotification)?;
     options.progress = Some(progress);
     let options = options.clone();
+    cache.changes += 1;
     dispatch::queue(move || {
         if let Err(error) = sys::update_progress(&options) {
             log_error!(
@@ -85,6 +86,7 @@ pub fn cancel(id: &str) -> Result<()> {
     }
     let mut cache = lock(get_progress_cache());
     cache.entries.remove(id);
+    cache.changes += 1;
     let id = id.to_owned();
     dispatch::queue(move || {
         schedule::remove(&id);
@@ -101,6 +103,7 @@ pub fn cancel_all() -> Result<()> {
     sys::ensure_available()?;
     let mut cache = lock(get_progress_cache());
     cache.entries.clear();
+    cache.changes += 1;
     dispatch::queue(|| {
         schedule::clear();
         #[cfg(any(target_vendor = "apple", target_os = "windows"))]
@@ -198,6 +201,8 @@ pub(crate) fn prepare_notice(mut options: NotificationOptions) -> Result<Notific
 #[cfg_attr(target_vendor = "apple", allow(dead_code))]
 pub(crate) fn remove_closed_progress(id: &str, progress_generation: u64) {
     let mut cache = lock(get_progress_cache());
+    // Counted even when nothing goes, as what closed may be what a failed show would put back.
+    cache.changes += 1;
     if cache
         .entries
         .get(id)
@@ -248,18 +253,18 @@ fn show(
         options.scheduled_time.is_some() && matches!(sys::SCHEDULING, Scheduling::InProcess);
     // Updated now rather than on the OS thread, so an update made right after this applies to it.
     let mut cache = lock(get_progress_cache());
-    if options.progress.is_some() {
-        cache.last_generation += 1;
-        options.progress_generation = cache.last_generation;
-        cache.entries.insert(id.clone(), options.clone());
-    } else {
-        cache.entries.remove(&id);
-    }
+    let (replaced, changes) = cache.record_show(&mut options);
     dispatch::submit(move || {
         let result = if scheduled_in_process {
             sys::check_available().map(|()| schedule::add(options))
         } else {
-            schedule::show_now(options, sys::show)
+            // A failed show didn't happen, so the id's earlier entry comes back if nothing in the
+            // cache changed since. One the OS may have taken anyway keeps this show's entry.
+            schedule::show_now(options, sys::show).inspect_err(|_| {
+                if !sys::show_may_have_happened() {
+                    lock(get_progress_cache()).undo_show(&shown_id, replaced, changes);
+                }
+            })
         };
         match on_shown {
             Some(on_shown) => on_shown.send(result),
@@ -328,6 +333,7 @@ fn get_progress_cache() -> &'static Mutex<ProgressCache> {
             // Android intents can still name a dead run's generations, so each run starts at a
             // random point, halved so counting up never overflows.
             last_generation: get_run_seed() >> 1,
+            changes: 0,
         })
     })
 }
@@ -337,6 +343,40 @@ struct ProgressCache {
     entries: HashMap<String, NotificationOptions>,
     /// The `progress_generation` the latest show with progress got.
     last_generation: u64,
+    /// Counts every change and every `undo_show`, so a show that fails can tell whether
+    /// anything came after it.
+    changes: u64,
+}
+
+impl ProgressCache {
+    /// Records a show of `options`, giving one with progress the next generation. Returns the
+    /// entry it replaced and the count after it, for `undo_show`.
+    fn record_show(
+        &mut self,
+        options: &mut NotificationOptions,
+    ) -> (Option<NotificationOptions>, u64) {
+        let replaced = if options.progress.is_some() {
+            self.last_generation += 1;
+            options.progress_generation = self.last_generation;
+            self.entries.insert(options.id.clone(), options.clone())
+        } else {
+            self.entries.remove(&options.id)
+        };
+        self.changes += 1;
+        (replaced, self.changes)
+    }
+
+    /// After a show of `id` failed, puts back the entry it replaced, unless anything came after
+    /// it. The failure counts too, so a later show can't put back this one's entry.
+    fn undo_show(&mut self, id: &str, replaced: Option<NotificationOptions>, changes: u64) {
+        if self.changes == changes {
+            match replaced {
+                Some(replaced) => self.entries.insert(id.to_owned(), replaced),
+                None => self.entries.remove(id),
+            };
+        }
+        self.changes += 1;
+    }
 }
 
 #[cfg(test)]
@@ -369,5 +409,86 @@ mod tests {
         let options = prepare(Notification::new().set_id("a").set_title("t").options).unwrap();
         assert_eq!(options.id, "a");
         assert!(!options.has_generated_id);
+    }
+
+    const PROGRESS: Option<Progress> = Some(Progress::Indeterminate);
+
+    /// A cache of the test's own, with progress entries for `a` and `other`.
+    fn create_cache() -> ProgressCache {
+        let mut cache = ProgressCache {
+            entries: HashMap::new(),
+            last_generation: 0,
+            changes: 0,
+        };
+        for id in ["a", "other"] {
+            cache.record_show(&mut build_options(id, "Shown", PROGRESS));
+        }
+        cache
+    }
+
+    fn build_options(id: &str, title: &str, progress: Option<Progress>) -> NotificationOptions {
+        let mut options = Notification::new().set_id(id).set_title(title).options;
+        options.progress = progress;
+        options
+    }
+
+    #[test]
+    fn failed_progress_show_puts_back_the_entry_it_replaced() {
+        let mut cache = create_cache();
+        let before = cache.entries.clone();
+        // An id that had no entry is left with none.
+        for id in ["a", "new"] {
+            let mut failed = build_options(id, "Failed", PROGRESS);
+            let (replaced, changes) = cache.record_show(&mut failed);
+            assert_ne!(cache.entries, before);
+            cache.undo_show(id, replaced, changes);
+            assert_eq!(cache.entries, before);
+        }
+    }
+
+    #[test]
+    fn failed_show_without_progress_puts_back_the_entry_it_removed() {
+        let mut cache = create_cache();
+        let before = cache.entries.clone();
+        let (replaced, changes) = cache.record_show(&mut build_options("a", "Failed", None));
+        assert!(!cache.entries.contains_key("a"));
+        cache.undo_show("a", replaced, changes);
+        assert_eq!(cache.entries, before);
+    }
+
+    #[test]
+    fn failed_show_puts_back_nothing_after_a_later_change() {
+        let later_changes: [fn(&mut ProgressCache); 3] = [
+            |cache| {
+                cache.record_show(&mut build_options("a", "Later", PROGRESS));
+            },
+            |cache| {
+                cache.record_show(&mut build_options("a", "Later", None));
+            },
+            // An update, cancel or close, even one that leaves the entry as the show did.
+            |cache| cache.changes += 1,
+        ];
+        for progress in [PROGRESS, None] {
+            for later_change in later_changes {
+                let mut cache = create_cache();
+                let (replaced, changes) =
+                    cache.record_show(&mut build_options("a", "Failed", progress));
+                later_change(&mut cache);
+                let after = cache.entries.clone();
+                cache.undo_show("a", replaced, changes);
+                assert_eq!(cache.entries, after);
+            }
+        }
+
+        // A later show that fails too doesn't put back the entry of the failed one before it.
+        let mut cache = create_cache();
+        let (first_replaced, first_changes) =
+            cache.record_show(&mut build_options("a", "First", PROGRESS));
+        let (second_replaced, second_changes) =
+            cache.record_show(&mut build_options("a", "Second", None));
+        let after = cache.entries.clone();
+        cache.undo_show("a", first_replaced, first_changes);
+        cache.undo_show("a", second_replaced, second_changes);
+        assert_eq!(cache.entries, after);
     }
 }

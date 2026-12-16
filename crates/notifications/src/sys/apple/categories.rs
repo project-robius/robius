@@ -20,6 +20,9 @@ thread_local! {
     /// Every category the system has for this app, ours included, once they're seeded.
     static CATEGORIES: RefCell<Option<Vec<Retained<UNNotificationCategory>>>> =
         const { RefCell::new(None) };
+    /// Our categories made while the system's couldn't be read, which the next read registers.
+    static UNREGISTERED: RefCell<Vec<Retained<UNNotificationCategory>>> =
+        const { RefCell::new(Vec::new()) };
 }
 
 /// Takes in the system's categories before the crate first registers any.
@@ -34,8 +37,8 @@ pub(super) fn seed(center: &UNUserNotificationCenter) {
     });
 }
 
-/// The category for `actions`, registered first if it's new and UN answers; `None` without
-/// actions.
+/// The category for `actions`, registered first if it's new and UN answers, or at the next read
+/// if it doesn't; `None` without actions.
 pub(super) fn get_category_id(
     center: &UNUserNotificationCenter,
     actions: &[Action],
@@ -70,13 +73,9 @@ pub(super) fn get_category_id(
         if categories.is_none() {
             *categories = get_seed_categories(center);
         }
-        let Some(categories) = categories else {
-            // Writing over a set we couldn't read would erase every category in it.
-            log_warn!("couldn't read the notification categories, so {id} may show no actions");
-            return;
-        };
         let is_registered = categories
             .iter()
+            .flatten()
             .any(|category| category.identifier().to_string() == id);
         if is_registered {
             return;
@@ -112,14 +111,21 @@ pub(super) fn get_category_id(
                 }
             })
             .collect();
-        categories.push(
+        let category =
             UNNotificationCategory::categoryWithIdentifier_actions_intentIdentifiers_options(
                 &NSString::from_str(&id),
                 &NSArray::from_retained_slice(&actions),
                 &NSArray::new(),
                 UNNotificationCategoryOptions::empty(),
-            ),
-        );
+            );
+        let Some(categories) = categories else {
+            // Writing over a set we couldn't read would erase every category in it, so this one
+            // waits for the next read.
+            log_warn!("couldn't read the notification categories, so {id} may show no actions");
+            UNREGISTERED.with_borrow_mut(|unregistered| add_missing(unregistered, [category]));
+            return;
+        };
+        categories.push(category);
         register(center, categories);
     });
     Some(id)
@@ -129,6 +135,7 @@ pub(super) fn get_category_id(
 /// or `None` if UN never answers.
 ///
 /// The crate's ones that stay lose any dismiss action, since that would launch or wake the app.
+/// Ones the crate made while UN didn't answer are added.
 fn get_seed_categories(
     center: &UNUserNotificationCenter,
 ) -> Option<Vec<Retained<UNNotificationCategory>>> {
@@ -176,10 +183,30 @@ fn get_seed_categories(
             categories.push(category);
         }
     }
+    is_changed |= add_missing(&mut categories, UNREGISTERED.take());
     if is_changed {
         register(center, &categories);
     }
     Some(categories)
+}
+
+/// Adds each of `new` whose id isn't in `categories` yet; true if any was.
+fn add_missing(
+    categories: &mut Vec<Retained<UNNotificationCategory>>,
+    new: impl IntoIterator<Item = Retained<UNNotificationCategory>>,
+) -> bool {
+    let mut is_added = false;
+    for category in new {
+        let id = category.identifier().to_string();
+        let is_known = categories
+            .iter()
+            .any(|known| known.identifier().to_string() == id);
+        if !is_known {
+            categories.push(category);
+            is_added = true;
+        }
+    }
+    is_added
 }
 
 struct SystemCategories(Vec<Retained<UNNotificationCategory>>);
@@ -188,4 +215,45 @@ unsafe impl Send for SystemCategories {}
 
 fn register(center: &UNUserNotificationCenter, categories: &[Retained<UNNotificationCategory>]) {
     center.setNotificationCategories(&NSSet::from_retained_slice(categories));
+}
+
+#[cfg(test)]
+mod tests {
+    use objc2::rc::Retained;
+    use objc2_foundation::{NSArray, NSString};
+    use objc2_user_notifications::{UNNotificationCategory, UNNotificationCategoryOptions};
+
+    use super::add_missing;
+
+    fn build_categories(ids: &[&str]) -> Vec<Retained<UNNotificationCategory>> {
+        ids.iter()
+            .map(|id| {
+                UNNotificationCategory::categoryWithIdentifier_actions_intentIdentifiers_options(
+                    &NSString::from_str(id),
+                    &NSArray::new(),
+                    &NSArray::new(),
+                    UNNotificationCategoryOptions::empty(),
+                )
+            })
+            .collect()
+    }
+
+    fn get_ids(categories: &[Retained<UNNotificationCategory>]) -> Vec<String> {
+        categories
+            .iter()
+            .map(|category| category.identifier().to_string())
+            .collect()
+    }
+
+    // Categories are plain objects, so this needs no app bundle and no UN center.
+    #[test]
+    fn missing_categories_are_added_once_by_id() {
+        let mut categories = build_categories(&["app", "a"]);
+        let new = build_categories(&["b", "a", "b"]);
+        assert!(add_missing(&mut categories, new));
+        assert_eq!(get_ids(&categories), ["app", "a", "b"]);
+        assert!(!add_missing(&mut categories, build_categories(&["app"])));
+        assert!(!add_missing(&mut categories, build_categories(&[])));
+        assert_eq!(get_ids(&categories), ["app", "a", "b"]);
+    }
 }

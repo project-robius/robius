@@ -59,7 +59,7 @@ pub(crate) struct Plan {
 
 impl Plan {
     /// Has `run_step` do every step, even after one fails, and returns the first error. A post
-    /// that fails isn't tracked.
+    /// that fails isn't tracked. An image a post can't read fails the plan before any step runs.
     pub(crate) fn run(self, mut run_step: impl FnMut(Step<'_>) -> Result<()>) -> Result<()> {
         let Self {
             parent_id,
@@ -67,6 +67,15 @@ impl Plan {
             removals,
             posts,
         } = self;
+        // Each post has the parent's image, so if it can't be read every post would fail after
+        // the removals had run.
+        let images: HashSet<&Path> = posts
+            .iter()
+            .filter_map(|post| post.options.image.as_deref())
+            .collect();
+        for image in images {
+            crate::check_readable_file(image)?;
+        }
         let mut results: Vec<Result<()>> = removals
             .iter()
             .map(|id| run_step(Step::Remove(id)))
@@ -348,4 +357,89 @@ fn get_fingerprint(child: &NotificationOptions) -> u64 {
             .iter()
             .flat_map(|field| field.bytes().chain(iter::once(0))),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use std::{fs, path::PathBuf, time::SystemTime};
+
+    use super::*;
+    use crate::{Conversation, Error, Message, Notification, Person};
+
+    /// The plan for showing `id`'s two messages with `image` while `id` shows combined, which
+    /// the plan removes first.
+    fn plan_with_image(id: &str, image: PathBuf) -> Plan {
+        let sender = Person::new("p", "Pat");
+        let message = |message_id: &str| {
+            Message::new(sender.clone(), "Hi", SystemTime::UNIX_EPOCH).set_id(message_id)
+        };
+        let options = Notification::new()
+            .set_id(id)
+            .set_conversation(Conversation::new("c", "Chat"))
+            .add_message(message("m1"))
+            .add_message(message("m2"))
+            .set_message_layout(MessageLayout::Native)
+            .set_image(image)
+            .options;
+        let listed = [Listed {
+            id: id.to_owned(),
+            is_delivered: true,
+            fingerprint: None,
+        }];
+        plan_show(&options, &listed)
+    }
+
+    /// Runs `plan` with steps that succeed, returning the steps and what `run` returned.
+    fn run_plan(plan: Plan) -> (Vec<String>, Result<()>) {
+        let mut steps = Vec::new();
+        let result = plan.run(|step| {
+            steps.push(match step {
+                Step::Remove(id) => format!("remove {id}"),
+                Step::Post(post) => format!("post {}", post.options.id),
+            });
+            Ok(())
+        });
+        (steps, result)
+    }
+
+    #[test]
+    fn unreadable_image_runs_no_step() {
+        let folder = format!("robius-notifications-split-missing-{}", std::process::id());
+        let image = std::env::temp_dir().join(folder).join("image.png");
+        let tracked = HashSet::from([get_message_notification_id("unreadable", "gone")]);
+        TRACKED.with_borrow_mut(|all_tracked| {
+            all_tracked.insert("unreadable".to_owned(), tracked.clone());
+        });
+
+        let (steps, result) = run_plan(plan_with_image("unreadable", image));
+        assert!(matches!(result, Err(Error::Io(_))));
+        assert!(steps.is_empty(), "{steps:?}");
+        let still_tracked =
+            TRACKED.with_borrow(|all_tracked| all_tracked.get("unreadable").cloned());
+        assert_eq!(still_tracked, Some(tracked));
+    }
+
+    #[test]
+    fn readable_image_runs_every_step() {
+        let name = format!("robius-notifications-split-image-{}", std::process::id());
+        let folder = std::env::temp_dir().join(name);
+        let _ = fs::remove_dir_all(&folder);
+        fs::create_dir_all(&folder).unwrap();
+        let image = folder.join("image.png");
+        fs::write(&image, b"\x89PNG").unwrap();
+
+        let (steps, result) = run_plan(plan_with_image("readable", image));
+        let _ = fs::remove_dir_all(&folder);
+        assert!(result.is_ok());
+        let m1 = get_message_notification_id("readable", "m1");
+        let m2 = get_message_notification_id("readable", "m2");
+        let expected = [
+            "remove readable".to_owned(),
+            format!("post {m1}"),
+            format!("post {m2}"),
+        ];
+        assert_eq!(steps, expected);
+        let tracked = TRACKED.with_borrow(|all_tracked| all_tracked.get("readable").cloned());
+        assert_eq!(tracked, Some(HashSet::from([m1, m2])));
+    }
 }

@@ -86,6 +86,9 @@ struct State {
     /// The last count the app set, sent again on a new connection.
     badge: Option<u32>,
     tracked: Tracked,
+    /// Whether the last `notify` tried a `Notify` the daemon didn't turn down, so its notification
+    /// may be showing even if the call failed.
+    may_have_shown: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -164,6 +167,11 @@ pub(super) fn connect() {
 
 pub(crate) fn show(options: &NotificationOptions) -> Result<()> {
     with_state(|state| state.notify(options, options.replace_only))
+}
+
+/// A `Notify` that timed out or lost its connection may still have shown.
+pub(crate) fn show_may_have_happened() -> bool {
+    STATE.with_borrow(|state| state.may_have_shown)
 }
 
 /// Sent as an update, since a dismissed or expired notification has no bar left to move.
@@ -388,6 +396,7 @@ impl State {
     /// Shows `options`, replacing the notification with its id while that one's still open.
     /// A `replace_only` update shows nothing when there's no open one to replace.
     fn notify(&mut self, options: &NotificationOptions, replace_only: bool) -> Result<()> {
+        self.may_have_shown = false;
         if EXITING.load(SeqCst) {
             return Err(Error::Platform("the app is exiting".to_owned()));
         }
@@ -452,7 +461,9 @@ impl State {
         let image = match &options.image {
             Some(image) => {
                 check_readable_file(image)?;
-                fs::canonicalize(image)?.into_os_string().into_string().ok()
+                let path = fs::canonicalize(image)?.into_os_string();
+                // D-Bus strings are UTF-8, so a path that isn't can't be sent.
+                Some(path.into_string().map_err(|_| Error::InvalidNotification)?)
             }
             None => options
                 .conversation
@@ -550,6 +561,12 @@ impl State {
             Some(INTERFACE),
             "Notify",
             &arguments,
+        );
+        // Only an error reply means the daemon didn't take it: a call that timed out, lost its
+        // connection or got a reply that doesn't decode may still have shown.
+        self.may_have_shown = !matches!(
+            reply,
+            Err(zbus::Error::MethodError(..) | zbus::Error::FDO(_))
         );
         let reply = self.check(reply)?;
         let server_id: u32 = self.check(reply.body().deserialize())?;

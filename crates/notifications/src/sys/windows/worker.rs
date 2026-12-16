@@ -134,18 +134,14 @@ impl State {
         if options.replace_only && !is_showing && !self.is_scheduled(&tag)? {
             return Ok(());
         }
-        for toast in shown
-            .iter()
+        let message_tags: Vec<String> = shown
+            .into_iter()
             .filter(|toast| toast.is_message_of(&options.id))
-        {
-            if let Err(error) = self.remove_toast(&toast.tag) {
-                log_warn!("couldn't remove the message toast that {tag} replaces: {error}");
-            }
-        }
-        split::remove_tracked(&options.id);
+            .map(|toast| toast.tag)
+            .collect();
         match options.scheduled_time {
-            Some(time) => self.schedule(options, &tag, time, is_showing),
-            None => self.show_now(options, &tag, is_showing),
+            Some(time) => self.schedule(options, &tag, time, is_showing, &message_tags),
+            None => self.show_now(options, &tag, is_showing, &message_tags),
         }
     }
 
@@ -187,7 +183,7 @@ impl State {
                 if let Some(message_id) = &toast.id {
                     split::remove_tracked(message_id);
                 }
-                self.remove_toast(&toast.tag)
+                self.remove_shown(&toast.tag)
             }))
         });
         keep_first_error([removed, removed_messages])
@@ -230,7 +226,8 @@ impl State {
 
     pub(super) fn read_active_ids(&mut self) -> Result<Vec<String>> {
         let shown = self.read_shown()?;
-        self.remove_gone_toast_entries(&shown);
+        let scheduled = self.read_our_scheduled_toasts().unwrap_or_default();
+        self.remove_gone_toast_entries(&shown, &scheduled);
         Ok(split::get_parent_ids(
             shown.into_iter().filter_map(|toast| toast.id),
         ))
@@ -240,7 +237,9 @@ impl State {
     fn show_messages(&mut self, options: &NotificationOptions) -> Result<()> {
         let tag = toast_xml::get_tag(&options.id);
         let shown = self.read_shown()?;
-        self.remove_gone_toast_entries(&shown);
+        // One read serves the cleanup, the plan and removing the parent's scheduled toast.
+        let scheduled = self.read_our_scheduled_toasts();
+        self.remove_gone_toast_entries(&shown, scheduled.as_deref().unwrap_or_default());
         let mut listed: Vec<Listed> = shown
             .into_iter()
             .filter_map(|toast| {
@@ -259,7 +258,11 @@ impl State {
                 })
             })
             .collect();
-        if self.is_scheduled(&tag)? {
+        let scheduled = scheduled?;
+        if scheduled
+            .iter()
+            .any(|toast| toast.Tag().is_ok_and(|toast_tag| toast_tag == tag))
+        {
             listed.push(Listed {
                 id: options.id.clone(),
                 is_delivered: false,
@@ -267,7 +270,15 @@ impl State {
             });
         }
         split::plan_show(options, &listed).run(|step| match step {
-            Step::Remove(id) => self.remove_toast(&toast_xml::get_tag(id)),
+            // Message toasts are never scheduled.
+            Step::Remove(id) if split::is_message_notification_of(id, &options.id) => {
+                self.remove_shown(&toast_xml::get_tag(id))
+            }
+            Step::Remove(id) => {
+                let tag = toast_xml::get_tag(id);
+                let removed = self.remove_scheduled_in(&scheduled, &tag);
+                keep_first_error([removed, self.remove_shown(&tag)])
+            }
             Step::Post(post) => {
                 let tag = toast_xml::get_tag(&post.options.id);
                 self.show_toast(&post.options, &tag, post.is_quiet, Some(post.fingerprint))
@@ -275,18 +286,19 @@ impl State {
         })
     }
 
-    /// Shows `options` right away, in place of a scheduled toast with its tag.
+    /// Shows `options` right away, in place of a scheduled toast with its tag and of the message
+    /// toasts with `message_tags`.
     fn show_now(
         &mut self,
         options: &NotificationOptions,
         tag: &str,
         is_showing: bool,
+        message_tags: &[String],
     ) -> Result<()> {
-        if let Err(error) = self.remove_scheduled(tag) {
-            log_warn!("couldn't remove the scheduled toast that {tag} replaces: {error}");
-        }
         let quiet = options.alerts_once() && is_showing;
-        self.show_toast(options, tag, quiet, None)
+        let toast = self.build_toast(options, tag, quiet, None)?;
+        self.remove_replaced(&options.id, tag, message_tags);
+        self.show_built_toast(options, tag, toast)
     }
 
     fn show_toast(
@@ -296,6 +308,18 @@ impl State {
         quiet: bool,
         fingerprint: Option<u64>,
     ) -> Result<()> {
+        let toast = self.build_toast(options, tag, quiet, fingerprint)?;
+        self.show_built_toast(options, tag, toast)
+    }
+
+    /// Builds the toast for `options`, so that only handing it to Windows is left.
+    fn build_toast(
+        &self,
+        options: &NotificationOptions,
+        tag: &str,
+        quiet: bool,
+        fingerprint: Option<u64>,
+    ) -> Result<BuiltToast> {
         let [logo, hero] = self.get_image_uris(options)?;
         let xml = toast_xml::build_toast_xml(
             options,
@@ -334,6 +358,25 @@ impl State {
             None => None,
         };
         let has_handlers = self.attach_handlers(&toast, options)?;
+        Ok(BuiltToast {
+            toast,
+            sequence,
+            has_handlers,
+        })
+    }
+
+    /// Shows a toast from `build_toast`, then updates what's kept for its tag.
+    fn show_built_toast(
+        &mut self,
+        options: &NotificationOptions,
+        tag: &str,
+        built: BuiltToast,
+    ) -> Result<()> {
+        let BuiltToast {
+            toast,
+            sequence,
+            has_handlers,
+        } = built;
         self.notifier.Show(&toast)?;
 
         // Only once Windows took it, so a toast that never showed leaves nothing behind.
@@ -358,10 +401,8 @@ impl State {
         tag: &str,
         time: SystemTime,
         is_showing: bool,
+        message_tags: &[String],
     ) -> Result<()> {
-        if let Err(error) = self.remove_scheduled(tag) {
-            log_warn!("couldn't remove the scheduled toast that {tag} replaces: {error}");
-        }
         // Windows shows it without us, so as on Apple, what's showing now decides if it's quiet.
         let quiet = options.alerts_once() && is_showing;
         let [logo, hero] = self.get_image_uris(options)?;
@@ -380,6 +421,7 @@ impl State {
             // Older Windows versions don't take one on scheduled toasts, which costs nothing else.
             let _ = toast.SetExpirationTime(&expiration);
         }
+        self.remove_replaced(&options.id, tag, message_tags);
         match self.notifier.AddToSchedule(&toast) {
             Ok(()) => {
                 if toast_xml::is_hashed(tag) {
@@ -391,7 +433,7 @@ impl State {
             Err(_) if time <= SystemTime::now() => {
                 let mut options = options.clone();
                 options.scheduled_time = None;
-                self.show_now(&options, tag, is_showing)
+                self.show_toast(&options, tag, quiet, None)
             }
             Err(error) => Err(error.into()),
         }
@@ -562,7 +604,14 @@ impl State {
     /// Removes the toast with `tag`, showing or scheduled, and what's kept for it.
     fn remove_toast(&mut self, tag: &str) -> Result<()> {
         let scheduled = self.remove_scheduled(tag);
-        let shown = ignore_not_found(if self.identity.packaged {
+        let shown = self.remove_shown(tag);
+        keep_first_error([scheduled, shown])
+    }
+
+    /// Removes the showing toast with `tag` and what's kept for it, leaving the schedule alone.
+    /// Enough for a message toast, which is never scheduled.
+    fn remove_shown(&mut self, tag: &str) -> Result<()> {
+        let removed = ignore_not_found(if self.identity.packaged {
             self.history
                 .RemoveGroupedTag(&HSTRING::from(tag), &self.group)
         } else {
@@ -575,7 +624,22 @@ impl State {
         self.long_tags.remove(tag);
         self.progress.remove(tag);
         self.shown.remove(tag);
-        keep_first_error([scheduled, shown])
+        removed
+    }
+
+    /// Removes what a show of `id` replaces: the message toasts with `message_tags`, their
+    /// tracking, and every scheduled toast with `tag`. Called once its toast is built, so a failed
+    /// build keeps them.
+    fn remove_replaced(&mut self, id: &str, tag: &str, message_tags: &[String]) {
+        for message_tag in message_tags {
+            if let Err(error) = self.remove_shown(message_tag) {
+                log_warn!("couldn't remove the message toast that {tag} replaces: {error}");
+            }
+        }
+        split::remove_tracked(id);
+        if let Err(error) = self.remove_scheduled(tag) {
+            log_warn!("couldn't remove the scheduled toast that {tag} replaces: {error}");
+        }
     }
 
     /// Whether a toast with `tag` waits for its time. Only Windows knows, since any of the app's
@@ -612,17 +676,19 @@ impl State {
         Ok(shown)
     }
 
-    /// Drops what's kept for toasts that are neither in `shown` nor scheduled.
-    fn remove_gone_toast_entries(&mut self, shown: &[ShownToast]) {
+    /// Drops what's kept for toasts that are neither in `shown` nor in `scheduled`.
+    fn remove_gone_toast_entries(
+        &mut self,
+        shown: &[ShownToast],
+        scheduled: &[ScheduledToastNotification],
+    ) {
         let mut live_tags: HashSet<String> = shown.iter().map(|toast| toast.tag.clone()).collect();
-        if let Ok(scheduled) = self.read_our_scheduled_toasts() {
-            live_tags.extend(
-                scheduled
-                    .iter()
-                    .filter_map(|toast| toast.Tag().ok())
-                    .map(|tag| tag.to_string_lossy()),
-            );
-        }
+        live_tags.extend(
+            scheduled
+                .iter()
+                .filter_map(|toast| toast.Tag().ok())
+                .map(|tag| tag.to_string_lossy()),
+        );
         // Toasts the user removed send us nothing, so this is where their entries go.
         self.long_tags.retain(|tag, _| live_tags.contains(tag));
         self.progress.retain(|tag, _| live_tags.contains(tag));
@@ -632,9 +698,18 @@ impl State {
     /// Removes the pending scheduled toasts with `tag`, whichever of the app's processes
     /// scheduled them.
     fn remove_scheduled(&self, tag: &str) -> Result<()> {
-        for toast in self.read_our_scheduled_toasts()? {
+        self.remove_scheduled_in(&self.read_our_scheduled_toasts()?, tag)
+    }
+
+    /// Like `remove_scheduled`, among `scheduled` toasts already read.
+    fn remove_scheduled_in(
+        &self,
+        scheduled: &[ScheduledToastNotification],
+        tag: &str,
+    ) -> Result<()> {
+        for toast in scheduled {
             if toast.Tag().is_ok_and(|toast_tag| toast_tag == tag) {
-                ignore_not_found(self.notifier.RemoveFromSchedule(&toast))?;
+                ignore_not_found(self.notifier.RemoveFromSchedule(toast))?;
             }
         }
         Ok(())
@@ -682,6 +757,15 @@ impl ShownToast {
             .as_deref()
             .is_some_and(|own_id| split::is_message_notification_of(own_id, id))
     }
+}
+
+/// A toast ready to show, with what's kept for it once it does.
+struct BuiltToast {
+    toast: ToastNotification,
+    /// Its progress data's sequence number, if it has a bar.
+    sequence: Option<u32>,
+    /// Whether it has in-process event handlers to keep alive.
+    has_handlers: bool,
 }
 
 fn read_launch_arguments(toast: &ToastNotification) -> Option<toast_xml::Arguments> {

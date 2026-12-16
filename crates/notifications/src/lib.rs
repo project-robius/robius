@@ -256,6 +256,18 @@ pub(crate) fn get_escaped_xml_prefix(text: &str, max_len: usize) -> &str {
     text
 }
 
+/// What an XML parser reads back from an attribute holding `escape_xml(text)`: every C0 control,
+/// U+FFFE and U+FFFF becomes a space, and a CRLF just one.
+pub(crate) fn normalize_xml_attribute(text: &str) -> String {
+    text.replace("\r\n", " ")
+        .chars()
+        .map(|c| match c {
+            '\0'..='\u{1F}' | '\u{FFFE}' | '\u{FFFF}' => ' ',
+            c => c,
+        })
+        .collect()
+}
+
 /// What [`escape_xml`] turns `ch` into, or `None` where it stays as it is.
 fn get_xml_escape(ch: char) -> Option<&'static str> {
     match ch {
@@ -376,6 +388,46 @@ mod tests {
                 notification.options.validate(),
                 Err(Error::InvalidNotification)
             ));
+        }
+
+        // Windows reads the two ids of each pair back as one, so they're duplicates, whether as a
+        // button and a reply or as two replies.
+        let same_ids = [
+            ("a\tb", "a b"),
+            ("a\r\nb", "a b"),
+            ("a\rb", "a b"),
+            ("x\u{1}y", "x y"),
+            ("a\u{FFFE}b", "a b"),
+            ("a\u{FFFF}b", "a b"),
+        ];
+        // These it reads apart.
+        let different_ids = [("a b", "a  b"), ("ab", "a b")];
+        let build_notifications = |id: &str, reply_id: &str| {
+            [Action::button(id, "A"), Action::reply(id, "A")].map(|action| {
+                Notification::new()
+                    .set_title("t")
+                    .add_action(action)
+                    .add_action(Action::reply(reply_id, "B"))
+            })
+        };
+        for (id, reply_id) in same_ids {
+            for notification in build_notifications(id, reply_id) {
+                assert!(
+                    matches!(
+                        notification.options.validate(),
+                        Err(Error::InvalidNotification)
+                    ),
+                    "{id:?} and {reply_id:?}"
+                );
+            }
+        }
+        for (id, reply_id) in different_ids {
+            for notification in build_notifications(id, reply_id) {
+                assert!(
+                    notification.options.validate().is_ok(),
+                    "{id:?} and {reply_id:?}"
+                );
+            }
         }
     }
 

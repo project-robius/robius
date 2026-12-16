@@ -336,7 +336,7 @@ final class PostQueue {
         Notification notification = post.build(context);
         // Only once it's built, so a post that fails to build takes nothing away.
         if (previous == null) {
-            makeRoom(manager);
+            makeRoom(manager, post.group);
             // Making room may have taken the group's last notification.
             if (post.isSummary && !hasMembers(post.group)) {
                 return;
@@ -467,7 +467,7 @@ final class PostQueue {
     }
 
     /* At the cap, takes away the least recently posted notification that isn't persistent. */
-    private static void makeRoom(NotificationManager manager) {
+    private static void makeRoom(NotificationManager manager, String joining) {
         if (records.size() < MAX_RECORDS) {
             return;
         }
@@ -483,7 +483,7 @@ final class PostQueue {
                 }
             }
             if (oldest == null) {
-                return;
+                break;
             }
             manager.cancel(oldest.tag, Post.NOTIFICATION_ID);
             records.remove(oldest.key());
@@ -491,17 +491,29 @@ final class PostQueue {
             wasGrouped |= hasSummary(oldest.group);
         }
         if (wasGrouped) {
-            prune(manager);
+            prune(manager, joining);
         }
     }
 
     /* Cancels our group summaries that have nothing left to stack. */
     private static void prune(NotificationManager manager) {
+        prune(manager, null);
+    }
+
+    /*
+     * Like `prune(manager)`, with group `joining` counted as live: the post joining it isn't in
+     * `records` yet, and its summary would only be posted again behind it, which at the cap makes
+     * room once more and can take that post.
+     */
+    private static void prune(NotificationManager manager, String joining) {
         if (!summariesMayExist) {
             return;
         }
         StatusBarNotification[] active = readRecords(manager);
         HashSet<String> liveGroups = new HashSet<String>();
+        if (joining != null) {
+            liveGroups.add(joining);
+        }
         for (Record record : records.values()) {
             if (!record.isSummary && record.group != null) {
                 liveGroups.add(record.group);

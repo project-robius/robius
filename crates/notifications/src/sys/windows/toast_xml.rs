@@ -6,7 +6,7 @@ use std::{
 };
 
 use crate::{
-    escape_xml, get_escaped_xml_prefix, hash_fnv1a,
+    escape_xml, get_escaped_xml_prefix, hash_fnv1a, normalize_xml_attribute,
     notification::{ActionKind, NotificationOptions, MESSAGE_ID_SEPARATOR},
     split, Error, Progress, Result, Sound, Urgency,
 };
@@ -212,18 +212,9 @@ pub(super) fn format_progress_value(progress: Progress) -> String {
     }
 }
 
-/// The id a quick reply's text comes back under: `action_id` as Windows parses it from the XML,
-/// which can't hold the other C0 controls, U+FFFE or U+FFFF, and reads tabs and line breaks (a
-/// CRLF as one) as spaces.
+/// The id a quick reply's text comes back under: `action_id` as Windows parses it from the XML.
 pub(super) fn get_input_id(action_id: &str) -> String {
-    action_id
-        .replace("\r\n", " ")
-        .chars()
-        .map(|c| match c {
-            '\0'..='\u{1F}' | '\u{FFFE}' | '\u{FFFF}' => ' ',
-            c => c,
-        })
-        .collect()
+    normalize_xml_attribute(action_id)
 }
 
 /// What a toast shows, kept apart from its XML so the budget can cut it and build it again.

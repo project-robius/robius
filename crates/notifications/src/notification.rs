@@ -6,7 +6,7 @@ use std::{
 
 use crate::{
     conversation::{Conversation, Message},
-    sys, Error, Result,
+    normalize_xml_attribute, sys, Error, Result,
 };
 
 /// The most metadata (every key and value, in UTF-8 bytes) a notification can carry on every platform.
@@ -507,11 +507,13 @@ impl NotificationOptions {
             is_valid_notification_id(&self.id)
         };
 
+        // Windows hands a reply's text back under its id as XML reads it, so ids that read the
+        // same would mix up there.
         let mut action_ids = HashSet::new();
         let actions_are_valid = self.actions.iter().all(|action| {
             is_valid_id(&action.id)
                 && !action.title.trim().is_empty()
-                && action_ids.insert(action.id.as_str())
+                && action_ids.insert(normalize_xml_attribute(&action.id))
         });
 
         // Where a notification splits, each message's metadata goes on top of this, so every

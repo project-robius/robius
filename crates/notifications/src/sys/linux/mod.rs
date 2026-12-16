@@ -18,7 +18,7 @@ use crate::{
 pub(crate) use alarm::{cancel_wake, wake_at};
 pub(crate) use bus::{
     cancel, cancel_all, check_available, get_active_notification_ids, run_exit_steps,
-    set_app_badge, show, update_after_reply, update_progress,
+    set_app_badge, show, show_may_have_happened, update_after_reply, update_progress,
 };
 
 pub(crate) const SUPPORTED: bool = true;

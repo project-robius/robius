@@ -130,7 +130,8 @@ Notification::new()
   the conversation's identity (Android's shortcut, Apple's thread).
 - Avatars (`Conversation::set_icon`, `Person::set_icon`) that can't be read are
   left out, while an unreadable `set_image` file fails the show with
-  `Error::Io`.
+  `Error::Io`. On Android and Linux its path must also be valid UTF-8, or the
+  show fails with `Error::InvalidNotification`.
 - `remove_conversation` removes what the OS keeps about a conversation (Android
   shortcuts and per-conversation channels, Apple donations). Call it when the
   user leaves the conversation, not when they read it, and
@@ -329,8 +330,9 @@ replies) arrives as `Activated`, so the app opens the conversation instead.
 
 - Both handlers and every callback run on the crate's callback thread
   (`robius-notifications-callbacks`), one at a time, never on the caller's
-  thread or an OS thread. A panic in one doesn't stop the next. Long work
-  belongs on the app's own threads, together with its `Completion`.
+  thread or an OS thread. A panic in one doesn't stop the next, though with
+  `panic = "abort"` it ends the process. Long work belongs on the app's own
+  threads, together with its `Completion`.
 - OS calls run on the crate's OS thread (`robius-notifications-os`), in the
   order the app made them, also across threads: one task's calls across
   awaits, or a UI action handled after a task's message.

@@ -7,7 +7,7 @@ mod completion;
 mod intent;
 mod job;
 
-use std::{path::Path, time::SystemTime};
+use std::{collections::HashMap, path::Path, time::SystemTime};
 
 use jni::{
     objects::{GlobalRef, JIntArray, JObject, JObjectArray, JString, JValue, JValueOwned},
@@ -153,6 +153,11 @@ pub(crate) fn show(options: &NotificationOptions) -> Result<()> {
         let post = prepare_post(env, class, context, options, false)?;
         call(env, class, "post", POST_SIGNATURE, &[JValue::Object(&post)]).map(drop)
     })
+}
+
+/// A show only queues its post, so one that failed never reaches the OS.
+pub(crate) fn show_may_have_happened() -> bool {
+    false
 }
 
 /// Re-posts it with the new progress, only if it's still showing or queued.
@@ -612,12 +617,14 @@ fn prepare_post<'local>(
     };
     let group = build_optional_string(env, options.group.as_deref())?;
     let image = build_optional_string(env, options.image.as_deref().and_then(Path::to_str))?;
+    // Java would block decoding a FIFO, so an avatar that can't be read is left out.
+    let mut checked_avatars = HashMap::new();
     let conversation = match &options.conversation {
         Some(conversation) => {
             let conversation = [
                 Some(conversation.id.as_str()),
                 Some(conversation.name.as_str()),
-                conversation.icon.as_deref().and_then(Path::to_str),
+                get_readable_avatar(conversation.icon.as_deref(), &mut checked_avatars),
             ];
             build_string_array(env, conversation.into_iter())?
         }
@@ -638,9 +645,9 @@ fn prepare_post<'local>(
     )?;
     let sender_icons = build_string_array(
         env,
-        messages
-            .iter()
-            .map(|message| message.sender.icon.as_deref().and_then(Path::to_str)),
+        messages.iter().map(|message| {
+            get_readable_avatar(message.sender.icon.as_deref(), &mut checked_avatars)
+        }),
     )?;
     let texts = build_string_array(
         env,
@@ -742,6 +749,20 @@ fn prepare_post<'local>(
         ],
     )?;
     Ok(post.l()?)
+}
+
+/// `avatar` as Java takes it, or `None` if it can't be read. `checked` keeps each path's answer,
+/// since many messages can share a sender.
+fn get_readable_avatar<'a>(
+    avatar: Option<&'a Path>,
+    checked: &mut HashMap<&'a Path, bool>,
+) -> Option<&'a str> {
+    let avatar = avatar?;
+    let path = avatar.to_str()?;
+    let is_readable = *checked
+        .entry(avatar)
+        .or_insert_with(|| crate::check_readable_file(avatar).is_ok());
+    is_readable.then_some(path)
 }
 
 /// The (channel id, conversation id) pair a scope passes to Java.

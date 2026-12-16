@@ -26,7 +26,7 @@ use objc2_ui_kit::{UIBackgroundTaskIdentifier, UIBackgroundTaskInvalid};
 use objc2_user_notifications::{UNNotificationRequest, UNTimeIntervalNotificationTrigger};
 
 #[cfg(target_os = "ios")]
-use crate::{dispatch, lifetime, split};
+use crate::{dispatch, split};
 use crate::{interaction::InteractionKind, lock, notification::NotificationOptions};
 
 /// How long after iOS stops the app its unfinished notice shows.
@@ -146,8 +146,8 @@ fn finish_work(state: &Mutex<State>) -> bool {
             super::wait_until_sent(center);
         }
     }
-    if has_task && lifetime::has_pending_work() {
-        schedule_pending_work_task();
+    if has_task {
+        update_pending_work_request();
     }
     true
 }
@@ -330,7 +330,7 @@ fn expire(state: &Mutex<State>) {
     // Nothing may unwind into the OS, which calls this.
     let _ = catch_unwind(AssertUnwindSafe(|| {
         autoreleasepool(|_| {
-            let (shown_id, was_notice_set, needs_another_run) = {
+            let (shown_id, was_notice_set, has_task) = {
                 let mut guard = lock(state);
                 let was_finished = std::mem::replace(&mut guard.is_finished, true);
                 let mut shown_id = None;
@@ -347,9 +347,7 @@ fn expire(state: &Mutex<State>) {
                 (
                     shown_id,
                     guard.notice_count > 0,
-                    !was_finished
-                        && guard.pending_work_task.is_some()
-                        && lifetime::has_pending_work(),
+                    !was_finished && guard.pending_work_task.is_some(),
                 )
             };
             // Like a combined show of its id, the notice replaces that id's message notifications.
@@ -374,17 +372,19 @@ fn expire(state: &Mutex<State>) {
                     super::wait_until_sent(center);
                 }
             }
-            if needs_another_run {
-                schedule_pending_work_task();
+            // Not queued on the OS thread, since iOS must have the request before the hold ends.
+            if has_task {
+                update_pending_work_request();
             }
             end_hold(state);
         })
     }));
 }
 
+/// Asks iOS for another run while the app has pending work, or drops that request.
 #[cfg(target_os = "ios")]
-fn schedule_pending_work_task() {
-    if let Err(error) = super::pending_work::schedule_task() {
+fn update_pending_work_request() {
+    if let Err(error) = super::pending_work::update_request() {
         log_error!("couldn't ask iOS to finish the pending notification work later: {error}");
     }
 }
