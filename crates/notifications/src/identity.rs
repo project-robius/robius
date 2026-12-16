@@ -127,7 +127,8 @@ pub enum Launch {
 }
 
 /// Registers the app with the OS's notifications and says why this process started.
-/// Call it once, first, before any window, on the thread that will create the windows.
+/// Call it once, first, before any window (on Apple platforms, before launch finishes), on the
+/// thread that will create the windows.
 pub fn register_app(identity: AppIdentity) -> Result<Launch> {
     identity.validate()?;
     if std::env::args_os().any(|arg| arg == UNREGISTER_FLAG) {

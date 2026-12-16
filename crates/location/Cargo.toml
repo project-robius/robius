@@ -73,5 +73,7 @@ windows = { workspace = true, features = [
 
 
 [features]
-## Enables usage of async tasks via tokio; currently only used on Windows.
+## On Windows, a call to `update_once` inside a Tokio runtime hands its work to that runtime's
+## blocking threads. Once that runtime has begun shutting down, that work may never run, and then
+## the handler gets neither a location nor an error from that call.
 async = ["dep:tokio"]

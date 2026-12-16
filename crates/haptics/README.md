@@ -31,7 +31,7 @@ On iOS, UIKit only plays feedback from the main thread, so another thread's call
 So from another thread, `vibrate()`, `vibrate_pattern()`, and `stop()` can't return Core Haptics' errors.
 On Windows, `InputHapticsManager` plays feedback on the device that last gave input to the thread that plays it.
 So a call that plays, prepares, or stops feedback from a thread without a visible window runs on the thread of the app's foreground window, or else of its frontmost visible top-level window, and waits for it.
-If the app has neither, or that thread can't be reached, the call runs on its own thread instead.
+If the app has neither, or the call can't be posted to that thread, or that thread exits before running it, the call runs on the thread that made it instead.
 But on Linux, if any crate in the app turns on zbus's `tokio` feature, don't call them from a D-Bus method that zbus's blocking API serves: a call that looks for feedbackd or hfd-service can hang there, and so can later calls, and the app's other calls through that API.
 
 ## Platforms

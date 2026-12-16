@@ -12,7 +12,7 @@
 //!
 //! let theme = robius_theme::query()?.unwrap_or(Theme::Light);
 //! let _subscription = robius_theme::subscribe(|theme| {
-//!     // This runs on a system thread, so send the theme to your UI thread.
+//!     // This can run on this thread or another one, so send the theme to your UI thread.
 //!     println!("System theme: {theme:?}");
 //! })?;
 //! # Ok::<(), robius_theme::Error>(())
@@ -83,8 +83,10 @@ pub type Result<T> = std::result::Result<T, Error>;
 
 /// Returns the current system theme, or `Ok(None)` if the system has no preference.
 ///
-/// Any thread can call this. On Linux it can wait up to a second for the desktop to answer,
-/// and on iOS for the main thread.
+/// Any thread can call this. On Linux it can wait up to 1.25 seconds for the desktop to answer.
+/// On iOS, a call from another thread waits for the main thread to read the theme, until a
+/// subscription has been given one. After that, such a call gets the theme last given to
+/// subscriptions, which can be out of date, and the main thread then reads it again.
 pub fn query() -> Result<Option<Theme>> {
     sys::query()
 }

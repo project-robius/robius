@@ -12,7 +12,7 @@ These `robius` crates have a few design goals and major advantages compared to o
 * Sane default behavior. We like to keep apps simple, so these crates are mildly opinionated and typically do what you would want by default. But you can customize their behavior as needed, too.
 
 See the below [Summary](#summary-of-included-crates) section for more info, or look at each individual crates' docs in [`crates/`](crates/).
-There's also a [status table](#crate--platform-status-table) that shows what each crate supports on each platform, and what platform API it uses under the hood.
+There's also a [status table](#platform-status-table-for-each-crate) that shows what each crate supports on each platform, and what platform API it uses under the hood.
 
 
 ## Summary of included crates
@@ -83,19 +83,26 @@ On Android, most crates support API Level 26 and up (Android 8.0), but we're alw
 | `robius-location` | 1.77 | 26 |
 | `robius-notifications` | 1.77 | 26 |
 | `robius-open` | 1.72 | None |
-| `robius-share` | 1.77 | 26) |
+| `robius-share` | 1.77 | 26 |
 | `robius-theme` | 1.77 | 26 |
 | `robius-web-auth-session` | 1.71 | Unsupported |
 
 
 ## Common behavior/conventions in robius crates
 
-### Calling from the main UI thread
-Due to platform requirements, most functions exposed by `robius` crates need to be invoked from the main UI thread. This is enforced at runtime and will return an error if mis-used.
+### Calling from any thread
+Any thread can call the functions in `robius` crates, though a few have rules of their own, such as:
+* `robius-notifications`' `register_app()` comes first, once, before any window (on Apple platforms, before launch finishes), on the thread that will create the windows.
+* On Android and Windows, a `robius-location` `Manager` isn't `Send`, so it stays on the thread that created it.
+* On Linux, if any crate in the app turns on zbus's `tokio` feature, don't call `robius` crates, or wait for their callbacks, from a D-Bus method that zbus's blocking API serves: some calls, e.g., into `robius-haptics` or `robius-location`, can hang there.
 
-The exceptions are `robius-file-picker` and `robius-notifications`.
-`robius-file-picker` can be invoked on any thread (it will jump to the main thread if the platform requires it), and the "file picked" callback always gets run on a separate native OS thread.
-`robius-notifications` runs every callback on a thread of its own and can be called from any thread, except `register_app`, which must be called first on the main UI thread.
+Where a platform needs some work done on its main thread, or on Windows, on the thread of one of the app's windows (usually the one in front), the crate does that work there for you, and often waits for it.
+So those threads must keep running their event loops, and must not block waiting for a callback or for another thread's call into a `robius` crate, since either may need that thread.
+Some calls also block their caller for a while, e.g., until a system service answers.
+
+A callback can run on the main thread, on another thread, or on the calling thread before the call returns.
+Which one depends on the crate and platform, and can change from one call of the callback to the next.
+So forward what it gets to the thread that runs your UI code, e.g., with `Cx::post_action()` in Makepad, which can drop actions posted before `Event::Startup`.
 
 
 [`robius-android-env`]: https://github.com/project-robius/robius-android-env

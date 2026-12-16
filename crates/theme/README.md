@@ -10,7 +10,7 @@ fn follow_the_system() -> robius_theme::Result<Subscription> {
     println!("System appearance: {theme:?}");
 
     subscribe(|theme| {
-        // Runs on a system thread, so send the theme to your UI thread.
+        // Can run on this thread or another one, so send the theme to your UI thread.
         println!("System appearance: {theme:?}");
     })
 }
@@ -30,8 +30,8 @@ It never receives the same theme twice in a row.
 The system reports each change, so this crate never checks the theme on a timer.
 All of your subscriptions share one system subscription per process.
 
-The callback runs on a thread that the system picks.
-That is your main thread on macOS, iOS, and Android, and a background thread on Linux and Windows.
+The callback's first call can run on a thread that's calling `subscribe()`, before that call returns.
+After that, it runs on your main thread on macOS, iOS, and Android, on a system thread-pool thread on Windows, and on one of this crate's threads on Linux.
 Keep it short and send the theme to your UI thread or event loop.
 A call that is already running may still finish after you drop the subscription.
 
@@ -95,7 +95,7 @@ A theme whose name has "dark" in it (like `Yaru-dark`, but not `Arc-Darker`) cou
 Changes to all of these are followed too, but only on desktops that need them: on a current desktop, none of this runs.
 
 * GNOME 42+ reports its default light style as no preference (`None`).
-* `query()` can wait up to a second while the desktop starts the portal. Once a subscription has received the theme, `query()` answers from memory.
+* `query()` can wait up to 1.25 seconds while the desktop starts the portal. Once this crate's subscription to the portal has given subscribers a theme, `query()` answers from memory until the session bus goes away. Without a session bus, each `query()` reads the desktop's own settings again.
 
 ## Following the system in an app with its own theme setting
 

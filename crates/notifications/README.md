@@ -394,8 +394,8 @@ click that comes during the shutdown is lost.
 
 ## App identity
 
-`register_app` comes first, once, before any window, on the thread that will
-create the windows:
+`register_app` comes first, once, before any window (on Apple platforms, before
+launch finishes), on the thread that will create the windows:
 
 ```rust,no_run
 use robius_notifications::{AppIdentity, Launch};

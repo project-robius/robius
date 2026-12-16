@@ -5,8 +5,7 @@ pub type Result<T> = std::result::Result<T, Error>;
 pub enum Error {
     /// The provided authorization URL was malformed or otherwise invalid.
     MalformedUri,
-    /// The session must be started from the main UI thread, but was started
-    /// from a different thread.
+    /// Never returned, since every function works from any thread.
     NotMainThread,
     /// The user cancelled the authentication session, or dismissed the
     /// presented sheet without completing it.
@@ -25,7 +24,7 @@ impl std::fmt::Display for Error {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Error::MalformedUri => f.write_str("malformed authorization URL"),
-            Error::NotMainThread => f.write_str("must be called from the main UI thread"),
+            Error::NotMainThread => f.write_str("not called from the main UI thread"),
             Error::UserCancelled => f.write_str("user cancelled the authentication session"),
             Error::AuthFailed(msg) => write!(f, "authentication failed: {msg}"),
             Error::Unsupported => f.write_str("web authentication sessions are not supported on this platform"),
