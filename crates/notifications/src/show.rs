@@ -255,17 +255,17 @@ fn show(
     let mut cache = lock(get_progress_cache());
     let (replaced, changes) = cache.record_show(&mut options);
     dispatch::submit(move || {
-        let result = if scheduled_in_process {
-            sys::check_available().map(|()| schedule::add(options))
-        } else {
-            // A failed show didn't happen, so the id's earlier entry comes back if nothing in the
-            // cache changed since. One the OS may have taken anyway keeps this show's entry.
-            schedule::show_now(options, sys::show).inspect_err(|_| {
-                if !sys::show_may_have_happened() {
-                    lock(get_progress_cache()).undo_show(&shown_id, replaced, changes);
-                }
-            })
-        };
+        // A failed show didn't happen, so the id's earlier entry comes back if nothing in the
+        // cache changed since.
+        let undo_show = || lock(get_progress_cache()).undo_show(&shown_id, replaced, changes);
+        let result = show_or_schedule(
+            options,
+            scheduled_in_process,
+            sys::check_available,
+            sys::show,
+            sys::show_may_have_happened,
+            undo_show,
+        );
         match on_shown {
             Some(on_shown) => on_shown.send(result),
             None => {
@@ -276,6 +276,31 @@ fn show(
         }
     });
     Ok(id)
+}
+
+/// On the OS thread: shows or schedules `options`, calling `undo_show` if that failed before the
+/// OS could take it. The backend calls it makes itself are passed in, so tests can fake them.
+fn show_or_schedule(
+    options: NotificationOptions,
+    scheduled_in_process: bool,
+    check_available: impl FnOnce() -> Result<()>,
+    show: impl FnOnce(&NotificationOptions) -> Result<()>,
+    may_have_happened: impl FnOnce() -> bool,
+    undo_show: impl FnOnce(),
+) -> Result<()> {
+    if scheduled_in_process {
+        // No show was tried, so `may_have_happened` would answer for an earlier call.
+        check_available()
+            .map(|()| schedule::add(options))
+            .inspect_err(|_| undo_show())
+    } else {
+        // A show the OS may have taken before failing keeps its entry.
+        schedule::show_now(options, show).inspect_err(|_| {
+            if !may_have_happened() {
+                undo_show();
+            }
+        })
+    }
 }
 
 /// Cleans up and validates options on their way to a backend, giving them an id if they have none.
@@ -490,5 +515,43 @@ mod tests {
         cache.undo_show("a", first_replaced, first_changes);
         cache.undo_show("a", second_replaced, second_changes);
         assert_eq!(cache.entries, after);
+    }
+
+    #[test]
+    fn failed_show_is_undone_unless_the_os_may_have_taken_it() {
+        for may_have_happened in [false, true] {
+            let mut is_undone = false;
+            let result = show_or_schedule(
+                build_options("a", "Failed", PROGRESS),
+                false,
+                || unreachable!(),
+                |_| Err(Error::Platform("failed".to_owned())),
+                || may_have_happened,
+                || is_undone = true,
+            );
+            assert!(matches!(result, Err(Error::Platform(_))));
+            // One the OS may have taken may be on screen, so it keeps its entry.
+            assert_eq!(is_undone, !may_have_happened);
+        }
+    }
+
+    #[test]
+    fn failed_scheduling_puts_back_the_entry_it_replaced() {
+        let mut cache = create_cache();
+        let before = cache.entries.clone();
+        let mut options = build_options("a", "Scheduled", PROGRESS);
+        options.scheduled_time = Some(SystemTime::now() + Duration::from_secs(600));
+        let (replaced, changes) = cache.record_show(&mut options);
+        // No show was tried, so whether one may have happened is never asked.
+        let result = show_or_schedule(
+            options,
+            true,
+            || Err(Error::PermissionDenied),
+            |_| unreachable!(),
+            || unreachable!(),
+            || cache.undo_show("a", replaced, changes),
+        );
+        assert!(matches!(result, Err(Error::PermissionDenied)));
+        assert_eq!(cache.entries, before);
     }
 }

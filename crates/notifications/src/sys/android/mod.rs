@@ -133,11 +133,8 @@ pub(crate) fn init_os_thread() {
 }
 
 pub(crate) fn show(options: &NotificationOptions) -> Result<()> {
-    // An image that can't be read is the app's to hear about.
-    if let Some(image) = &options.image {
-        crate::check_readable_file(image)?;
-        image.to_str().ok_or(Error::InvalidNotification)?;
-    }
+    // An image that can't be read is the app's to hear about, even while notifications are off.
+    get_readable_image(options.image.as_deref())?;
     with_java(ContextKind::Application, |env, context, class| {
         if !call(
             env,
@@ -616,8 +613,16 @@ fn prepare_post<'local>(
         None => JObject::null(),
     };
     let group = build_optional_string(env, options.group.as_deref())?;
-    let image = build_optional_string(env, options.image.as_deref().and_then(Path::to_str))?;
-    // Java would block decoding a FIFO, so an avatar that can't be read is left out.
+    // Java would block decoding a FIFO, so an image or avatar that can't be read is left out.
+    // `show` fails on such an image first, so only progress updates and notices go without one.
+    let image = get_readable_image(options.image.as_deref()).unwrap_or_else(|error| {
+        log_warn!(
+            "couldn't read the image of notification {}, so leaving it out: {error}",
+            options.id
+        );
+        None
+    });
+    let image = build_optional_string(env, image)?;
     let mut checked_avatars = HashMap::new();
     let conversation = match &options.conversation {
         Some(conversation) => {
@@ -749,6 +754,15 @@ fn prepare_post<'local>(
         ],
     )?;
     Ok(post.l()?)
+}
+
+/// `image` as Java takes it, or an error if it can't be read.
+fn get_readable_image(image: Option<&Path>) -> Result<Option<&str>> {
+    let Some(image) = image else {
+        return Ok(None);
+    };
+    crate::check_readable_file(image)?;
+    image.to_str().map(Some).ok_or(Error::InvalidNotification)
 }
 
 /// `avatar` as Java takes it, or `None` if it can't be read. `checked` keeps each path's answer,
