@@ -40,6 +40,7 @@ public final class Notifications {
     private static final int FLAG_REPORTS_DISMISSAL = 1 << 4;
     private static final int FLAG_PERSISTENT = 1 << 5;
     private static final int FLAG_GROUP_CONVERSATION = 1 << 6;
+    private static final int FLAG_NO_SUGGESTED_ACTIONS = 1 << 7;
 
     /* Channels for notifications without one, by urgency, since importance sticks to a channel. */
     private static final String[] DEFAULT_CHANNEL_IDS = {
@@ -201,6 +202,9 @@ public final class Notifications {
         }
         if (progressTotal >= 0) {
             builder.setProgress(progressTotal, progressCurrent, progressTotal == 0);
+        }
+        if (Build.VERSION.SDK_INT >= 29 && (flags & FLAG_NO_SUGGESTED_ACTIONS) != 0) {
+            builder.setAllowSystemGeneratedContextualActions(false);
         }
         switch (visibility) {
             case 0: builder.setVisibility(Notification.VISIBILITY_PUBLIC); break;

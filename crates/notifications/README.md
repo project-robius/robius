@@ -320,6 +320,11 @@ Notification::new()
   Windows honors only with a button), Linux "resident"; Apple has none.
 - **Lock screen** (`set_lock_screen_visibility`): Android only; elsewhere the OS
   decides.
+- **Suggested actions** (`set_suggested_actions`): Android 10 and newer add
+  buttons they suggest from the text, like "Open link" for what looks like a
+  web address in it, or "Call" for a phone number. `false` turns those off for
+  the notification, but not suggested replies, which go by the reply action.
+  Other platforms suggest none.
 - **Do Not Disturb** (`set_bypass_do_not_disturb`): Apple critical alerts (with
   `PermissionOptions::set_critical_alerts` and the entitlement) and Android
   channels that bypass it (with the user's grant).
@@ -843,3 +848,4 @@ enabled, so Android 13 and newer never show the prompt.
 | `set_unfinished_notice` | ✓ | iOS | – | – |
 | channels and channel groups | ✓ | – | – | – |
 | lock-screen visibility | ✓ | – | – | – |
+| `set_suggested_actions` | Android 10+ | – | – | – |
