@@ -9,7 +9,8 @@
 //!
 //! **Note:** every `Manager` method blocks on D-Bus round trips. Usually milliseconds, but a wedged
 //! service can stall [`Manager::new`] for 45s and the rest for 30s (portal) or 45s (GeoClue), so
-//! keep them off your UI thread.
+//! keep them off your UI thread. And if any crate in the app turns on zbus's `tokio` feature, don't
+//! call them from a D-Bus method that zbus's blocking API serves, since they can hang there.
 //!
 //! If the provider dies, you get [`Error::TemporarilyUnavailable`] and updates stop. The next call
 //! reconnects, so just retry. Nothing carries over though, so the user may be asked to authorize
@@ -69,6 +70,7 @@ pub(crate) fn cached_location_is_recent(time: Option<SystemTime>) -> bool {
 /// A manager for dealing with location data and handling location updates.
 ///
 /// Any thread can call these functions, and on Linux that includes a handler callback.
+/// On Android and Windows, though, a `Manager` isn't `Send`, so it stays on the thread that created it.
 ///
 /// As soon as the handler is registered, it may receive updates immediately,
 /// even if `update_once` or `start_updates` are not called.

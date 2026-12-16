@@ -2,7 +2,8 @@
 //! gave input to the calling thread if it has haptics, so only the thread that gets the window's input can play it.
 //! So a call that plays, prepares, or stops feedback from a thread without a visible window runs on the thread of
 //! the app's foreground window, or else of its frontmost visible top-level window, and waits for it. If the app has
-//! neither, or that thread can't be reached, the call runs on its own thread instead.
+//! neither, or the call can't be posted to that thread, or that thread exits before running it, the call runs on the
+//! thread that made it instead.
 //!
 //! That API is in Windows 11 24H2 and later once they have the 2026 updates (`UniversalApiContract` 19).
 //! The `windows` crate that we use predates it, so this declares the two interfaces that we need.
@@ -70,8 +71,8 @@ pub(crate) fn stop() -> Result<()> {
 }
 
 /// Runs `f` on this thread if it has a visible window. Otherwise, this runs it on the thread of the app's foreground
-/// window, or else of its frontmost visible top-level window, and waits for it, or runs it here if the app has neither
-/// or that thread can't be reached.
+/// window, or else of its frontmost visible top-level window, and waits for it, or runs it here if the app has neither,
+/// if it can't be posted to that thread, or if that thread exits before running it.
 fn on_input_thread<R: Send>(f: impl FnOnce() -> R + Send) -> R {
     if has_visible_window() {
         f()

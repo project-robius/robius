@@ -14,9 +14,11 @@ Rust abstractions for native file picker dialogs, including dedicated image and 
      when the device supports them, so set `minSdk` to at least 26.
 * iOS: file operations use `UIDocumentPickerViewController`, media picking uses`PHPickerViewController`.
 
-All completion callbacks run on a background thread (a native OS thread, not an async task).
-We never run the picker dialog popup on the main UI thread, so they are can easily do blocking ops
+On macOS, iOS, Android, Windows, and Linux, all completion callbacks run on a background thread
+(a native OS thread, not an async task), so they can easily do blocking ops
 (e.g., reading the file that was picked, copying its bytes around, etc) without freezing the UI.
+On macOS, iOS, and Android, though, we show the picker from the main UI thread,
+so that thread must keep running its event loop, and must not block waiting for a callback.
 
 You can use your UI toolkit's inter-thread communication primitives (like `Cx::post_action()` in Makepad)
 to deliver the results from the callback that runs on background thread to your main UI thread.

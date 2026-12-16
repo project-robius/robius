@@ -46,8 +46,10 @@ impl<'a> AuthSession<'a> {
 
     /// Start the auth session. Any thread can call this.
     ///
-    /// `on_completion` fires once on main with either the callback URL or an
-    /// [`Error`]. The returned handle lets you cancel.
+    /// Unless this returns [`Error::MalformedUri`], `on_completion` fires once, with
+    /// either the callback URL or an [`Error`]. On platforms other than iOS, it fires
+    /// with [`Error::Unsupported`] on the calling thread, before this returns that
+    /// error too. The returned handle lets you cancel.
     pub fn start<F>(self, on_completion: F) -> Result<AuthSessionHandle>
     where
         F: FnOnce(Result<String>) + Send + 'static,

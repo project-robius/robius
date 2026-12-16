@@ -32,10 +32,12 @@
 //!
 //! ## Callbacks and thread contexts
 //!
-//! All completion callbacks run on a background thread (a true native OS thread,
-//! not an async task). The picker dialog popup never runs on the main UI thread,
-//! so callbacks can easily do blocking work like reading the picked file or copying
-//! its bytes around without freezing the UI.
+//! On macOS, iOS, Android, Windows, and Linux, all completion callbacks run on a
+//! background thread (a true native OS thread, not an async task), so they can easily
+//! do blocking work like reading the picked file or copying its bytes around without
+//! freezing the UI. On macOS, iOS, and Android, though, the picker is shown from the
+//! main UI thread, so that thread must keep running its event loop, and must not block
+//! waiting for a callback.
 //!
 //! To communicate between the callback that runs in a background thread and your app's
 //! main UI thread, use a communication primitive like a channel, or something similar

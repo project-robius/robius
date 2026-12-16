@@ -4,15 +4,18 @@ use std::{
     panic::{self, AssertUnwindSafe},
     sync::{
         atomic::{AtomicU32, Ordering},
-        mpsc, Mutex, PoisonError,
+        mpsc, Mutex, MutexGuard, PoisonError,
     },
 };
 
 use windows::{
-    core::w,
+    core::{w, PCWSTR},
     Win32::{
-        Foundation::{BOOL, FALSE, HWND, LPARAM, LRESULT, TRUE, WPARAM},
-        System::Threading::{GetCurrentProcessId, GetCurrentThreadId},
+        Foundation::{CloseHandle, BOOL, FALSE, HANDLE, HWND, LPARAM, LRESULT, TRUE, WPARAM},
+        System::Threading::{
+            CreateEventW, GetCurrentProcessId, GetCurrentThreadId, OpenThread, SetEvent,
+            WaitForMultipleObjects, INFINITE, THREAD_SYNCHRONIZE,
+        },
         UI::WindowsAndMessaging::{
             CallNextHookEx, EnumWindows, GetForegroundWindow, GetWindowThreadProcessId,
             IsWindowVisible, PostThreadMessageW, RegisterWindowMessageW, SetWindowsHookExW,
@@ -21,15 +24,28 @@ use windows::{
     },
 };
 
+/// A closure for another thread to run. Some older versions of this crate run the job that any thread
+/// message with our name points to, when a thread they hook takes that message off its queue. So a version
+/// that changes this type, or frees a posted job before its thread takes the message or exits, must also
+/// rename the message.
 type Job<'a> = Mutex<Option<Box<dyn FnOnce() + Send + 'a>>>;
 
 /// The message that carries a job, or 0 until it's registered.
 static RUN_MESSAGE: AtomicU32 = AtomicU32::new(0);
 
-/// Runs `f` on the thread that owns this app's window, passing it that window, and waits for it.
-/// With no window, or no way to reach that thread, `f` runs right here instead.
+/// The addresses of our jobs, each listed from before its message is posted until our hook or its caller
+/// unlists it, and alive while it's listed. Other apps, and other copies of this crate in this app, can post
+/// the same message, so a hook only runs the jobs listed here.
+static POSTED: Mutex<Vec<usize>> = Mutex::new(Vec::new());
+
+/// Runs `f` on the thread that owns this app's foreground window, or else its frontmost visible
+/// top-level window, passing it that window, and waits for it, however long that thread takes.
+/// If the app has neither, `f` runs right here instead and gets `None`. If this can't post `f` to
+/// that thread, or that thread exits before it runs `f`, `f` also runs right here, but still gets
+/// that window. Wherever `f` runs, that window may be destroyed by then, as it always is if its
+/// thread exited.
 pub fn run_on_ui_thread<R: Send>(f: impl FnOnce(Option<HWND>) -> R + Send) -> R {
-    // The foreground window if it's ours, else our topmost visible one.
+    // The foreground window if it's ours, else our frontmost visible one.
     let mut window = unsafe { GetForegroundWindow() };
     if !is_own_window(window) {
         window = HWND::default();
@@ -44,25 +60,43 @@ pub fn run_on_ui_thread<R: Send>(f: impl FnOnce(Option<HWND>) -> R + Send) -> R 
         return f(Some(window));
     }
 
+    // Signaled once the job has run.
+    let ran = unsafe { CreateEventW(None, TRUE, FALSE, PCWSTR::null()) }.ok().map(Handle);
+    // Signaled once the thread exits, which it can do before it takes the job.
+    let exited = unsafe { OpenThread(THREAD_SYNCHRONIZE, FALSE, thread) }.ok().map(Handle);
+    let ran_event = ran.as_ref().map(|ran| ran.0);
     let (sender, receiver) = mpsc::channel();
     let job: Job<'_> = Mutex::new(Some(Box::new(move || {
-        let _ = sender.send(panic::catch_unwind(AssertUnwindSafe(|| f(Some(window)))));
+        let result = panic::catch_unwind(AssertUnwindSafe(|| f(Some(window))));
+        // Before the result, since we close the event once we get it.
+        if let Some(ran) = ran_event {
+            let _ = unsafe { SetEvent(ran) };
+        }
+        let _ = sender.send(result);
     })));
+    let address = &job as *const Job<'_> as usize;
+    lock(&POSTED).push(address);
     let mut message = RUN_MESSAGE.load(Ordering::Relaxed);
     if message == 0 {
         message = unsafe { RegisterWindowMessageW(w!("robius-common run_on_ui_thread")) };
         RUN_MESSAGE.store(message, Ordering::Relaxed);
     }
-    // Posted, not sent: a thread handling a sent message can't make COM calls.
-    let hook = unsafe { SetWindowsHookExW(WH_GETMESSAGE, Some(run_posted_job), None, thread) }.ok();
-    let job_pointer = LPARAM(&job as *const Job<'_> as isize);
-    let is_posted = message != 0
-        && hook.is_some()
-        && unsafe { PostThreadMessageW(thread, message, WPARAM(0), job_pointer) }.is_ok();
-    if !is_posted {
-        if let Some(run) = take_job(&job) {
-            run();
+    let mut hook = None;
+    if let (Some(ran), Some(exited)) = (&ran, &exited) {
+        // Posted, not sent: COM refuses outgoing calls from a single-threaded-apartment thread while it
+        // handles a message sent from another thread.
+        hook = unsafe { SetWindowsHookExW(WH_GETMESSAGE, Some(run_posted_job), None, thread) }.ok();
+        let is_posted = message != 0
+            && hook.is_some()
+            && unsafe { PostThreadMessageW(thread, message, WPARAM(0), LPARAM(address as isize)) }.is_ok();
+        if is_posted {
+            // This returns once the job has run, or once the thread exits, maybe without having taken it.
+            let _ = unsafe { WaitForMultipleObjects(&[ran.0, exited.0], FALSE, INFINITE) };
         }
+    }
+    // Unless the thread took the job by now, it runs here, and the thread can no longer take it.
+    if let Some(run) = take_posted_job(address, || &job) {
+        run();
     }
     let result = receiver.recv();
     if let Some(hook) = hook {
@@ -75,22 +109,33 @@ pub fn run_on_ui_thread<R: Send>(f: impl FnOnce(Option<HWND>) -> R + Send) -> R 
     }
 }
 
-/// Takes the job to run it, unless something else already took it.
-fn take_job<'a>(job: &Job<'a>) -> Option<Box<dyn FnOnce() + Send + 'a>> {
-    job.lock().unwrap_or_else(PoisonError::into_inner).take()
+/// Unlists our job at `address` and takes it, so that no hook of ours can take it after this. Returns
+/// `None` if it wasn't listed, or if an older copy of this crate already took it. This calls `job`, which
+/// returns that job, only if the job is still listed. The job is alive then, since `run_on_ui_thread`
+/// unlists its job before it returns, and that needs our lock.
+fn take_posted_job<'j, 'a: 'j>(
+    address: usize,
+    job: impl FnOnce() -> &'j Job<'a>,
+) -> Option<Box<dyn FnOnce() + Send + 'a>> {
+    let mut posted = lock(&POSTED);
+    let index = posted.iter().position(|&posted| posted == address)?;
+    posted.swap_remove(index);
+    let run = lock(job()).take();
+    run
 }
 
-/// Runs a posted job on the hooked thread as it takes the job's message off its queue.
+/// Runs a job that we posted on the hooked thread as it takes the job's message off its queue.
 unsafe extern "system" fn run_posted_job(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     if code == HC_ACTION as i32 && wparam.0 == PM_REMOVE.0 as usize {
         let message = &mut *(lparam.0 as *mut MSG);
         let run_message = RUN_MESSAGE.load(Ordering::Relaxed);
         if run_message != 0 && message.message == run_message && message.hwnd.0 == 0 {
-            // SAFETY: `run_on_ui_thread` posted this, and it waits until the job has run.
-            if let Some(run) = take_job(&*(message.lParam.0 as *const Job<'_>)) {
+            let address = message.lParam.0 as usize;
+            // SAFETY: `take_posted_job` only reads a job that we still list, which is alive.
+            if let Some(run) = take_posted_job(address, || &*(address as *const Job<'_>)) {
+                message.message = WM_NULL;
                 run();
             }
-            message.message = WM_NULL;
         }
     }
     CallNextHookEx(HHOOK::default(), code, wparam, lparam)
@@ -109,4 +154,18 @@ fn is_own_window(window: HWND) -> bool {
     window.0 != 0
         && unsafe { GetWindowThreadProcessId(window, Some(&mut process)) } != 0
         && process == unsafe { GetCurrentProcessId() }
+}
+
+/// Locks a mutex, even if a thread panicked while it held it.
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// A handle that we close when we're done with it.
+struct Handle(HANDLE);
+
+impl Drop for Handle {
+    fn drop(&mut self) {
+        let _ = unsafe { CloseHandle(self.0) };
+    }
 }

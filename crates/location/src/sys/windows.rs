@@ -121,16 +121,10 @@ impl Manager {
     }
 
     pub fn update_once(&self) -> Result<()> {
-        #[cfg(not(feature = "async"))]
-        use std::thread::spawn;
-
-        #[cfg(feature = "async")]
-        use tokio::task::spawn_blocking as spawn;
-
         let handler = self.rust_handler.clone();
         let inner_cloned = self.inner.clone();
 
-        spawn(move || {
+        let update = move || {
             if let Ok(handler) = handler.lock() {
                 // Cached-first, then refine; error only if nothing was delivered (never hang).
                 let delivered_cached = match get_cached_location(inner_cloned.as_ref()) {
@@ -142,7 +136,15 @@ impl Manager {
                     Err(e) => if !delivered_cached { handler.error(e); }
                 }
             }
-        });
+        };
+
+        // A thread outside any Tokio runtime can call this too.
+        #[cfg(feature = "async")]
+        if let Ok(runtime) = tokio::runtime::Handle::try_current() {
+            runtime.spawn_blocking(update);
+            return Ok(());
+        }
+        std::thread::spawn(update);
 
         Ok(())
     }

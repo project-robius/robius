@@ -9,7 +9,7 @@ pub enum Error {
     AndroidEnvironment,
     #[cfg(target_os = "android")]
     Java(jni::errors::Error),
-    /// The wasn't started from the main UI thread, as is required.
+    /// Never returned, since every function works from any thread.
     NotMainThread,
     /// A temporary file or other filesystem operation failed.
     Io(std::io::Error),
@@ -43,7 +43,7 @@ impl std::fmt::Display for Error {
             Error::AndroidEnvironment => f.write_str("couldn't access the Android/Java environment"),
             #[cfg(target_os = "android")]
             Error::Java(err) => write!(f, "Java error: {err}"),
-            Error::NotMainThread => f.write_str("must be called from the main UI thread"),
+            Error::NotMainThread => f.write_str("not called from the main UI thread"),
             Error::Io(err) => write!(f, "I/O error: {err}"),
             Error::InvalidFileName => f.write_str("invalid file name"),
             Error::AlreadyOpen => f.write_str("another file picker is already open"),

@@ -18,7 +18,7 @@ pub enum Error {
     /// This is returned for `file:` URIs, and on Android, for `content:` URIs of files
     /// in the media store (such as the Downloads collection) or from a documents provider.
     NotFound,
-    /// The URI was not opened because it must be called on the main UI thread.
+    /// Never returned, since every function works from any thread.
     NotMainThread,
     /// An unknown error occurred.
     ///
