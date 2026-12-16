@@ -45,6 +45,7 @@ const FLAG_REPLACES_ONLY: jint = 1 << 3;
 const FLAG_REPORTS_DISMISSAL: jint = 1 << 4;
 const FLAG_PERSISTENT: jint = 1 << 5;
 const FLAG_GROUP_CONVERSATION: jint = 1 << 6;
+const FLAG_NO_SUGGESTED_ACTIONS: jint = 1 << 7;
 // These must be kept in sync with `Interactions.java`.
 const ACTION_KIND_BUTTON: jint = 0;
 const ACTION_KIND_REPLY: jint = 1;
@@ -618,6 +619,7 @@ fn prepare_post<'local>(
         (options.reports_dismissal, FLAG_REPORTS_DISMISSAL),
         (options.persistent, FLAG_PERSISTENT),
         (is_group_conversation, FLAG_GROUP_CONVERSATION),
+        (options.hides_suggested_actions, FLAG_NO_SUGGESTED_ACTIONS),
     ]);
     // -1 without progress, 0 when indeterminate; a `current` past `total` just means done.
     let (progress_current, progress_total) = match options.progress {

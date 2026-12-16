@@ -215,6 +215,14 @@ impl Notification {
         self
     }
 
+    /// Lets the OS add buttons that it suggests from the text, like one that opens what looks
+    /// like a web address in it. It does by default; only Android 10 and newer suggest any.
+    #[must_use]
+    pub fn set_suggested_actions(mut self, suggested_actions: bool) -> Self {
+        self.options.hides_suggested_actions = !suggested_actions;
+        self
+    }
+
     /// Shows it at `time` instead of now.
     #[must_use]
     pub fn set_scheduled_time(mut self, time: SystemTime) -> Self {
@@ -490,6 +498,7 @@ pub(crate) struct NotificationOptions {
     pub(crate) persistent: bool,
     pub(crate) lock_screen_visibility: Option<LockScreenVisibility>,
     pub(crate) bypass_dnd: bool,
+    pub(crate) hides_suggested_actions: bool,
     pub(crate) scheduled_time: Option<SystemTime>,
 }
 
