@@ -265,9 +265,18 @@ public class FilePickerFragment extends Fragment {
         if (transaction == null) {
             transaction = activity.getFragmentManager().beginTransaction();
         }
-        transaction
-                .add(fragment, FRAGMENT_TAG)
-                .commitNowAllowingStateLoss();
+        try {
+            transaction
+                    .add(fragment, FRAGMENT_TAG)
+                    .commitNowAllowingStateLoss();
+        } catch (Throwable t) {
+            // The fragment may hold the pointer by now (e.g., if its `onResume` threw),
+            // so we deliver the error here, just once, instead of throwing to Rust.
+            long callback = fragment.claimCallback();
+            if (callback != 0) {
+                rustCallback(callback, RESULT_ERROR, null, null, null, -1);
+            }
+        }
         return true;
     }
 

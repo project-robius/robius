@@ -51,8 +51,8 @@ const CALLBACK_QUEUE_CAPACITY: usize = 64;
 const ACCURACY_CITY: u32 = 2;
 const ACCURACY_EXACT: u32 = 5;
 
-/// All blocking zbus work happens on this thread, so we don't care what async runtime (if any)
-/// the app uses.
+/// None of the blocking zbus work happens on the caller's thread, so we don't care what async
+/// runtime (if any) the app uses.
 pub(crate) struct Manager {
     commands: SyncSender<Command>,
     shutdown: Arc<AtomicBool>,

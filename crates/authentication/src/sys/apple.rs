@@ -62,6 +62,19 @@ impl Context {
             Error::from(LAError(err.code()))
         })?;
 
+        // Apple says calling canEvaluatePolicy in the reply block can deadlock,
+        // and the callback may call authenticate again, which calls it first.
+        // So the block just sends the result to a new thread for the callback.
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::Builder::new()
+            .name("robius-authentication".into())
+            .spawn(move || {
+                if let Ok(result) = rx.recv() {
+                    callback(result);
+                }
+            })
+            .map_err(|_| Error::Unavailable)?;
+
         // The eval is async and the context has to stay alive until the reply
         // fires, so move a strong ref into the block.
         let context_keepalive = context.clone();
@@ -78,9 +91,7 @@ impl Context {
                         Error::from(laerror)
                     }
                 });
-            // This runs on a framework queue, so don't let a panicking callback
-            // unwind across the ObjC frame.
-            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| callback(arg)));
+            let _ = tx.send(arg);
         });
 
         unsafe {

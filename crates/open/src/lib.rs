@@ -110,11 +110,16 @@ impl<'a, 'b> Uri<'a, 'b> {
     /// the URI was successfully opened by the system.
     /// For that purpose, the given `on_completion` callback will be called
     /// with a boolean indicating whether the URI was successfully opened.
-    /// Note that the callback may be not be called at all,
-    /// but should typically be called upon success.
+    /// If this returns an error, the callback is called with `false` before this returns,
+    /// or not at all.
     ///
     /// Thus, the URI was *not* successfully opened if this function returns an error,
     /// **OR** if the `on_completion` callback is invoked with `false`.
+    ///
+    /// The callback runs on the calling thread before this returns, except:
+    /// - On iOS, it runs on the main thread: for a `file:` URI, before this returns,
+    ///   and for any other URI, asynchronously, once the system has tried to open it.
+    /// - On Linux, it runs on a new thread, once `xdg-open` exits.
     ///
     /// If the URI is for a local file that doesn't exist, this returns [Error::NotFound]
     /// (see [the crate-level docs](crate#opening-local-files)).

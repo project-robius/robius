@@ -72,8 +72,8 @@ pub(crate) fn cached_location_is_recent(time: Option<SystemTime>) -> bool {
 /// Any thread can call these functions, and on Linux that includes a handler callback.
 /// On Android and Windows, though, a `Manager` isn't `Send`, so it stays on the thread that created it.
 ///
-/// As soon as the handler is registered, it may receive updates immediately,
-/// even if `update_once` or `start_updates` are not called.
+/// The handler gets no locations until `update_once` or `start_updates` is called,
+/// and any error it gets before then comes from `request_authorization`.
 /// When the manager is dropped, the handler is no longer guaranteed to receive updates.
 pub struct Manager {
     inner: sys::Manager,

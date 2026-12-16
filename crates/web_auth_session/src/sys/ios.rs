@@ -71,7 +71,7 @@ impl PresentationContextProvider {
     }
 }
 
-// Heap state we leak past start() and reclaim when the completion fires.
+// Heap state we leak past start() and reclaim once the session ends.
 // Holds the session retain so iOS doesn't drop it on us, and the context
 // provider retain since the session stores it weakly.
 struct PendingSession {
@@ -80,19 +80,12 @@ struct PendingSession {
     _context_provider: Retained<PresentationContextProvider>,
 }
 
-// Pointer the completion block carries. Only touched on main, so the
-// !Send retains inside don't matter; we just need the pointer Send/Sync.
+// Pointer the completion block and cancel handle carry. Only dereferenced on
+// main, so the !Send retains inside don't matter; we just need it Send/Sync.
 #[derive(Clone, Copy)]
 struct SendStatePtr(*mut PendingSession);
 unsafe impl Send for SendStatePtr {}
 unsafe impl Sync for SendStatePtr {}
-
-// Same trick for the cancel handle's session pointer. The actual deref
-// happens on main (cancel dispatches there before touching it).
-#[derive(Clone, Copy)]
-struct SendSessionPtr(*mut ASWebAuthenticationSession);
-unsafe impl Send for SendSessionPtr {}
-unsafe impl Sync for SendSessionPtr {}
 
 /// Platform-specific handle behind `crate::AuthSessionHandle`.
 #[derive(Clone)]
@@ -101,14 +94,14 @@ pub(crate) struct Handle {
 }
 
 struct HandleState {
-    // True once the completion handler has run. cancel() checks this on
-    // main before touching session_ptr; both run on main, so no race.
+    // Set on main by whichever of finish() and cancel() claims the state
+    // first. The other one then leaves the state alone.
     fired: Arc<AtomicBool>,
     // True after we've dispatched cancel; debounces extra cancel() calls.
     cancel_dispatched: AtomicBool,
-    // Pointer to the session held alive by `PendingSession`. Valid while
-    // `fired` is false.
-    session_ptr: SendSessionPtr,
+    // Same pointer the completion block carries. Only whoever claims the
+    // state through `fired` may dereference it.
+    state_ptr: SendStatePtr,
 }
 
 impl Handle {
@@ -117,19 +110,45 @@ impl Handle {
             return;
         }
         let state = self.state.clone();
-        // session.cancel must run on main. Dispatch async so we don't
+        // This must run on main, like finish(). Dispatch async so we don't
         // block the caller, and so we don't deadlock if cancel() got
         // called from inside another main-queue task.
         DispatchQueue::main().exec_async(move || {
-            // If completion already fired, the session is gone and we
-            // must skip. Both on main, so no race with the block's swap.
-            if !state.fired.load(Ordering::SeqCst) {
-                // SAFETY: fired is false, so PendingSession still holds the
-                // session retain and session_ptr is valid.
-                unsafe { (*state.session_ptr.0).cancel() };
+            // Claim the state before cancelling, so a completion that runs
+            // during the cancel can't report anything else.
+            if state.fired.swap(true, Ordering::SeqCst) {
+                return;
             }
+            // SAFETY: state_ptr came from Box::into_raw, the atomic ensures
+            // we're the only reclaimer, and we're on main.
+            let pending: PendingSession = *unsafe { Box::from_raw(state.state_ptr.0) };
+            if let Some(session) = &pending.session {
+                unsafe { session.cancel() };
+            }
+            // Apple doesn't promise to run the completion handler after
+            // cancel, so report the cancel here. This runs in a dispatch
+            // callback, so don't let a panic unwind out of it.
+            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                (pending.on_completion)(Err(Error::UserCancelled))
+            }));
         });
     }
+}
+
+// Hands `result` to on_completion and frees the state, unless that already
+// happened. Only call this on main.
+fn finish(fired: &AtomicBool, state_ptr: SendStatePtr, result: Result<String>) {
+    if fired.swap(true, Ordering::SeqCst) {
+        return;
+    }
+    // SAFETY: state_ptr came from Box::into_raw, the atomic ensures
+    // we're the only reclaimer, and we're on main.
+    let state: PendingSession = *unsafe { Box::from_raw(state_ptr.0) };
+    // This can run in a dispatch callback or in iOS's completion block, so
+    // don't let a panic unwind out of it.
+    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| (state.on_completion)(result)));
+    // state drops here, releasing the session and context-provider
+    // retains so they can deallocate.
 }
 
 pub(crate) fn start<F>(
@@ -160,19 +179,14 @@ where
         });
         let state_ptr = SendStatePtr(Box::into_raw(state));
 
-        // Apple says completion fires at most once, but the start-failed
-        // path below also wants to claim state, so gate both with `fired`.
+        // The completion block, cancel() and the start-failed path below can
+        // each claim state, so gate them all with `fired`.
         let fired = Arc::new(AtomicBool::new(false));
         let fired_block = fired.clone();
 
         let block = RcBlock::new(move |callback_url: *mut NSURL, error: *mut NSError| {
-            if fired_block.swap(true, Ordering::SeqCst) {
-                return;
-            }
-            // SAFETY: state_ptr came from Box::into_raw, the atomic ensures
-            // we're the only reclaimer, and we're on main.
-            let state: PendingSession = *unsafe { Box::from_raw(state_ptr.0) };
-
+            // Apple doesn't say which thread runs this. Read the arguments
+            // now, while they're valid, then finish on main.
             let result = if !error.is_null() {
                 let err = unsafe { &*error };
                 let domain = err.domain();
@@ -199,9 +213,12 @@ where
                 Err(Error::Unknown)
             };
 
-            (state.on_completion)(result);
-            // state drops here, releasing the session and context-provider
-            // retains so they can deallocate.
+            let fired = fired_block.clone();
+            if MainThreadMarker::new().is_some() {
+                finish(&fired, state_ptr, result);
+            } else {
+                DispatchQueue::main().exec_async(move || finish(&fired, state_ptr, result));
+            }
         });
 
         // The completion-handler param is `*mut Block<dyn Fn(...)>` under
@@ -229,10 +246,6 @@ where
             unsafe { session.setPrefersEphemeralWebBrowserSession(true) };
         }
 
-        // Grab the session pointer for the cancel handle now, so cancel
-        // doesn't have to chase Box->Option->Retained on its hot path.
-        let session_ptr = SendSessionPtr(Retained::as_ptr(&session) as *mut _);
-
         // Stash the session retain so ARC keeps it alive until completion.
         unsafe {
             (*state_ptr.0).session = Some(session.clone());
@@ -240,13 +253,10 @@ where
 
         let started = unsafe { session.start() };
         if !started {
-            // Apple won't fire completion if start() returned NO, so we
+            // Apple doesn't say completion fires if start() returned NO, so we
             // have to reclaim state_ptr ourselves. The atomic guards
             // against a stray late completion double-freeing.
-            if !fired.swap(true, Ordering::SeqCst) {
-                let state: PendingSession = *unsafe { Box::from_raw(state_ptr.0) };
-                (state.on_completion)(Err(Error::Unknown));
-            }
+            finish(&fired, state_ptr, Err(Error::Unknown));
             return Err(Error::Unknown);
         }
 
@@ -254,7 +264,7 @@ where
             state: Arc::new(HandleState {
                 fired,
                 cancel_dispatched: AtomicBool::new(false),
-                session_ptr,
+                state_ptr,
             }),
         })
     })

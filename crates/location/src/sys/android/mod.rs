@@ -27,7 +27,9 @@ const FINE_LOCATION_PERMISSION: &str = "android.permission.ACCESS_FINE_LOCATION"
 const PERMISSION_GRANTED: i32 = 0;
 
 /// Shared via `Arc` with the Java `LocationCallback` and permission fragment. Each raw `Arc` ref we
-/// hand to Java gets freed exactly once, and everything runs on the main thread.
+/// hand to Java gets freed at most once: `drop` leaks the `LocationCallback`'s if it can't drain it.
+/// `Manager` methods and `drop` make their JNI calls on the caller's thread, and Java calls back into
+/// Rust on the main thread.
 pub(super) struct Shared {
     handler: Box<dyn Handler>,
     /// The Java `LocationCallback`. Set once in `new`, before any callback could use it.
@@ -50,7 +52,8 @@ struct Pending {
 
 pub struct Manager {
     shared: Arc<Shared>,
-    /// The `Arc` ref we handed to the Java `LocationCallback`; freed once in `drop`.
+    /// The `Arc` ref we handed to the Java `LocationCallback`. Only `drop` frees it, and only after
+    /// draining the callback.
     location_callback_ptr: *const Shared,
 }
 
@@ -71,12 +74,10 @@ impl Manager {
         // An owning `Arc` ref for the Java `LocationCallback`; freed in `drop`.
         let location_callback_ptr = Arc::into_raw(shared.clone());
 
-        let global = robius_android_env::with_activity(|env, _| {
+        let global = with_activity(|env, _| {
             let callback = construct_callback(env, location_callback_ptr)?;
             env.new_global_ref(callback).map_err(Error::from)
-        })
-        .map_err(|_| Error::AndroidEnvironment)
-        .and_then(|x| x);
+        });
 
         let global = match global {
             Ok(global) => global,
@@ -98,7 +99,7 @@ impl Manager {
 
     pub fn request_authorization(&self, _access: Access, accuracy: Accuracy) -> Result<()> {
         *self.accuracy_slot() = accuracy;
-        robius_android_env::with_activity(|env, activity| {
+        with_activity(|env, activity| {
             // Already allowed (coarse or fine)? Nothing to ask for. Coarse-only counts as enough even
             // for a `Precise` request, so we don't nag the user every call.
             if has_location_permission(env, activity)? {
@@ -106,12 +107,10 @@ impl Manager {
             }
             self.launch_permission_request(env, activity, accuracy)
         })
-        .map_err(|_| Error::AndroidEnvironment)
-        .and_then(|x| x)
     }
 
     pub fn update_once(&self) -> Result<()> {
-        robius_android_env::with_activity(|env, context| {
+        with_activity(|env, context| {
             if has_location_permission(env, context)? {
                 run_update_once(env, context, &self.shared)
             } else {
@@ -120,12 +119,10 @@ impl Manager {
                 self.launch_permission_request(env, context, self.accuracy())
             }
         })
-        .map_err(|_| Error::AndroidEnvironment)
-        .and_then(|x| x)
     }
 
     pub fn start_updates(&self) -> Result<()> {
-        robius_android_env::with_activity(|env, context| {
+        with_activity(|env, context| {
             if has_location_permission(env, context)? {
                 run_start_updates(env, context, &self.shared)
             } else {
@@ -134,17 +131,13 @@ impl Manager {
                 self.launch_permission_request(env, context, self.accuracy())
             }
         })
-        .map_err(|_| Error::AndroidEnvironment)
-        .and_then(|x| x)
     }
 
     pub fn stop_updates(&self) -> Result<()> {
         // Cancel a deferred `start_updates` so a later grant doesn't start updates after a stop.
         self.pending().start_updates = false;
 
-        robius_android_env::with_activity(|env, context| run_remove_updates(env, context, &self.shared))
-            .map_err(|_| Error::AndroidEnvironment)
-            .and_then(|x| x)
+        with_activity(|env, context| run_remove_updates(env, context, &self.shared))
     }
 
     fn pending(&self) -> std::sync::MutexGuard<'_, Pending> {
@@ -208,7 +201,7 @@ impl Drop for Manager {
 
         // Clean up as best we can (Drop must not panic). Draining the callback makes sure it's
         // finished, so it's safe to free its `Arc` ref below.
-        let drained = robius_android_env::with_activity(|env, context| {
+        let drained = with_activity(|env, context| {
             let _ = run_remove_updates(env, context, &self.shared);
 
             if let Some(callback) = self.shared.callback.get() {
@@ -226,6 +219,7 @@ impl Drop for Manager {
             if self.shared.requesting.load(Ordering::SeqCst) {
                 let _ = remove_permission_fragment(env, context);
             }
+            Ok(())
         })
         .is_ok();
 
@@ -233,9 +227,27 @@ impl Drop for Manager {
             // SAFETY: the drain waited for `rust_callback` to finish, so it's safe to free the `new` `into_raw` ref.
             unsafe { drop(Arc::from_raw(self.location_callback_ptr)) };
         }
-        // Otherwise the activity was gone and we couldn't make sure the callback had finished, so
-        // leaking this ref is the safe choice.
+        // Otherwise we couldn't make sure the callback had finished (e.g., the activity was gone),
+        // so leaking this ref is the safe choice.
     }
+}
+
+/// Runs `f` with the JNI env and the current activity, for `Manager` methods and `drop`.
+///
+/// Callbacks from Java don't need this, as JNI frees their local references once they return.
+fn with_activity<T>(f: impl FnOnce(&mut JNIEnv<'_>, &JObject<'_>) -> Result<T>) -> Result<T> {
+    robius_android_env::with_activity(|env, activity| {
+        // A thread that native code attached keeps its local references until it detaches,
+        // so we free the ones `f` makes.
+        let result = env.with_local_frame(16, |env| f(env, activity));
+        // Don't leave a Java exception pending, as this thread may make more JNI calls.
+        if matches!(env.exception_check(), Ok(true)) {
+            let _ = env.exception_clear();
+        }
+        result
+    })
+    .map_err(|_| Error::AndroidEnvironment)
+    .and_then(|x| x)
 }
 
 /// Runs a held location request, sending any failure to the handler (there's no caller to return an

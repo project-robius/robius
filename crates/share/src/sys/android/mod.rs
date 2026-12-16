@@ -15,8 +15,16 @@ const RESULT_NOT_FOUND: i32 = 3;
 pub(crate) fn share(options: ShareOptions) -> Result<()> {
     validate_android_items(&options)?;
 
-    let result =
-        robius_android_env::with_activity(|env, activity| share_inner(env, activity, &options));
+    let result = robius_android_env::with_activity(|env, activity| {
+        // A thread that native code attached keeps its local references until it detaches,
+        // so we free ours here.
+        let result = env.with_local_frame(16, |env| share_inner(env, activity, &options));
+        // Don't leave a Java exception pending, as this thread may make more JNI calls.
+        if matches!(env.exception_check(), Ok(true)) {
+            let _ = env.exception_clear();
+        }
+        result
+    });
 
     match result {
         Ok(inner) => inner,

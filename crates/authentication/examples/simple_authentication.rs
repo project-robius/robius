@@ -3,9 +3,10 @@
 //! `Context::authenticate()` is asynchronous: it returns immediately after *starting*
 //! authentication and delivers the final result via the callback.
 //!
-//! **In GUI applications**, you typically do not need any additional synchronization.
+//! **In GUI applications**, you typically do not need to wait for the callback.
 //! The application's event loop keeps the process alive while the user interacts with
-//! the authentication prompt.
+//! the authentication prompt. The callback may run on another thread, though, so send
+//! its result to the thread that runs your UI code.
 //!
 //! ```no_run
 //! let context = Context::new(());
@@ -20,15 +21,16 @@
 //! # Why this example uses `mpsc::channel()`
 //!
 //! This file is a CLI-style demo. Without an event loop, `main()` would exit before the
-//! authentication completes (especially on Linux where the polkit check runs in the
-//! background). We therefore use an `mpsc::channel()` to wait for the callback.
+//! authentication completes, so we use an `mpsc::channel()` to wait for the callback.
+//! Don't wait like this on Android's main thread: the callback runs on that thread,
+//! so the wait would never end.
 //!
 //! # Linux notes
 //!
 //! - Ensure the polkit policy file is installed for the chosen `action_id`
 //!   (see README: "Usage on Linux").
 //! - Ensure a polkit authentication agent is running in the current desktop session,
-//!   otherwise no prompt will appear and the request will fail with `NoAgent`/`Unavailable`.
+//!   otherwise no prompt will appear and the request will fail with `Unavailable`.
 
 use std::sync::mpsc;
 

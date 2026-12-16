@@ -372,10 +372,11 @@ replies) arrives as `Activated`, so the app opens the conversation instead.
 
 - Both handlers and every callback run on the crate's callback thread
   (`robius-notifications-callbacks`), one at a time, never on the caller's
-  thread or an OS thread. A panic in one doesn't stop the next, though with
-  `panic = "abort"` it ends the process. Interactions and callbacks (such as
-  `show_then`'s) aren't ordered relative to each other. Long work belongs on
-  the app's own threads, together with its `Completion`.
+  thread or an OS thread, so none may wait for another. A panic in one doesn't
+  stop the next, though with `panic = "abort"` it ends the process.
+  Interactions and callbacks (such as `show_then`'s) aren't ordered relative to
+  each other. Long work belongs on the app's own threads, together with its
+  `Completion`.
 - OS calls run on the crate's OS thread (`robius-notifications-os`), in the
   order the app made them, also across threads: one task's calls across
   awaits, or a UI action handled after a task's message. The exception is a
@@ -386,8 +387,10 @@ replies) arrives as `Activated`, so the app opens the conversation instead.
   running instance is frozen), `unregister_app` (for uninstallers) and
   `on_app_exit` (at most 2 seconds). Everything else checks its arguments and
   returns.
-- Dropping a `UiHandlerGuard` waits for a UI handler call in progress, so no
-  interaction lands in a UI that's going away.
+- Dropping a `UiHandlerGuard` anywhere but on the callback thread waits for a
+  UI handler call in progress, so no interaction lands in a UI that's going
+  away. Don't drop it on a thread the UI handler may be waiting for, e.g. the
+  main thread while the handler calls another `robius` crate that waits for it.
 - `Ok` means the call was valid and its work is queued. The OS's answer goes to
   the call's callback (`show_then`, `request_permission`,
   `get_notification_settings`, `get_active_notification_ids`) or, for calls

@@ -8,7 +8,8 @@ pub enum Error {
     /// Never returned, since every function works from any thread.
     NotMainThread,
     /// The user cancelled the authentication session, or dismissed the
-    /// presented sheet without completing it.
+    /// presented sheet without completing it, or the app cancelled it with
+    /// [`AuthSessionHandle::cancel`](crate::AuthSessionHandle::cancel).
     UserCancelled,
     /// The OS reported an authentication error.
     ///
@@ -25,7 +26,7 @@ impl std::fmt::Display for Error {
         match self {
             Error::MalformedUri => f.write_str("malformed authorization URL"),
             Error::NotMainThread => f.write_str("not called from the main UI thread"),
-            Error::UserCancelled => f.write_str("user cancelled the authentication session"),
+            Error::UserCancelled => f.write_str("the authentication session was cancelled"),
             Error::AuthFailed(msg) => write!(f, "authentication failed: {msg}"),
             Error::Unsupported => f.write_str("web authentication sessions are not supported on this platform"),
             Error::Unknown => f.write_str("unknown error"),

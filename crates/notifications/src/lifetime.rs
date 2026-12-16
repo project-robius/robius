@@ -112,7 +112,8 @@ pub(crate) fn queue_idle_check() {
     }
 }
 
-/// On Windows, hands new clicks to the next launch until a UI handler is set again.
+/// On Windows, in an app that called `register_app`, hands new clicks to the next launch until a UI
+/// handler is set again.
 pub(crate) fn pause_while_ui_gone() {
     if sys::EXITS_WITH_UI && sys::ensure_available().is_ok() {
         PAUSED_WHILE_UI_GONE.store(true, SeqCst);

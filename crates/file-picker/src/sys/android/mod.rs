@@ -26,18 +26,27 @@ fn android_start_location_dir(location: Option<StartLocation>) -> Option<&'stati
     }
 }
 
+/// Runs `f` with the JNI env and the current activity.
+fn with_activity<T>(f: impl FnOnce(&mut JNIEnv<'_>, &JObject<'_>) -> Result<T>) -> Result<T> {
+    robius_android_env::with_activity(|env, activity| {
+        // A thread that native code attached keeps its local references until it detaches,
+        // so we free the ones `f` makes.
+        let result = env.with_local_frame(16, |env| f(env, activity));
+        // Don't leave a Java exception pending, as this thread may make more JNI calls.
+        if matches!(env.exception_check(), Ok(true)) {
+            let _ = env.exception_clear();
+        }
+        result
+    })
+    .unwrap_or(Err(Error::AndroidEnvironment))
+}
+
 pub(crate) fn pick_file(options: DialogOptions, on_completion: DialogCallback) -> Result<()> {
     show(options, false, None, on_completion)
 }
 
 pub(crate) fn read_uri_bytes(uri: &str) -> Result<Vec<u8>> {
-    let result = robius_android_env::with_activity(
-        |env, activity| read_uri_bytes_inner(env, activity, uri)
-    );
-    match result {
-        Ok(inner) => inner,
-        Err(_) => Err(Error::AndroidEnvironment),
-    }
+    with_activity(|env, activity| read_uri_bytes_inner(env, activity, uri))
 }
 
 fn read_uri_bytes_inner(
@@ -79,23 +88,12 @@ fn read_uri_bytes_inner(
 }
 
 pub(crate) fn app_temp_dir() -> Result<PathBuf> {
-    let result =
-        robius_android_env::with_activity(|env, activity| app_cache_dir_inner(env, activity));
-    match result {
-        Ok(inner) => inner,
-        Err(_) => Err(Error::AndroidEnvironment),
-    }
+    with_activity(app_cache_dir_inner)
 }
 
 pub(crate) fn copy_uri_to_path(uri: &str, dest: &Path) -> Result<()> {
     let dest = dest.to_str().ok_or(Error::InvalidFileName)?;
-    let result = robius_android_env::with_activity(|env, activity| {
-        copy_uri_to_path_inner(env, activity, uri, dest)
-    });
-    match result {
-        Ok(inner) => inner,
-        Err(_) => Err(Error::AndroidEnvironment),
-    }
+    with_activity(|env, activity| copy_uri_to_path_inner(env, activity, uri, dest))
 }
 
 fn copy_uri_to_path_inner(
@@ -161,8 +159,8 @@ pub(crate) fn save_data(
 
     let callback_ptr = Box::into_raw(Box::new(on_completion));
 
-    let res = robius_android_env::with_activity(|env, activity| {
-        let result = save_data_inner(
+    let result = with_activity(|env, activity| {
+        save_data_inner(
             env,
             activity,
             callback_ptr,
@@ -172,23 +170,13 @@ pub(crate) fn save_data(
             options.title.as_deref(),
             android_start_location_dir(options.start_location),
             (*data).as_ref(),
-        );
-        if result.is_err() {
-            // SAFETY: Java will not receive this pointer if `save_data_inner` fails.
-            let _ = unsafe { Box::from_raw(callback_ptr) };
-        }
-        result
+        )
     });
-
-    match res {
-        Ok(result) => result,
-        Err(_) => {
-            // SAFETY: Java will not receive this pointer if we failed to get
-            // the Android environment.
-            let _ = unsafe { Box::from_raw(callback_ptr) };
-            Err(Error::AndroidEnvironment)
-        }
+    if result.is_err() {
+        // SAFETY: Java will not receive this pointer if `save_data_inner` fails or never runs.
+        let _ = unsafe { Box::from_raw(callback_ptr) };
     }
+    result
 }
 
 pub(crate) fn pick_media(
@@ -198,24 +186,14 @@ pub(crate) fn pick_media(
 ) -> Result<()> {
     let callback_ptr = Box::into_raw(Box::new(on_completion));
 
-    let res = robius_android_env::with_activity(|env, activity| {
-        let result = pick_media_inner(env, activity, callback_ptr, media_kind, options.title);
-        if result.is_err() {
-            // SAFETY: Java will not receive this pointer if `pick_media_inner` fails.
-            let _ = unsafe { Box::from_raw(callback_ptr) };
-        }
-        result
+    let result = with_activity(|env, activity| {
+        pick_media_inner(env, activity, callback_ptr, media_kind, options.title)
     });
-
-    match res {
-        Ok(result) => result,
-        Err(_) => {
-            // SAFETY: Java will not receive this pointer if we failed to get
-            // the Android environment.
-            let _ = unsafe { Box::from_raw(callback_ptr) };
-            Err(Error::AndroidEnvironment)
-        }
+    if result.is_err() {
+        // SAFETY: Java will not receive this pointer if `pick_media_inner` fails or never runs.
+        let _ = unsafe { Box::from_raw(callback_ptr) };
     }
+    result
 }
 
 pub(crate) fn save_to_downloads(
@@ -286,20 +264,13 @@ fn start_save_to_downloads(
 ) -> std::result::Result<(), (Error, DialogCallback)> {
     let callback_ptr = Box::into_raw(Box::new(on_completion));
 
-    let result = robius_android_env::with_activity(|env, activity| {
-        let result = save_to_downloads_inner(env, activity, callback_ptr, file_name, mime_type, source_path);
-        if result.is_err() {
-            // Don't leave a Java exception pending, as this thread may make more JNI calls,
-            // e.g., if `on_completion` falls back to showing a save dialog.
-            let _ = env.exception_clear();
-        }
-        result
-    })
-    .unwrap_or(Err(Error::AndroidEnvironment));
+    let result = with_activity(|env, activity| {
+        save_to_downloads_inner(env, activity, callback_ptr, file_name, mime_type, source_path)
+    });
 
     result.map_err(|error| {
         // SAFETY: Java will not receive this pointer if `save_to_downloads_inner` fails
-        // or if we failed to get the Android environment.
+        // or never runs.
         let on_completion = unsafe { Box::from_raw(callback_ptr) };
         (error, *on_completion)
     })
@@ -313,24 +284,14 @@ fn show(
 ) -> Result<()> {
     let callback_ptr = Box::into_raw(Box::new(on_completion));
 
-    let res = robius_android_env::with_activity(|env, activity| {
-        let result = show_inner(env, activity, options, save, source_path, callback_ptr);
-        if result.is_err() {
-            // SAFETY: Java will not receive this pointer if `show_inner` fails.
-            let _ = unsafe { Box::from_raw(callback_ptr) };
-        }
-        result
+    let result = with_activity(|env, activity| {
+        show_inner(env, activity, options, save, source_path, callback_ptr)
     });
-
-    match res {
-        Ok(result) => result,
-        Err(_) => {
-            // SAFETY: Java will not receive this pointer if we failed to get
-            // the Android environment.
-            let _ = unsafe { Box::from_raw(callback_ptr) };
-            Err(Error::AndroidEnvironment)
-        }
+    if result.is_err() {
+        // SAFETY: Java will not receive this pointer if `show_inner` fails or never runs.
+        let _ = unsafe { Box::from_raw(callback_ptr) };
     }
+    result
 }
 
 fn show_inner(

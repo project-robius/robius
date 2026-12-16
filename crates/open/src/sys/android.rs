@@ -33,7 +33,9 @@ impl<'a, 'b> Uri<'a, 'b> {
         let action = self.action;
         let uri = self.inner;
         let res = robius_android_env::with_activity(|env, current_activity| {
-            let outcome = open_intent(env, current_activity, action, uri);
+            // A thread that native code attached keeps its local references until it detaches,
+            // so we free ours here.
+            let outcome = env.with_local_frame(16, |env| open_intent(env, current_activity, action, uri));
             // Clear any pending exceptions to avoid misinterpreting stale/wrong exceptions.
             if matches!(env.exception_check(), Ok(true)) {
                 let _ = env.exception_clear();

@@ -32,10 +32,17 @@
 //!   * If the d-bus portal doesn't work or isn't available, it falls back to `xdg-open`.
 //!
 //! ## Completion
-//! * On macOS, iOS, and Windows, a successful `share()` means the native share sheet
-//!   was presented.
-//! * On Android and Linux, the share request is fire-and-forget, so a successful
-//!   return value means that the request was dispatched, not that anything was shown.
+//! What a successful `share()` means depends on the platform:
+//! * On iOS, the main thread asked UIKit to present the share sheet.
+//! * On macOS, the main thread made the share picker, and queued it to be shown.
+//! * On Windows, the system accepted the request to show its Share UI.
+//! * On Android, a call from the main thread is fire-and-forget: success only means
+//!   that a background thread started to prepare the share, and errors after that,
+//!   in preparing it or in starting the chooser, aren't reported. A call from any
+//!   other thread isn't: its success means that the share was prepared on that thread,
+//!   and that the main thread then started the chooser.
+//! * On Linux, the share request is fire-and-forget, so a successful return value
+//!   means that the request was dispatched, not that anything was shown.
 //!
 //! ## Examples
 //!
@@ -163,7 +170,8 @@ impl ShareSheet {
 
     /// Shows the native share sheet.
     ///
-    /// The returned result only indicates whether the share sheet was presented.
+    /// What a successful result means depends on the platform
+    /// (see [the crate-level docs](crate#completion)).
     /// It does not indicate whether the user chose a target or completed sharing.
     ///
     /// If a file attachment doesn't exist, this returns an [`Error::Io`] whose kind is
