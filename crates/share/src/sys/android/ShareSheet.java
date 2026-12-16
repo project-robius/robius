@@ -35,8 +35,6 @@ import java.nio.file.attribute.BasicFileAttributes;
 import java.util.ArrayList;
 import java.util.Locale;
 import java.util.UUID;
-import java.util.concurrent.CountDownLatch;
-import java.util.concurrent.atomic.AtomicInteger;
 
 public class ShareSheet {
     private static final int RESULT_OK = 0;
@@ -140,30 +138,16 @@ public class ShareSheet {
         if (Looper.myLooper() == Looper.getMainLooper()) {
             return launchPreparedShare(activity, title, subject, payload);
         }
-
-        AtomicInteger result = new AtomicInteger(RESULT_ERROR);
-        CountDownLatch uiThreadFinished = new CountDownLatch(1);
-        activity.runOnUiThread(() -> {
-            try {
-                result.set(launchPreparedShare(activity, title, subject, payload));
-            } finally {
-                uiThreadFinished.countDown();
-            }
-        });
-
-        boolean interrupted = false;
-        while (true) {
-            try {
-                uiThreadFinished.await();
-                break;
-            } catch (InterruptedException e) {
-                interrupted = true;
-            }
+        if (activity.isFinishing() || activity.isDestroyed()) {
+            return RESULT_ERROR;
         }
-        if (interrupted) {
-            Thread.currentThread().interrupt();
-        }
-        return result.get();
+
+        // Don't wait for the UI thread: with android-activity, it can be waiting for the app's
+        // main thread (e.g., while the Activity pauses), so waiting here could deadlock.
+        // As when sharing from the UI thread, a failure to launch the share sheet then goes
+        // unreported, but launching the system chooser practically never fails.
+        activity.runOnUiThread(() -> launchPreparedShare(activity, title, subject, payload));
+        return RESULT_OK;
     }
 
     /** @throws FileNotFoundException if a file to share doesn't exist. */

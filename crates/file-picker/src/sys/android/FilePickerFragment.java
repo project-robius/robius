@@ -9,7 +9,7 @@ package robius.file_picker;
 import android.Manifest;
 import android.app.Activity;
 import android.app.Fragment;
-import android.app.FragmentTransaction;
+import android.app.FragmentManager;
 import android.content.ActivityNotFoundException;
 import android.content.ContentResolver;
 import android.content.ContentValues;
@@ -20,6 +20,7 @@ import android.database.Cursor;
 import android.media.MediaScannerConnection;
 import android.net.Uri;
 import android.os.Build;
+import android.os.Bundle;
 import android.os.Looper;
 import android.provider.DocumentsContract;
 import android.provider.OpenableColumns;
@@ -32,10 +33,7 @@ import java.io.FileOutputStream;
 import java.io.InputStream;
 import java.io.IOException;
 import java.io.OutputStream;
-import java.util.List;
 import java.util.Locale;
-import java.util.concurrent.CountDownLatch;
-import java.util.concurrent.atomic.AtomicBoolean;
 
 public class FilePickerFragment extends Fragment {
     private static final int REQUEST_CODE = 0x526f;
@@ -46,6 +44,7 @@ public class FilePickerFragment extends Fragment {
     private static final int MEDIA_KIND_PHOTO_OR_VIDEO = 3;
     private static final int API_Q = 29;
     private static final String FRAGMENT_TAG = "robius.file_picker.FilePickerFragment";
+    private static final String HOST_TAG = "robius.file_picker.FilePickerHost";
     private static final String ACTION_PICK_IMAGES = "android.provider.action.PICK_IMAGES";
     private static final String COLUMN_DISPLAY_NAME = "_display_name";
     private static final String COLUMN_MIME_TYPE = "mime_type";
@@ -65,6 +64,13 @@ public class FilePickerFragment extends Fragment {
     private String initialLocationDir;
     private int mediaKind;
     private boolean launched;
+    // The plain framework fragment that this picker is a child of (see `addFragment`).
+    private Fragment host;
+    private FragmentManager manager;
+    private FragmentManager.FragmentLifecycleCallbacks lifecycle;
+
+    /** The picker that holds a callback, if any. Only one can be open at a time. */
+    private static FilePickerFragment current;
 
     /*
      * The name and signature of this function must be kept in sync with `RUST_CALLBACK_NAME`,
@@ -208,66 +214,56 @@ public class FilePickerFragment extends Fragment {
         return true;
     }
 
+    /**
+     * Shows `fragment`'s picker, unless one is already open.
+     *
+     * This never waits for the UI thread: with android-activity, the UI thread can be waiting for
+     * the app's main thread (e.g., while the Activity pauses), so waiting here could deadlock.
+     * Once this returns `true`, the fragment owns the callback and delivers it exactly once.
+     */
     private static boolean showFragment(Activity activity, FilePickerFragment fragment) {
+        synchronized (FilePickerFragment.class) {
+            if (current != null && current.callbackPtr != 0) {
+                return false;
+            }
+            current = fragment;
+        }
+
         if (Looper.myLooper() == Looper.getMainLooper()) {
-            return showFragmentOnUiThread(activity, fragment);
+            addFragment(activity, fragment);
+        } else {
+            activity.runOnUiThread(() -> addFragment(activity, fragment));
         }
-
-        AtomicBoolean result = new AtomicBoolean(false);
-        CountDownLatch uiThreadFinished = new CountDownLatch(1);
-        activity.runOnUiThread(() -> {
-            try {
-                result.set(showFragmentOnUiThread(activity, fragment));
-            } finally {
-                uiThreadFinished.countDown();
-            }
-        });
-
-        boolean interrupted = false;
-        while (true) {
-            try {
-                uiThreadFinished.await();
-                break;
-            } catch (InterruptedException e) {
-                interrupted = true;
-            }
-        }
-        if (interrupted) {
-            Thread.currentThread().interrupt();
-        }
-        return result.get();
+        return true;
     }
 
-    private static boolean showFragmentOnUiThread(Activity activity, FilePickerFragment fragment) {
-        if (activity.isFinishing() || activity.isDestroyed()) {
-            return false;
-        }
-
-        FragmentTransaction transaction = null;
-        List<Fragment> fragments = activity.getFragmentManager().getFragments();
-        if (fragments != null) {
-            for (Fragment existing : fragments) {
-                if (!(existing instanceof FilePickerFragment)) {
-                    continue;
-                }
-
-                FilePickerFragment picker = (FilePickerFragment) existing;
-                if (picker.hasCallback()) {
-                    return false;
-                }
-
-                if (transaction == null) {
-                    transaction = activity.getFragmentManager().beginTransaction();
-                }
-                transaction.remove(picker);
-            }
-        }
-
-        if (transaction == null) {
-            transaction = activity.getFragmentManager().beginTransaction();
-        }
+    /**
+     * Adds `fragment` as the child of a plain framework `Fragment`. When Android recreates the
+     * Activity, e.g., after a rotation, it can't restore a class from our embedded DEX, so we never
+     * save the host's state, and only an empty host gets restored. The picker itself is destroyed
+     * with the old Activity, which reports it as cancelled.
+     */
+    private static void addFragment(Activity activity, FilePickerFragment fragment) {
         try {
-            transaction
+            if (activity.isFinishing() || activity.isDestroyed()) {
+                fragment.finish(Activity.RESULT_CANCELED, null);
+                return;
+            }
+
+            FragmentManager manager = activity.getFragmentManager();
+            // A finished picker's host, or an empty one that Android restored.
+            Fragment existing = manager.findFragmentByTag(HOST_TAG);
+            if (existing != null) {
+                manager.beginTransaction().remove(existing).commitNowAllowingStateLoss();
+            }
+
+            fragment.manager = manager;
+            fragment.host = new Fragment();
+            fragment.lifecycle = fragment.hostLifecycle();
+            manager.registerFragmentLifecycleCallbacks(fragment.lifecycle, false);
+            manager.beginTransaction().add(fragment.host, HOST_TAG).commitNowAllowingStateLoss();
+            fragment.host.getChildFragmentManager()
+                    .beginTransaction()
                     .add(fragment, FRAGMENT_TAG)
                     .commitNowAllowingStateLoss();
         } catch (Throwable t) {
@@ -277,8 +273,39 @@ public class FilePickerFragment extends Fragment {
             if (callback != 0) {
                 rustCallback(callback, RESULT_ERROR, null, null, null, -1);
             }
+            if (fragment.host != null && fragment.host.isAdded()) {
+                fragment.removeSelf();
+            } else {
+                fragment.unregisterLifecycle();
+            }
         }
-        return true;
+    }
+
+    private FragmentManager.FragmentLifecycleCallbacks hostLifecycle() {
+        return new FragmentManager.FragmentLifecycleCallbacks() {
+            @Override
+            public void onFragmentSaveInstanceState(FragmentManager fm, Fragment f, Bundle state) {
+                // This runs after the host's child state is saved, so it drops the picker's too.
+                // The host is ours alone and has no other state.
+                if (f == host) {
+                    state.clear();
+                }
+            }
+
+            @Override
+            public void onFragmentDetached(FragmentManager fm, Fragment f) {
+                if (f == host) {
+                    unregisterLifecycle();
+                }
+            }
+        };
+    }
+
+    private void unregisterLifecycle() {
+        if (lifecycle != null) {
+            manager.unregisterFragmentLifecycleCallbacks(lifecycle);
+            lifecycle = null;
+        }
     }
 
     @Override
@@ -499,14 +526,16 @@ public class FilePickerFragment extends Fragment {
         }
     }
 
-    private synchronized long claimCallback() {
-        long callback = callbackPtr;
-        callbackPtr = 0;
-        return callback;
-    }
-
-    private synchronized boolean hasCallback() {
-        return callbackPtr != 0;
+    private long claimCallback() {
+        synchronized (FilePickerFragment.class) {
+            long callback = callbackPtr;
+            callbackPtr = 0;
+            // Lets the next picker open, and doesn't keep this one's data alive.
+            if (current == this) {
+                current = null;
+            }
+            return callback;
+        }
     }
 
     private void finish(int resultCode, String uri) {
@@ -524,11 +553,10 @@ public class FilePickerFragment extends Fragment {
     }
 
     private void removeSelf() {
-        if (getFragmentManager() != null) {
-            getFragmentManager()
-                    .beginTransaction()
-                    .remove(this)
-                    .commitAllowingStateLoss();
+        // Removing the host removes this picker too. This can be called from a fragment
+        // lifecycle callback, so it isn't committed right away.
+        if (host != null && host.isAdded()) {
+            manager.beginTransaction().remove(host).commitAllowingStateLoss();
         }
     }
 
