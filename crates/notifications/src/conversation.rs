@@ -72,6 +72,7 @@ pub struct Message {
     pub(crate) timestamp: SystemTime,
     pub(crate) id: Option<String>,
     pub(crate) metadata: Vec<(String, String)>,
+    pub(crate) image: Option<PathBuf>,
 }
 
 impl Message {
@@ -83,6 +84,7 @@ impl Message {
             timestamp,
             id: None,
             metadata: Vec::new(),
+            image: None,
         }
     }
 
@@ -98,6 +100,14 @@ impl Message {
     #[must_use]
     pub fn add_metadata(mut self, key: impl Into<String>, value: impl Into<String>) -> Self {
         self.metadata.push((key.into(), value.into()));
+        self
+    }
+
+    /// Attaches a picture to this message, like the photo an image message carries. It shows with
+    /// the message where the platform can (see the README), and one that can't be used is left out.
+    #[must_use]
+    pub fn set_image<P: AsRef<Path>>(mut self, path: P) -> Self {
+        self.image = Some(path.as_ref().to_owned());
         self
     }
 }

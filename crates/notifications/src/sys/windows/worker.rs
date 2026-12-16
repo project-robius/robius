@@ -7,7 +7,7 @@ use std::{
     mem::size_of,
     panic::{catch_unwind, AssertUnwindSafe},
     path::PathBuf,
-    time::{SystemTime, UNIX_EPOCH},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
 use windows::{
@@ -46,6 +46,8 @@ use crate::{
 const GROUP: &str = "robius";
 /// The first build that takes `scenario="urgent"`.
 const URGENT_SCENARIO_BUILD: u32 = 22546;
+/// How long a picture copy handed to a toast stays, even while Windows doesn't list that toast.
+const RECENT_COPY_TIME: Duration = Duration::from_secs(60);
 
 thread_local! {
     static STATE: RefCell<Option<State>> = const { RefCell::new(None) };
@@ -77,6 +79,8 @@ pub(super) struct State {
     urgent_scenario: bool,
     /// Where pictures whose names don't say their type get copies that do.
     copy_folder: Option<PathBuf>,
+    /// When each copy, by name, was last handed to a toast, for the last `RECENT_COPY_TIME`.
+    recent_copies: HashMap<String, Instant>,
 }
 
 impl State {
@@ -102,6 +106,7 @@ impl State {
             urgent_scenario: version.dwBuildNumber >= URGENT_SCENARIO_BUILD,
             copy_folder: identity::get_app_folder(identity.packaged, &identity.aumid)
                 .map(|folder| folder.join(images::FOLDER)),
+            recent_copies: HashMap::new(),
         })
     }
 
@@ -360,18 +365,19 @@ impl State {
 
     /// Builds the toast for `options`, so that only handing it to Windows is left.
     fn build_toast(
-        &self,
+        &mut self,
         options: &NotificationOptions,
         tag: &str,
         quiet: bool,
         fingerprint: Option<u64>,
     ) -> Result<BuiltToast> {
-        let [logo, hero] = self.get_image_uris(options)?;
+        let [logo, hero, inline] = self.get_image_uris(options)?;
         let xml = toast_xml::build_toast_xml(
             options,
             fingerprint,
             logo,
             hero,
+            inline,
             quiet,
             self.urgent_scenario,
         )?;
@@ -452,9 +458,16 @@ impl State {
     ) -> Result<()> {
         // Windows shows it without us, so as on Apple, what's showing now decides if it's quiet.
         let quiet = options.alerts_once() && is_showing;
-        let [logo, hero] = self.get_image_uris(options)?;
-        let xml =
-            toast_xml::build_toast_xml(options, None, logo, hero, quiet, self.urgent_scenario)?;
+        let [logo, hero, inline] = self.get_image_uris(options)?;
+        let xml = toast_xml::build_toast_xml(
+            options,
+            None,
+            logo,
+            hero,
+            inline,
+            quiet,
+            self.urgent_scenario,
+        )?;
         let toast = ScheduledToastNotification::CreateScheduledToastNotification(
             &parse_xml_document(&xml)?,
             to_datetime(time),
@@ -502,9 +515,10 @@ impl State {
         }
     }
 
-    /// The `file:///` URIs of the toast's avatar and big picture. One whose name doesn't say its
-    /// type shows through a copy that does, and an avatar that can't be read is left out.
-    fn get_image_uris(&self, options: &NotificationOptions) -> Result<[Option<String>; 2]> {
+    /// The `file:///` URIs of the toast's avatar, hero picture and inline picture. One whose name
+    /// doesn't say its type shows through a copy that does, and an avatar or a message's picture
+    /// that can't be read is left out, as is a message's picture of a type a toast doesn't take.
+    fn get_image_uris(&mut self, options: &NotificationOptions) -> Result<[Option<String>; 3]> {
         let folder = self.copy_folder.as_deref();
         // The group's avatar, or for a one-to-one chat the conversation's or else the sender's.
         let logo = options
@@ -524,22 +538,44 @@ impl State {
                     })
                     .ok()
             });
-        let hero = options
-            .image
-            .as_deref()
-            .map(|image| ToastImage::new(image, folder))
-            .transpose()?;
-        let images = [logo, hero];
+        // A message's own toast shows its message's picture after the text, and a combined one its
+        // newest message's. Only without one does the notification's image show, at the top.
+        let inline = options
+            .newest_message()
+            .and_then(|message| message.image.as_deref())
+            .and_then(|image| {
+                images::check_type(image)
+                    .and_then(|()| ToastImage::new(image, folder))
+                    .map_err(|error| {
+                        log_warn!(
+                            "couldn't use the image of a message of notification {}, so leaving \
+                             it out: {error}",
+                            options.id
+                        )
+                    })
+                    .ok()
+            });
+        let hero = match (&inline, options.image.as_deref()) {
+            (None, Some(image)) => Some(ToastImage::new(image, folder)?),
+            _ => None,
+        };
+        let images = [logo, hero, inline];
         let needs_copying = images
             .iter()
             .flatten()
             .any(|image| image.copy_from.is_some());
+        // Windows may not list a toast that shows yet, like one a split show posted just before
+        // this, so the copies handed to toasts lately count as shown.
+        let now = Instant::now();
+        self.recent_copies
+            .retain(|_, handed_out| now.duration_since(*handed_out) < RECENT_COPY_TIME);
         // Copies no toast shows anymore go before a new one comes, so they never pile up.
         if let Some(folder) = folder.filter(|_| needs_copying) {
             let keep: Vec<&str> = images
                 .iter()
                 .flatten()
                 .filter_map(|image| image.path.file_name()?.to_str())
+                .chain(self.recent_copies.keys().map(String::as_str))
                 .collect();
             let removed = self.read_our_history().and_then(|history| {
                 let scheduled = self.read_our_scheduled_toasts()?;
@@ -556,6 +592,12 @@ impl State {
         }
         Ok(images.map(|image| {
             let path = image?.take_path();
+            // A copy, once written, counts as shown from now.
+            if folder.is_some_and(|folder| path.parent() == Some(folder)) {
+                if let Some(name) = path.file_name().and_then(|name| name.to_str()) {
+                    self.recent_copies.insert(name.to_owned(), now);
+                }
+            }
             // `canonicalize` adds a `\\?\` prefix, which a URI can't have.
             let text = path.to_string_lossy();
             let text = text

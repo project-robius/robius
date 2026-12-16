@@ -84,8 +84,7 @@ Message layout below).
 
 `show()` returning `Ok` means the notification was valid and handed on, not
 that it was displayed: the OS may still hold it back (Do Not Disturb, a missing
-permission, and so on). `show_then` reports the OS's answer, or on Android the
-crate's checks and queueing, with a later posting failure only logged.
+permission, and so on). `show_then` reports the OS's answer.
 
 ## Terminology
 
@@ -132,13 +131,30 @@ Notification::new()
   want every time.
 - A conversation without messages shows the title and body, and still carries
   the conversation's identity (Android's shortcut, Apple's thread).
-- Avatars (`Conversation::set_icon`, `Person::set_icon`) that can't be read are
-  left out, while an unreadable `set_image` file fails the show with
-  `Error::Io`, even a scheduled one. On Android and Linux its path (on Linux,
-  with symlinks resolved) must also be valid UTF-8, or the show fails with
+- `Message::set_image` attaches a picture to a message, like the photo an
+  image message carries. A notification that shows one picture shows its
+  newest message's, else the notification's own `set_image`, and never an
+  older message's, which would go with newer text. Android 9 and newer show
+  each message's picture with it instead (see Android integration). A message
+  with a picture still needs its text, like "Sent a photo", which stands in for
+  the picture where it can't show.
+- Avatars (`Conversation::set_icon`, `Person::set_icon`) and messages'
+  pictures are left out when they can't be read, or on Android and Linux when
+  their path isn't valid UTF-8, so they never fail a show. An unreadable
+  `Notification::set_image` file fails the show with `Error::Io` instead, even
+  a scheduled one, and on Android and Linux its path (on Linux, with symlinks
+  resolved) must also be valid UTF-8, or the show fails with
   `Error::InvalidNotification`. A progress update, a reply notice or anything
-  else the crate shows for the app leaves out an image it can't use instead,
-  so keep the file while you still update the notification.
+  else the crate shows for the app leaves out an image it can't use instead.
+  So keep each file while its notification shows: you may still update it,
+  and Linux daemons and Windows read the file itself.
+- PNG, JPEG and GIF pictures work everywhere. WebP works on Android, and on
+  Linux only where the notification daemon can decode it: GNOME Shell, dunst
+  and mako decode through gdk-pixbuf, which needs a WebP loader such as
+  webp-pixbuf-loader, or a gdk-pixbuf built with glycin. On iOS, macOS and
+  Windows a message's picture of another type is left out, and on iOS and
+  macOS so is one over UserNotifications' 10 MB limit. The crate doesn't scale
+  or convert pictures, so pass thumbnails rather than full-size photos.
 - `remove_conversation` removes what the OS keeps about a conversation: its
   Android shortcut and channels, and with `apple-communication` the
   interactions donated under its id. Call it when the user leaves the
@@ -206,19 +222,23 @@ Notification::new()
   id, call `cancel_all`, or a combined show of the id replaces them. So cancel
   a conversation's id once it's done, which frees that, and give each
   conversation one stable id with `set_id`.
+- Each message's notification shows its message's picture, else the
+  notification's image.
 - A message's notification counts as changed when its text, metadata,
-  actions, conversation, sender, image path or group does. Anything else, like
-  its time, stays as it was posted, so give a changed picture or avatar a new
-  path. `set_badge_count` applies only when a message's notification is posted
-  or updated, so with this layout set the badge with `set_app_badge`.
+  actions, conversation, sender, the path of the picture it shows, or its group
+  does. Anything else, like its time, stays as it was posted, so give a changed
+  picture or avatar a new path. A message's picture that's left out counts as
+  none, so its notification is updated without it. `set_badge_count` applies
+  only when a message's notification is posted or updated, so with this layout
+  set the badge with `set_app_badge`.
 - `set_only_alert_once` and `set_replace_only` go by the whole conversation:
   the newest new message doesn't alert if any of its notifications was showing,
   and nothing shows once none of them is showing or queued.
 - Each message's notification takes its message's time, which Windows shows,
-  and otherwise the notification's options, its image included. iOS and macOS
-  show when it was posted or last updated instead, and posting or updating an
-  older message's notification updates the newer ones too, so the newest stays
-  on top. It never reports a dismissal and never has a progress bar.
+  and otherwise the notification's options. iOS and macOS show when it was
+  posted or last updated instead, and posting or updating an older message's
+  notification updates the newer ones too, so the newest stays on top. It
+  never reports a dismissal and never has a progress bar.
 - Scheduled notifications stay combined, and so does everything before iOS 15
   and macOS 12, which can't post an older message without a banner. A combined
   show of an id replaces its message notifications, and a scheduled one takes
@@ -321,7 +341,9 @@ Set both handlers once:
 - `set_ui_interaction_handler` whenever a UI exists. It gets what the first
   handler deferred, including what came before the UI did, and everything when
   there's no first handler. Dropping its guard makes interactions queue again,
-  e.g. while an Android process has no UI.
+  e.g. while an Android process has no UI. On Windows, new clicks then go to
+  the next launch with `register_app`, and don't reach an unpackaged app
+  without it, until a UI handler is set again.
 
 Interactions that come before a handler is set wait for one, in order, and are
 kept until one is set. So an app that shows notifications sets a handler at
@@ -394,8 +416,7 @@ replies) arrives as `Activated`, so the app opens the conversation instead.
 - `Ok` means the call was valid and its work is queued. The OS's answer goes to
   the call's callback (`show_then`, `request_permission`,
   `get_notification_settings`, `get_active_notification_ids`) or, for calls
-  without one, to the log with the `log` feature. On Android, `show_then`
-  answers for the crate's checks and queueing instead (see Platform behavior).
+  without one, to the log with the `log` feature.
 
 ## Bringing your window forward
 
@@ -436,17 +457,24 @@ window and end once nothing is left to do:
   the first handler and keep its `Completion` until the work is done, since
   deferring it lets the OS's time go at once.
 
+On macOS, a button or reply that goes to the delegate the crate replaced (see
+iOS and macOS integration) also launches the app without a window. The crate
+waits for that delegate to finish before it runs the idle handler, but the app
+isn't told.
+
 A UI toolkit must not open a window in such a launch until the app asks for
 one (Makepad does this on Windows and macOS). So ask for one before deferring
 an interaction to the UI handler there: a deferred interaction keeps the
 process alive until a UI handler takes it.
 
 Call `on_app_exit()` last as the app exits. It hands new clicks to the next
-launch on Windows and removes this run's notifications on Linux, since nothing
-could click them after the exit. On Windows, dropping the UI handler's guard
-already hands new clicks to the next launch, so a click during the rest of the
-shutdown starts a fresh process, though for a short while right after the drop
-one can still reach the exiting process and be lost. On macOS and Linux, a
+launch on Windows with `register_app` and removes this run's notifications on
+Linux, since nothing could click them after the exit. On Windows with
+`register_app`, dropping the UI handler's guard already hands new clicks to the
+next launch, so a click during the rest of the shutdown starts a fresh process,
+and one that Windows had already sent to the exiting process is passed on to a
+fresh one, which `on_app_exit` waits for within its 2 seconds. One it can't
+pass on in time is lost (logged with the `log` feature). On macOS and Linux, a
 click that comes during the shutdown is lost.
 
 ## App identity
@@ -575,6 +603,7 @@ is listed here:
 | `POST_NOTIFICATIONS`, `RECEIVE_BOOT_COMPLETED` and `ACCESS_NETWORK_STATE` permissions, plus the toolkit's four components | notifications on Android 13+, and interactions and retries after the process died | added by cargo-makepad from this crate's `[package.metadata.android-manifest]`, and Makepad fills the components for an app that depends on `robius-use-makepad`; other hosts add the permissions by hand and get the fallback (see Android integration) |
 | `SCHEDULE_EXACT_ALARM` permission (optional) | scheduled notifications on time on Android 12+ | Android manifest |
 | `ACCESS_NOTIFICATION_POLICY` permission, plus the user's grant | `set_bypass_do_not_disturb` on Android | Android manifest and the user |
+| A provider with the authority `<package name>.robius.notifications` for the cache dir's `robius-notifications` folder | message images, and the `Notification::set_image` of a notification with messages, on Android 9+ (left out without it) | Android manifest (see Android integration) |
 | `processing` in `UIBackgroundModes`, and `<bundle id>.robius-notifications.pending-work` in `BGTaskSchedulerPermittedIdentifiers` | retrying pending work in the background on iOS | added by cargo-makepad from this crate's `[package.metadata.ios-info-plist]` |
 | `com.apple.developer.usernotifications.time-sensitive` | the full `Urgency::Critical` on Apple (downgraded without it) | Apple entitlements |
 | `com.apple.developer.usernotifications.critical-alerts` (granted by Apple) | `set_bypass_do_not_disturb` on Apple | Apple entitlements |
@@ -613,6 +642,41 @@ check for unfinished work when the app starts.
   edits that channel.
 - Conversations publish a long-lived launcher shortcut each, and a conversation
   the user customized posts in its own channel.
+- From Android 9 on, a message's image (`Message::set_image`) shows inline, or
+  its text where the image can't (like on low-RAM devices), and a
+  conversation's `set_image` goes on the newest message unless that has its
+  own. A file Android can't decode is left out. System UI reads a copy of each
+  image in `<cache dir>/robius-notifications/`, as
+  `content://<package name>.robius.notifications/robius-notifications/<name>`,
+  through the app's provider with that authority. The crate checks that the
+  provider is the app's own, isn't exported, can grant access to the copy and
+  serves it; otherwise it leaves these images out, a conversation's `set_image`
+  included, and logs why, once. With Makepad, declare `MakepadFileProvider` in
+  the app's `AndroidManifest.xml.template`, or add the authority (after a `;`)
+  and the folder (after a `,`) to the one it has:
+
+  ```xml
+  <provider
+      android:name="dev.makepad.android.MakepadFileProvider"
+      android:authorities="{package_id}.robius.notifications"
+      android:exported="false"
+      android:grantUriPermissions="true">
+      <meta-data
+          android:name="dev.makepad.android.MakepadFileProvider.cacheDirs"
+          android:value="robius-notifications" />
+  </provider>
+  ```
+
+  androidx's `FileProvider` works too, with that authority and
+  `<cache-path name="robius-notifications" path="robius-notifications/" />` in
+  its paths. Copies stay while a notification shows them or is about to, and
+  the rest are deleted once they've been unused for an hour, checked at most
+  every 10 minutes when a message image is shared. `cancel_all` also deletes
+  every copy that no post still waiting to go out uses, so call it at logout.
+  `cancel` deletes none, so when one of several accounts logs out, its copies
+  go once they've been unused for an hour and a message image is shared, or at
+  the next `cancel_all`. Android 8.x draws no message images, so there the
+  newest message's image, else `set_image`, is the large icon.
 - A quick reply leaves the notification in place: call `update_after_reply`.
   The reply then shows as the user's own message, labelled "You" (in English).
 - Every interaction intent carries a secret that only the app knows, so
@@ -628,6 +692,12 @@ check for unfinished work when the app starts.
   scheduled ones fall due at once (each new group's summary counts, and slow
   image decodes lower the number), the rest may show only when the device next
   wakes.
+- An immediate show's `show_then` answers once its post went out, after its
+  turn; a scheduled one answers once it's scheduled, so a failure when it falls
+  due is logged instead (see Scheduling). Shows of an id that went out as one
+  get that post's answer, and one that a `cancel` or `cancel_all` took back
+  before its turn gets `Ok`, as does a replace-only show with nothing to
+  replace.
 
 ## iOS and macOS integration
 
@@ -635,11 +705,15 @@ check for unfinished work when the app starts.
   gets `Error::NoAppBundle` from every call that would reach the OS, while
   setting the handlers still succeeds.
 - At its first show, permission request or handler setup, the crate becomes
-  `UNUserNotificationCenter`'s delegate, replacing any other, which it logs
-  with the `log` feature. It then gets every notification's taps, buttons,
-  replies and foreground presentations, push ones included, until the app or
-  an SDK sets another delegate, which takes them all from the crate for the
-  rest of the run.
+  `UNUserNotificationCenter`'s delegate. A delegate it replaces, which it logs
+  with the `log` feature, still gets the taps, buttons, replies, foreground
+  presentations and settings links of notifications the crate didn't post,
+  such as push notifications and other SDKs', where it implements them. The
+  crate gets the rest, including the Settings app's settings link, until the
+  app or an SDK sets another delegate, which takes them all from the crate for
+  the rest of the run. On macOS, a button or reply that goes to the replaced
+  delegate also launches the app without a window (see Background launches).
+  The crate waits for that delegate to finish, but the app isn't told.
 - `BGTaskSchedulerPermittedIdentifiers` in Info.plist, which cargo-makepad adds
   for this crate, turns off iOS's deprecated background fetch
   (`setMinimumBackgroundFetchInterval:` and
@@ -653,9 +727,8 @@ check for unfinished work when the app starts.
 - Before iOS 16, clearing the badge with `set_app_badge(0)` also clears the
   app's delivered notifications.
 - Images must be a type and size UserNotifications accepts (PNG, JPEG or GIF,
-  up to about 10 MB), or the notification shows without one. A file without an
-  extension is typed by its first bytes, and the crate attaches a copy, so your
-  file stays put.
+  up to about 10 MB), or they're left out. A file without an extension is typed
+  by its first bytes, and the crate attaches a copy, so your file stays put.
 - While the app is in the foreground, notifications still show, except that
   quiet ones (`Urgency::Low` or a quiet update) only go to the notification
   list.
@@ -670,7 +743,8 @@ check for unfinished work when the app starts.
   that starts the app for clicks, and the app's icon, all under
   `HKCU\Software\Classes` (an MSIX package's manifest has them instead).
   Without it, the crate derives an identity from the executable, and clicks
-  reach the app only while it runs.
+  reach the app only while it runs, and an unpackaged app's not while its UI
+  handler's guard is dropped.
 - With `register_app`, clicks, buttons and replies on toasts of an app that
   isn't running start it with `Launch::Notification`, scheduled toasts
   included (their dismissals aren't reported). A launch for a click while
@@ -683,6 +757,9 @@ check for unfinished work when the app starts.
 - The taskbar count is put back when a window gets its taskbar button again or
   Explorer restarts. The crate watches for that with a message hook on the
   app's window threads, only while a count shows.
+- A message's picture shows after the text, filling the toast's width. The
+  notification's image shows at the top (as the hero image), only when no
+  message's picture does.
 - A picture whose name doesn't say its type (PNG, JPEG or GIF), like an avatar
   file without an extension, shows through a copy named for the type its first
   bytes call for, under `%LOCALAPPDATA%\robius-notifications`. A copy stays
@@ -707,10 +784,18 @@ check for unfinished work when the app starts.
 - `on_app_exit` closes this run's notifications, since their clicks can't reach
   a later run. After a crash, KDE, dunst and mako keep them; GNOME removes them
   once the app's connection is gone.
+- After the notification daemon restarts, what the old one showed counts as
+  gone: it leaves `get_active_notification_ids` without a `Dismissed`
+  interaction, `update_progress` returns `Error::InvalidNotification` for it,
+  and showing its id again posts a new notification. Closes and updates only
+  go to the daemon that showed a notification, since a new one hands out the
+  same ids to other notifications, even other apps'.
 - GNOME can't replace a notification quietly, so a quiet update shows the
   banner again, without a sound.
 - Conversations play the `message-new-instant` sound (GNOME plays nothing
   without one), except at `Urgency::Low`.
+- Daemons show one picture, at icon size: the newest message's, else the
+  notification's image, else the conversation's or the sender's avatar.
 - Without `register_app`, the app's name is the executable's, and there's no
   desktop entry, so no app icon and no badge.
 
@@ -729,7 +814,8 @@ check for unfinished work when the app starts.
 | `set_badge_count` | – | ✓ | – | – |
 | `set_group` | ✓ | ✓ | message toasts' header | – |
 | `MessageLayout::Native` | one notification | one per message (iOS 15+, macOS 12+) | one toast per message, under a conversation header | one notification |
-| `set_image` | big picture | attachment | hero image | `image-path` |
+| `set_image` | big picture; with messages, on the newest message (9+, needs the provider) or the large icon (8.x) | attachment | hero image | `image-path` |
+| `Message::set_image` | with its message (9+, needs the provider); the newest message's is the large icon (8.x) | attachment | inline image | `image-path` |
 | progress bars | ✓ | – | ✓ | `value` hint |
 | scheduling | in the app | by the OS | by the OS | in the app |
 | `set_authentication_required` | Android 12+ | ✓ | – | – |

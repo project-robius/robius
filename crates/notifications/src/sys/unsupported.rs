@@ -122,7 +122,9 @@ pub(crate) fn unregister_app(_identity: &AppIdentity) -> Result<()> {
 
 /// Runs each time the pause gets stronger, and returns once no new activation can reach this
 /// process. One already on its way still arrives under `ForIdleCheck`, so the idle check sees it,
-/// and stronger reasons refuse it, so its sender can try the next process.
+/// and stronger reasons refuse it, so its sender can try the next process. A sender that won't
+/// try again gets its activation passed on to the next process instead, from the moment
+/// `lifetime::hands_clicks_on` says so.
 pub(crate) fn pause_activations(_reason: Pause) {}
 
 /// Does nothing when not paused.

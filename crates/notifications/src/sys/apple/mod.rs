@@ -53,17 +53,22 @@ use crate::{
     lock,
     notification::NotificationOptions,
     read_image_extension,
-    show::ReplyUpdateOptions,
+    show::{ReplyUpdateOptions, GENERATED_ID_PREFIX},
     split::{self, Step},
     Error, NotificationSettings, PermissionOptions, Result, SettingsScope, Sound, Urgency,
 };
 
+/// The userInfo key that marks a request as the crate's, so the delegate can tell its own
+/// notifications from push notifications and other SDKs'.
+const MARKER_KEY: &str = "robius.notification";
 /// The userInfo key our metadata pairs are nested under.
 const METADATA_KEY: &str = "robius.metadata";
 /// The userInfo key that marks a passive notification, for systems without interruption levels.
 const PASSIVE_KEY: &str = "robius.passive";
 /// The userInfo key a message's own notification keeps its fingerprint under.
 const FINGERPRINT_KEY: &str = "robius.fingerprint";
+/// The largest image UN attaches, which its documentation gives as 10 MB: 10 × 1024 × 1024 bytes.
+const MAX_IMAGE_ATTACHMENT_LEN: u64 = 10 * 1024 * 1024;
 
 pub(crate) const SUPPORTED: bool = true;
 /// The OS fires scheduled requests itself, even after the app exits.
@@ -109,8 +114,9 @@ pub(crate) fn show(options: &NotificationOptions) -> Result<()> {
     show_with(options, true)
 }
 
-/// Shows `options`, leaving out an image it can't read or copy unless `is_image_required`. A
-/// split show still fails on an image it can't read, which its plan checks before any step.
+/// Shows `options`, leaving out the notification's image if it can't be read or copied, unless
+/// `is_image_required`. A split show still fails on that image if it can't be read, which its
+/// plan checks before any step.
 fn show_with(options: &NotificationOptions, is_image_required: bool) -> Result<()> {
     autoreleasepool(|_| {
         let center = get_notification_center()?;
@@ -168,8 +174,9 @@ fn needs_listing(options: &NotificationOptions) -> bool {
         && (splits_messages() || options.replace_only || options.alerts_once())
 }
 
-/// The request for `options`, with a message notification's `fingerprint` in it. An image it
-/// can't read or copy fails it if `is_image_required`, and is otherwise left out.
+/// The request for `options`, with a message notification's `fingerprint` in it. It attaches the
+/// newest message's picture, else the notification's image, which fails it if it can't be read or
+/// copied and `is_image_required`. Any other picture that can't be used is left out.
 fn build_request(
     center: &UNUserNotificationCenter,
     options: &NotificationOptions,
@@ -178,8 +185,26 @@ fn build_request(
     is_image_required: bool,
 ) -> Result<BuiltRequest> {
     let content = build_content(center, options, is_quiet, fingerprint);
-    let image_copy = match &options.image {
-        Some(image) => match attach_image(&content, image) {
+    // A message's own notification shows its message's picture, and a combined one its newest
+    // message's. One the OS won't attach counts as left out too.
+    let message_image_copy = options
+        .newest_message()
+        .and_then(|message| message.image.as_deref())
+        .and_then(|image| {
+            check_message_image(image)
+                .and_then(|()| attach_image(&content, image))
+                .unwrap_or_else(|error| {
+                    log_warn!(
+                        "couldn't use the image of a message of notification {}, so leaving it \
+                         out: {error}",
+                        options.id
+                    );
+                    None
+                })
+        });
+    let image_copy = match (message_image_copy, &options.image) {
+        (Some(copy), _) => Some(copy),
+        (None, Some(image)) => match attach_image(&content, image) {
             Err(error) if !is_image_required => {
                 log_warn!(
                     "couldn't use the image of notification {}, so leaving it out: {error}",
@@ -189,7 +214,7 @@ fn build_request(
             }
             result => result?,
         },
-        None => None,
+        (None, None) => None,
     };
     // Conversation notifications get the full communication treatment
     // (sender avatar, Focus integration) when the feature is enabled.
@@ -503,14 +528,16 @@ fn ensure_delegate(center: &UNUserNotificationCenter) {
     static IS_DISPLACED: AtomicBool = AtomicBool::new(false);
     let mut is_new = false;
     let ours = DELEGATE.get_or_init(|| {
-        let delegate = DelegateHolder(Delegate::new());
-        // The center has one delegate, which gets every response and foreground presentation.
-        if center.delegate().is_some() {
+        // The center has one delegate, so ours hands the one it replaces the calls about
+        // notifications that aren't ours.
+        let replaced = center.delegate();
+        if replaced.is_some() {
             log_warn!(
-                "replacing another UNUserNotificationCenter delegate, so its responses and \
-                 foreground presentations, push ones included, come to robius-notifications"
+                "replacing another UNUserNotificationCenter delegate, which still gets the calls \
+                 about notifications that robius-notifications didn't post"
             );
         }
+        let delegate = DelegateHolder(Delegate::new(replaced));
         center.setDelegate(Some(delegate.as_protocol()));
         is_new = true;
         delegate
@@ -530,7 +557,8 @@ fn ensure_delegate(center: &UNUserNotificationCenter) {
     }
 }
 
-// After setup the delegate is only ever poked by ObjC callbacks, never from Rust.
+// After setup the delegate is only ever poked by ObjC callbacks, never from Rust, and it only
+// pokes the delegate it replaced from those callbacks, on the thread UN made them on.
 struct DelegateHolder(Retained<Delegate>);
 unsafe impl Send for DelegateHolder {}
 unsafe impl Sync for DelegateHolder {}
@@ -661,20 +689,38 @@ fn build_content(
     if is_urgent && content.respondsToSelector(sel!(setRelevanceScore:)) {
         content.setRelevanceScore(1.0);
     }
-    // userInfo holds the metadata as a flat [k1, v1, ...] array, keeping order and duplicate keys
-    // like the other backends, plus the passive flag and the fingerprint.
-    let mut keys = Vec::new();
-    let mut values: Vec<Retained<NSObject>> = Vec::new();
-    if !options.metadata.is_empty() {
-        let flat: Vec<Retained<NSString>> = options
-            .metadata
+    let is_passive = level == Some(UNNotificationInterruptionLevel::Passive);
+    set_user_info(&content, &options.metadata, is_passive, fingerprint);
+    // progress, timestamp, persistent and lock_screen_visibility have no
+    // UNNotification equivalent, so they're ignored here.
+    if let Some(category_id) = categories::get_category_id(center, &options.actions) {
+        content.setCategoryIdentifier(&NSString::from_str(&category_id));
+    }
+    content
+}
+
+/// Sets the userInfo of [`build_content`]: our marker, the metadata as a flat [k1, v1, ...] array
+/// that keeps order and duplicate keys like the other backends, the passive flag and the
+/// fingerprint.
+fn set_user_info(
+    content: &UNMutableNotificationContent,
+    metadata: &[(String, String)],
+    is_passive: bool,
+    fingerprint: Option<u64>,
+) {
+    let mut keys = vec![ns_string!(MARKER_KEY)];
+    let mut values: Vec<Retained<NSObject>> = vec![Retained::into_super(Retained::into_super(
+        NSNumber::new_bool(true),
+    ))];
+    if !metadata.is_empty() {
+        let flat: Vec<Retained<NSString>> = metadata
             .iter()
             .flat_map(|(key, value)| [NSString::from_str(key), NSString::from_str(value)])
             .collect();
         keys.push(ns_string!(METADATA_KEY));
         values.push(Retained::into_super(NSArray::from_retained_slice(&flat)));
     }
-    if level == Some(UNNotificationInterruptionLevel::Passive) {
+    if is_passive {
         keys.push(ns_string!(PASSIVE_KEY));
         values.push(Retained::into_super(Retained::into_super(
             NSNumber::new_bool(true),
@@ -687,14 +733,35 @@ fn build_content(
         )));
     }
     let user_info = NSDictionary::from_retained_objects(&keys, &values);
-    // All plist-safe types (strings, an array of them, and a number), which is what userInfo wants.
+    // All plist-safe types (strings, an array of them, and numbers), which is what userInfo wants.
     unsafe { content.setUserInfo(&Retained::cast_unchecked(user_info)) };
-    // progress, timestamp, persistent and lock_screen_visibility have no
-    // UNNotification equivalent, so they're ignored here.
-    if let Some(category_id) = categories::get_category_id(center, &options.actions) {
-        content.setCategoryIdentifier(&NSString::from_str(&category_id));
-    }
-    content
+}
+
+/// Whether `request` is one the crate made, rather than a push notification or another SDK's.
+fn is_crate_notification(request: &UNNotificationRequest) -> bool {
+    let content = request.content();
+    let user_info = content.userInfo();
+    // A request from before the marker has another key of ours if it had metadata, a generated id
+    // if it was shown without one, and a category of ours if it had actions (in the first builds,
+    // always). From later builds, one that was passive or a message's own has another key of ours
+    // too. So one that a later build showed with `set_id` and nothing else (no metadata, actions
+    // or quiet delivery) has none of these, and counts as another's.
+    let keys = [
+        ns_string!(MARKER_KEY),
+        ns_string!(METADATA_KEY),
+        ns_string!(PASSIVE_KEY),
+        ns_string!(FINGERPRINT_KEY),
+    ];
+    keys.into_iter()
+        .any(|key| user_info.objectForKey(key).is_some())
+        || content
+            .categoryIdentifier()
+            .to_string()
+            .starts_with(categories::CATEGORY_ID_PREFIX)
+        || request
+            .identifier()
+            .to_string()
+            .starts_with(GENERATED_ID_PREFIX)
 }
 
 /// Reads back the metadata pairs that [`build_content`] stored in userInfo.
@@ -726,17 +793,7 @@ fn attach_image(content: &UNMutableNotificationContent, image: &Path) -> Result<
     crate::check_readable_file(image)?;
     // UN infers the type from the extension, so if the image's own isn't one it knows,
     // the copy gets the one its first bytes call for.
-    let extension = image.extension().and_then(|extension| extension.to_str());
-    let is_known_extension = extension.is_some_and(|extension| {
-        ["png", "jpg", "jpeg", "gif", "heic"]
-            .iter()
-            .any(|known| extension.eq_ignore_ascii_case(known))
-    });
-    let extension = if is_known_extension {
-        extension
-    } else {
-        read_image_extension(image).or(extension)
-    };
+    let extension = get_copy_extension(image);
     static COUNTER: AtomicU32 = AtomicU32::new(0);
     let count = COUNTER.fetch_add(1, Ordering::Relaxed);
     let mut name = format!("robius-notification-{}-{count}", std::process::id());
@@ -769,12 +826,46 @@ fn attach_image(content: &UNMutableNotificationContent, image: &Path) -> Result<
         }
         // e.g. an unsupported file type or an over-sized image
         Err(reason) => {
-            log_warn!(
-                "showing a notification without its image, which the OS won't attach: {reason}"
-            );
+            log_warn!("leaving out an image the OS won't attach: {reason}");
             let _ = std::fs::remove_file(&copy);
             Ok(None)
         }
+    }
+}
+
+/// Fails on a message's picture that UN shouldn't get: one whose copy wouldn't be typed as a PNG,
+/// JPEG or GIF, or one over UN's limit for images.
+pub(crate) fn check_message_image(image: &Path) -> Result<()> {
+    // First, as reading a FIFO's first bytes would wait for a writer.
+    crate::check_readable_file(image)?;
+    let is_shown_type = get_copy_extension(image).is_some_and(|extension| {
+        ["png", "jpg", "jpeg", "gif"]
+            .iter()
+            .any(|shown| extension.eq_ignore_ascii_case(shown))
+    });
+    let reason = if !is_shown_type {
+        "not a PNG, JPEG or GIF"
+    } else if std::fs::metadata(image)?.len() > MAX_IMAGE_ATTACHMENT_LEN {
+        "over the 10 MB UserNotifications takes"
+    } else {
+        return Ok(());
+    };
+    Err(std::io::Error::new(std::io::ErrorKind::InvalidData, reason).into())
+}
+
+/// The extension `image`'s copy gets, which UN types it by: its own, unless UN doesn't know that
+/// one and the image's first bytes call for one it does.
+fn get_copy_extension(image: &Path) -> Option<&str> {
+    let extension = image.extension().and_then(|extension| extension.to_str());
+    let is_known_extension = extension.is_some_and(|extension| {
+        ["png", "jpg", "jpeg", "gif", "heic"]
+            .iter()
+            .any(|known| extension.eq_ignore_ascii_case(known))
+    });
+    if is_known_extension {
+        extension
+    } else {
+        read_image_extension(image).or(extension)
     }
 }
 
@@ -1084,6 +1175,14 @@ mod tests {
     };
 
     use block2::DynBlock;
+    use objc2::rc::Retained;
+    use objc2_foundation::{ns_string, NSDictionary, NSString};
+    use objc2_user_notifications::{
+        UNMutableNotificationContent, UNNotificationContent, UNNotificationRequest,
+    };
+
+    use super::categories::CATEGORY_ID_PREFIX;
+    use crate::show::generate_id;
 
     // A `cargo test` binary isn't a .app bundle, so the guard must say no, since touching
     // UNUserNotificationCenter here would throw an ObjC exception and kill the process.
@@ -1140,5 +1239,101 @@ mod tests {
         });
         let result = receiver.recv_timeout(Duration::from_secs(10));
         assert_eq!(result, Ok((Some(1), None, true)));
+    }
+
+    /// Content with these userInfo keys, each set to an empty string, and this category.
+    fn build_content_with(
+        keys: &[&NSString],
+        category_id: &str,
+    ) -> Retained<UNMutableNotificationContent> {
+        let values: Vec<Retained<NSString>> = keys.iter().map(|_| NSString::new()).collect();
+        let user_info = NSDictionary::from_retained_objects(keys, &values);
+        let content = UNMutableNotificationContent::new();
+        unsafe { content.setUserInfo(&Retained::cast_unchecked(user_info)) };
+        content.setCategoryIdentifier(&NSString::from_str(category_id));
+        content
+    }
+
+    #[test]
+    fn message_pictures_must_be_png_jpeg_or_gif_up_to_10_mb() {
+        let name = format!("robius-notifications-un-pictures-{}", std::process::id());
+        let folder = std::env::temp_dir().join(name);
+        let _ = std::fs::remove_dir_all(&folder);
+        std::fs::create_dir_all(&folder).unwrap();
+        let png = b"\x89PNG\r\n\x1a\n".as_slice();
+        let heic = b"\0\0\0\x18ftypheic".as_slice();
+        let files = [
+            ("upper.PNG", png),
+            ("photo.jpeg", b"\xFF\xD8\xFF".as_slice()),
+            // Typed by its first bytes, as its copy would be.
+            ("no-extension", png),
+            ("misnamed.webp", png),
+            ("real.webp", b"RIFF\x1a\0\0\0WEBPVP8L".as_slice()),
+            // HEIC isn't one of them, though UN takes it.
+            ("photo.heic", heic),
+            ("no-extension-heic", heic),
+        ];
+        let mut results: Vec<(&str, bool)> = files
+            .iter()
+            .map(|(name, bytes)| {
+                let path = folder.join(name);
+                std::fs::write(&path, bytes).unwrap();
+                (*name, super::check_message_image(&path).is_ok())
+            })
+            .collect();
+        // Set by length alone, so nothing that big is written.
+        for (name, len) in [
+            ("at-limit.jpg", super::MAX_IMAGE_ATTACHMENT_LEN),
+            ("over-limit.jpg", super::MAX_IMAGE_ATTACHMENT_LEN + 1),
+        ] {
+            let path = folder.join(name);
+            std::fs::File::create(&path).unwrap().set_len(len).unwrap();
+            results.push((name, super::check_message_image(&path).is_ok()));
+        }
+        let _ = std::fs::remove_dir_all(&folder);
+        let expected = [
+            ("upper.PNG", true),
+            ("photo.jpeg", true),
+            ("no-extension", true),
+            ("misnamed.webp", true),
+            ("real.webp", false),
+            ("photo.heic", false),
+            ("no-extension-heic", false),
+            ("at-limit.jpg", true),
+            ("over-limit.jpg", false),
+        ];
+        assert_eq!(results, expected);
+    }
+
+    /// Whether a request with this id for `content` is the crate's.
+    fn is_crate_request(id: &str, content: &UNNotificationContent) -> bool {
+        let id = NSString::from_str(id);
+        let request =
+            UNNotificationRequest::requestWithIdentifier_content_trigger(&id, content, None);
+        super::is_crate_notification(&request)
+    }
+
+    // Requests are plain objects, so this needs no app bundle and no UN center.
+    #[test]
+    fn only_notifications_the_crate_marked_are_its_own() {
+        // Even one with no metadata, no passive flag and no fingerprint.
+        let ours = UNMutableNotificationContent::new();
+        super::set_user_info(&ours, &[], false, None);
+        assert!(is_crate_request("a", &ours));
+        // A push notification's userInfo is its payload.
+        let push = build_content_with(&[ns_string!("aps"), ns_string!("room_id")], "MESSAGE");
+        assert!(!is_crate_request("push", &push));
+        let bare = build_content_with(&[], "");
+        assert!(!is_crate_request("a", &bare));
+        // Ones posted before the marker, with metadata, with actions or without an id.
+        let with_metadata = build_content_with(&[ns_string!(super::METADATA_KEY)], "");
+        assert!(is_crate_request("a", &with_metadata));
+        let category_id = format!("{CATEGORY_ID_PREFIX}actions-0123456789abcdef");
+        let with_actions = build_content_with(&[], &category_id);
+        assert!(is_crate_request("a", &with_actions));
+        assert!(is_crate_request(&generate_id(), &bare));
+        // The first builds gave one without actions this category.
+        let from_first_builds = build_content_with(&[], "robius-notifications-base");
+        assert!(is_crate_request("a", &from_first_builds));
     }
 }

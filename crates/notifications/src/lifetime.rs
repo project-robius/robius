@@ -28,6 +28,7 @@ static IDLE_CHECK_QUEUED: AtomicBool = AtomicBool::new(false);
 static WENT_IDLE: AtomicBool = AtomicBool::new(false);
 static EXITED: AtomicBool = AtomicBool::new(false);
 static PAUSED_WHILE_UI_GONE: AtomicBool = AtomicBool::new(false);
+static PAUSED_FOR_GOOD: AtomicBool = AtomicBool::new(false);
 // Only the OS thread changes this.
 static PAUSE: Mutex<Pause> = Mutex::new(Pause::Running);
 
@@ -81,9 +82,13 @@ pub fn on_app_exit() {
         return;
     }
     if dispatch::is_running() {
-        dispatch::submit(|| {
-            pause(Pause::ForGood);
-            schedule::stop();
+        interaction::with_routing_locked(|| {
+            // Before the pause is queued, as `hands_clicks_on` says.
+            PAUSED_FOR_GOOD.store(true, SeqCst);
+            dispatch::submit(|| {
+                pause(Pause::ForGood);
+                schedule::stop();
+            });
         });
         if !dispatch::flush(EXIT_FLUSH_TIMEOUT) {
             log_warn!("earlier notification calls hadn't reached the OS at exit");
@@ -113,12 +118,22 @@ pub(crate) fn queue_idle_check() {
 }
 
 /// On Windows, in an app that called `register_app`, hands new clicks to the next launch until a UI
-/// handler is set again.
+/// handler is set again. A dropping guard calls it under the routing lock.
 pub(crate) fn pause_while_ui_gone() {
     if sys::EXITS_WITH_UI && sys::ensure_available().is_ok() {
+        // Before the pause is queued, as `hands_clicks_on` says.
         PAUSED_WHILE_UI_GONE.store(true, SeqCst);
         dispatch::submit(|| pause(Pause::WhileUiGone));
     }
+}
+
+/// Whether new clicks go to the next launch (Windows): from a UI handler's guard dropping until
+/// one is set again, and for good from `on_app_exit`. Both raise it under the routing lock, just
+/// before they queue the pause that stops clicks coming here, so it says so before that pause
+/// runs, and under that lock only once the pause is queued.
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+pub(crate) fn hands_clicks_on() -> bool {
+    PAUSED_WHILE_UI_GONE.load(SeqCst) || PAUSED_FOR_GOOD.load(SeqCst)
 }
 
 /// Takes activations again once a UI is back.

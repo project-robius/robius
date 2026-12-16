@@ -149,11 +149,29 @@ pub(crate) fn check_readable_file(path: &Path) -> std::io::Result<()> {
     File::open(path).map(drop)
 }
 
+/// Fails as the backends do on an image they can't use: with `Error::Io` if it can't be read, and
+/// on Android and Linux, which pass its path on as text, with `Error::InvalidNotification` if that
+/// isn't UTF-8.
+pub(crate) fn check_image_file(path: &Path) -> Result<()> {
+    check_readable_file(path)?;
+    // Linux daemons get the resolved path.
+    #[cfg(all(target_os = "linux", not(target_env = "ohos")))]
+    let path = &std::fs::canonicalize(path)?;
+    #[cfg(any(
+        target_os = "android",
+        all(target_os = "linux", not(target_env = "ohos"))
+    ))]
+    if path.to_str().is_none() {
+        return Err(Error::InvalidNotification);
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod readable_file_tests {
     use std::{fs, io::ErrorKind, path::PathBuf};
 
-    use super::check_readable_file;
+    use super::{check_image_file, check_readable_file, Error};
 
     /// A new, empty folder for `test` that no other test or process uses.
     fn create_folder(test: &str) -> PathBuf {
@@ -197,6 +215,32 @@ mod readable_file_tests {
             assert_eq!(result, Ok(Err(ErrorKind::InvalidInput)));
         }
         let _ = fs::remove_dir_all(&folder);
+    }
+
+    #[test]
+    fn image_files_have_to_be_readable() {
+        let folder = create_folder("image-file");
+        let image = folder.join("image.png");
+        fs::write(&image, b"\x89PNG").unwrap();
+        let readable = check_image_file(&image);
+        let missing = check_image_file(&folder.join("missing.png"));
+        let _ = fs::remove_dir_all(&folder);
+        assert!(readable.is_ok());
+        assert!(matches!(missing, Err(Error::Io(_))));
+    }
+
+    // Linux daemons get the path as text, so one that isn't UTF-8 can't reach them.
+    #[cfg(all(target_os = "linux", not(target_env = "ohos")))]
+    #[test]
+    fn image_path_that_isnt_utf8_is_unusable_on_linux() {
+        use std::{ffi::OsStr, os::unix::ffi::OsStrExt};
+
+        let folder = create_folder("image-not-utf8");
+        let image = folder.join(OsStr::from_bytes(b"image-\xFF.png"));
+        fs::write(&image, b"\x89PNG").unwrap();
+        let result = check_image_file(&image);
+        let _ = fs::remove_dir_all(&folder);
+        assert!(matches!(result, Err(Error::InvalidNotification)));
     }
 }
 
@@ -318,7 +362,7 @@ mod xml_escape_tests {
 
 #[cfg(test)]
 mod tests {
-    use std::time::Duration;
+    use std::time::{Duration, SystemTime};
 
     use super::*;
     use crate::show::generate_id;
@@ -457,6 +501,22 @@ mod tests {
             .add_action(Action::reply("reply", "Reply").set_placeholder("Type a reply…"));
 
         assert!(notification.options.validate().is_ok());
+    }
+
+    #[test]
+    fn message_image_needs_a_path() {
+        let validate = |image: &str| {
+            let sender = Person::new("p", "Pat");
+            let message = Message::new(sender, "Sent a photo", SystemTime::UNIX_EPOCH);
+            Notification::new()
+                .set_conversation(Conversation::new("c", "Chat"))
+                .add_message(message.set_image(image))
+                .options
+                .validate()
+        };
+        assert!(matches!(validate(""), Err(Error::InvalidNotification)));
+        // Whether the file can be used is for the show to find out, which leaves it out if not.
+        assert!(validate("missing.png").is_ok());
     }
 
     #[test]

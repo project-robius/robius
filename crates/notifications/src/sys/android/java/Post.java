@@ -5,8 +5,12 @@ package robius.notifications;
 import android.app.Notification;
 import android.content.Context;
 
+import java.util.Arrays;
+
 /* A notification ready to hand to NotificationManager, and how strongly it alerts. */
 final class Post {
+    private static final long[] NO_CALLBACKS = new long[0];
+
     /* App notifications are posted at id 0, under their own id as the tag. */
     static final int NOTIFICATION_ID = 0;
     /* Our group summaries are posted at id 1, so no app id can be mistaken for one. */
@@ -31,6 +35,11 @@ final class Post {
     final boolean alertsOnce;
     /* Only replaces a notification that's still showing, and shows nothing otherwise. */
     final boolean replacesOnly;
+    /*
+     * The Rust callbacks of the shows it carries, merged ones included, until they're answered.
+     * Changed under the queue's lock, or once the post left the queue.
+     */
+    private long[] callbacks = NO_CALLBACKS;
 
     Post(String tag, int id, Notification.Builder builder, Interactions interactions,
             String[] conversation, String group, boolean isPersistent, boolean isSummary,
@@ -85,9 +94,38 @@ final class Post {
         boolean alertsAnyway = !isSilent && !alertsOnce;
         boolean newerAlertsAnyway = !newer.isSilent && !newer.alertsOnce;
         Post alerting = newerAlertsAnyway || (replacesOnly && !alertsAnyway) ? newer : this;
-        return new Post(newer.tag, newer.id, newer.builder, newer.interactions, newer.conversation,
-                newer.group, newer.isPersistent, newer.isSummary, newer.channelId,
-                alerting.isSilent, alerting.alertsOnce, replacesOnly && newer.replacesOnly);
+        Post merged = new Post(newer.tag, newer.id, newer.builder, newer.interactions,
+                newer.conversation, newer.group, newer.isPersistent, newer.isSummary,
+                newer.channelId, alerting.isSilent, alerting.alertsOnce,
+                replacesOnly && newer.replacesOnly);
+        // Both posts' shows get the merged post's answer, and only from it.
+        merged.callbacks = Arrays.copyOf(callbacks, callbacks.length + newer.callbacks.length);
+        System.arraycopy(newer.callbacks, 0, merged.callbacks, callbacks.length,
+                newer.callbacks.length);
+        callbacks = NO_CALLBACKS;
+        newer.callbacks = NO_CALLBACKS;
+        return merged;
+    }
+
+    /* Adds the callback of a show, unless it's 0. */
+    void addCallback(long callback) {
+        if (callback != 0) {
+            callbacks = Arrays.copyOf(callbacks, callbacks.length + 1);
+            callbacks[callbacks.length - 1] = callback;
+        }
+    }
+
+    /*
+     * Tells the shows it carries how it went, only the first time: `failure` is null once it's
+     * out, or when it has nothing to post.
+     */
+    void answer(Throwable failure) {
+        long[] answered = callbacks;
+        callbacks = NO_CALLBACKS;
+        String error = failure != null ? failure.toString() : null;
+        for (long callback : answered) {
+            Notifications.rustShowCallback(callback, error);
+        }
     }
 
     /* On the queue's thread, right before it's posted, which is when its PendingIntents are made. */
