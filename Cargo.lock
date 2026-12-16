@@ -1028,7 +1028,7 @@ dependencies = [
 [[package]]
 name = "robius-android-env"
 version = "0.2.1"
-source = "git+https://github.com/project-robius/robius-android-env#3380277f63f2ea7ce540e8c8384f48eb7f2ff802"
+source = "git+https://github.com/project-robius/robius-android-env#a4140eb09ec697b3c904228861a0a9b521ab398f"
 dependencies = [
  "jni",
  "ndk-context",

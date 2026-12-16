@@ -13,6 +13,7 @@ import android.app.FragmentTransaction;
 import android.content.ActivityNotFoundException;
 import android.content.ContentResolver;
 import android.content.ContentValues;
+import android.content.Context;
 import android.content.Intent;
 import android.content.pm.PackageManager;
 import android.database.Cursor;
@@ -578,10 +579,10 @@ public class FilePickerFragment extends Fragment {
      * Writes a `content://` URI's contents directly to a local file
      * without buffering it in memory.
      */
-    public static boolean copyUriToFile(Activity activity, String uriString, String destPath) {
+    public static boolean copyUriToFile(Context context, String uriString, String destPath) {
         try {
             Uri uri = Uri.parse(uriString);
-            try (InputStream input = activity.getContentResolver().openInputStream(uri);
+            try (InputStream input = context.getContentResolver().openInputStream(uri);
                  OutputStream output = new FileOutputStream(destPath)) {
                 if (input == null) {
                     return false;
@@ -631,10 +632,10 @@ public class FilePickerFragment extends Fragment {
     /**
      * Reads the full contents of a `content://` URI into memory.
      */
-    public static byte[] readUriBytes(Activity activity, String uriString) {
+    public static byte[] readUriBytes(Context context, String uriString) {
         try {
             Uri uri = Uri.parse(uriString);
-            try (InputStream input = activity.getContentResolver().openInputStream(uri);
+            try (InputStream input = context.getContentResolver().openInputStream(uri);
                  java.io.ByteArrayOutputStream output = new java.io.ByteArrayOutputStream()) {
                 if (input == null) {
                     return null;

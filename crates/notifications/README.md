@@ -627,6 +627,25 @@ buttons only reach a running process. Without the job service,
 `set_has_pending_work` can't start the app again, so no `ResumeWork` comes:
 check for unfinished work when the app starts.
 
+Asking for permission needs the app's current `Activity`, and so does the
+fallback's check for a tap that started the app. Makepad provides it. An app
+that uses `android-activity` 0.6.1 or newer (e.g., through winit, egui, or Bevy)
+has to depend on
+[`robius-android-env`](https://github.com/project-robius/robius-android-env#usage-of-this-crate-for-other-ui-toolkits)
+and pass it the `Activity` at the start of `android_main`:
+
+```rust,ignore
+#[unsafe(no_mangle)]
+fn android_main(app: android_activity::AndroidApp) {
+    // SAFETY: `app` keeps this reference to its Activity valid.
+    unsafe { robius_android_env::set_activity(app.activity_as_ptr()) }.unwrap();
+    // ...
+}
+```
+
+Without it, `request_permission` only reports whether notifications are
+enabled, so Android 13 and newer never show the prompt.
+
 - Every notification belongs to a channel. Without `set_channel`, each urgency
   gets its own default channel: "Quiet notifications", "Notifications",
   "Important notifications" and "Urgent notifications" (in English), and

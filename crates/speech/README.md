@@ -120,6 +120,22 @@ request is handled for you, through a headless fragment whose result routes back
 to the crate rather than to your activity's `onRequestPermissionsResult`, so no
 permission plumbing of your own is needed. This works just like other robius crates.
 
+Recognition needs the app's current `Activity`. Makepad apps get it through
+`robius-use-makepad`. An app that uses `android-activity` 0.6.1 or newer (e.g.,
+through winit, egui, or Bevy) has to depend on
+[`robius-android-env`](https://github.com/project-robius/robius-android-env#usage-of-this-crate-for-other-ui-toolkits)
+and pass it the `Activity` at the start of `android_main`, or else this crate
+reports speech recognition as unavailable:
+
+```rust,ignore
+#[unsafe(no_mangle)]
+fn android_main(app: android_activity::AndroidApp) {
+    // SAFETY: `app` keeps this reference to its Activity valid.
+    unsafe { robius_android_env::set_activity(app.activity_as_ptr()) }.unwrap();
+    // ...
+}
+```
+
 ## Building and validation
 
 Apple builds always compile the Swift bridge, and a missing toolchain will fail the build.

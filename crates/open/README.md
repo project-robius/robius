@@ -44,3 +44,20 @@ If the file doesn't exist, opening it returns `Error::NotFound`.
   which this opens through its `content:` URI in the media store instead.
   When opening a `content:` URI, this lets the other app read the file if this app can,
   e.g., for a file that this app saved to the Downloads collection.
+
+## Android setup
+
+Opening a URI needs the app's current `Activity`, to start the other app from.
+Makepad apps get it through `robius-use-makepad`.
+An app that uses `android-activity` 0.6.1 or newer (e.g., through winit, egui, or Bevy) has to depend on
+[`robius-android-env`](https://github.com/project-robius/robius-android-env#usage-of-this-crate-for-other-ui-toolkits)
+and pass it the `Activity` at the start of `android_main`, or else opening returns `Error::AndroidEnvironment`:
+
+```rust,ignore
+#[unsafe(no_mangle)]
+fn android_main(app: android_activity::AndroidApp) {
+    // SAFETY: `app` keeps this reference to its Activity valid.
+    unsafe { robius_android_env::set_activity(app.activity_as_ptr()) }.unwrap();
+    // ...
+}
+```

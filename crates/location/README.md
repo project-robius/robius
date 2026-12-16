@@ -60,6 +60,24 @@ As specified in the [Android documentation][android-docs].
 
 Note that these go in the `manifest` key section, not the `application` section.
 
+The permission dialog needs the app's current `Activity`. Makepad apps get it through `robius-use-makepad`.
+An app that uses `android-activity` 0.6.1 or newer (e.g., through winit, egui, or Bevy) has to depend on
+[`robius-android-env`](https://github.com/project-robius/robius-android-env#usage-of-this-crate-for-other-ui-toolkits)
+and pass it the `Activity` at the start of `android_main`:
+
+```rust,ignore
+#[unsafe(no_mangle)]
+fn android_main(app: android_activity::AndroidApp) {
+    // SAFETY: `app` keeps this reference to its Activity valid.
+    unsafe { robius_android_env::set_activity(app.activity_as_ptr()) }.unwrap();
+    // ...
+}
+```
+
+Without it, `request_authorization`, `update_once`, and `start_updates` return `Error::AndroidEnvironment`
+whenever they need to ask for permission. Everything else only needs the app's `Context`, so it works either way,
+e.g., dropping the `Manager` still stops its updates while the app closes.
+
 ### Minimum API level
 The minimum supported Android API level is **26 (Android 8.0)**: the bundled Java helper is loaded via
 `InMemoryDexClassLoader`, which requires API 26. Newer location APIs (e.g. `getCurrentLocation`) are used only

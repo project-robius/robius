@@ -59,12 +59,13 @@ impl Context {
             // Builder.build() throws on an empty title.
             return Err(Error::InvalidText);
         }
-        robius_android_env::with_activity(|env, context| {
+        // `BiometricPrompt` only needs a `Context`, as the system shows the prompt, not our `Activity`.
+        robius_android_env::with_application_context(|env, context| {
             let callback_class = callback::get_callback_class(env)?;
             let callback_boxed_dyn = Box::new(callback) as Box<dyn Fn(Result<()>) + Send>;
             let callback_boxed_boxed_ptr = Box::into_raw(Box::new(callback_boxed_dyn));
 
-            // with_activity attaches the thread permanently, so on a long-lived
+            // robius-android-env attaches the thread permanently, so on a long-lived
             // native thread the local refs never get freed. Scope them in a local
             // frame so the ref table doesn't overflow.
             let result = env.with_local_frame(16, |env| {

@@ -26,19 +26,31 @@ fn android_start_location_dir(location: Option<StartLocation>) -> Option<&'stati
     }
 }
 
-/// Runs `f` with the JNI env and the current activity.
+/// Runs `f` with the JNI env and the current activity, which the pickers are shown in.
 fn with_activity<T>(f: impl FnOnce(&mut JNIEnv<'_>, &JObject<'_>) -> Result<T>) -> Result<T> {
-    robius_android_env::with_activity(|env, activity| {
-        // A thread that native code attached keeps its local references until it detaches,
-        // so we free the ones `f` makes.
-        let result = env.with_local_frame(16, |env| f(env, activity));
-        // Don't leave a Java exception pending, as this thread may make more JNI calls.
-        if matches!(env.exception_check(), Ok(true)) {
-            let _ = env.exception_clear();
-        }
-        result
-    })
-    .unwrap_or(Err(Error::AndroidEnvironment))
+    robius_android_env::with_activity(|env, activity| in_local_frame(env, activity, f))
+        .unwrap_or(Err(Error::AndroidEnvironment))
+}
+
+/// Runs `f` with the JNI env and the app's `Context`, which is all that reading files needs.
+fn with_context<T>(f: impl FnOnce(&mut JNIEnv<'_>, &JObject<'_>) -> Result<T>) -> Result<T> {
+    robius_android_env::with_application_context(|env, context| in_local_frame(env, context, f))
+        .unwrap_or(Err(Error::AndroidEnvironment))
+}
+
+fn in_local_frame<T>(
+    env: &mut JNIEnv<'_>,
+    context: &JObject<'_>,
+    f: impl FnOnce(&mut JNIEnv<'_>, &JObject<'_>) -> Result<T>,
+) -> Result<T> {
+    // A thread that native code attached keeps its local references until it detaches,
+    // so we free the ones `f` makes.
+    let result = env.with_local_frame(16, |env| f(env, context));
+    // Don't leave a Java exception pending, as this thread may make more JNI calls.
+    if matches!(env.exception_check(), Ok(true)) {
+        let _ = env.exception_clear();
+    }
+    result
 }
 
 pub(crate) fn pick_file(options: DialogOptions, on_completion: DialogCallback) -> Result<()> {
@@ -46,12 +58,12 @@ pub(crate) fn pick_file(options: DialogOptions, on_completion: DialogCallback) -
 }
 
 pub(crate) fn read_uri_bytes(uri: &str) -> Result<Vec<u8>> {
-    with_activity(|env, activity| read_uri_bytes_inner(env, activity, uri))
+    with_context(|env, context| read_uri_bytes_inner(env, context, uri))
 }
 
 fn read_uri_bytes_inner(
     env: &mut JNIEnv<'_>,
-    activity: &JObject<'_>,
+    context: &JObject<'_>,
     uri: &str,
 ) -> Result<Vec<u8>> {
     let fragment_class = callback::get_fragment_class(env)?;
@@ -60,9 +72,9 @@ fn read_uri_bytes_inner(
     let result = env.call_static_method(
         fragment_class,
         "readUriBytes",
-        "(Landroid/app/Activity;Ljava/lang/String;)[B",
+        "(Landroid/content/Context;Ljava/lang/String;)[B",
         &[
-            JValueGen::Object(activity),
+            JValueGen::Object(context),
             JValueGen::Object(uri_jstring.as_ref()),
         ],
     )?;
@@ -88,17 +100,17 @@ fn read_uri_bytes_inner(
 }
 
 pub(crate) fn app_temp_dir() -> Result<PathBuf> {
-    with_activity(app_cache_dir_inner)
+    with_context(app_cache_dir_inner)
 }
 
 pub(crate) fn copy_uri_to_path(uri: &str, dest: &Path) -> Result<()> {
     let dest = dest.to_str().ok_or(Error::InvalidFileName)?;
-    with_activity(|env, activity| copy_uri_to_path_inner(env, activity, uri, dest))
+    with_context(|env, context| copy_uri_to_path_inner(env, context, uri, dest))
 }
 
 fn copy_uri_to_path_inner(
     env: &mut JNIEnv<'_>,
-    activity: &JObject<'_>,
+    context: &JObject<'_>,
     uri: &str,
     dest: &str,
 ) -> Result<()> {
@@ -110,9 +122,9 @@ fn copy_uri_to_path_inner(
         .call_static_method(
             fragment_class,
             "copyUriToFile",
-            "(Landroid/app/Activity;Ljava/lang/String;Ljava/lang/String;)Z",
+            "(Landroid/content/Context;Ljava/lang/String;Ljava/lang/String;)Z",
             &[
-                JValueGen::Object(activity),
+                JValueGen::Object(context),
                 JValueGen::Object(uri.as_ref()),
                 JValueGen::Object(dest.as_ref()),
             ],
@@ -128,13 +140,13 @@ fn copy_uri_to_path_inner(
     }
 }
 
-fn app_cache_dir_inner(env: &mut JNIEnv<'_>, activity: &JObject<'_>) -> Result<PathBuf> {
+fn app_cache_dir_inner(env: &mut JNIEnv<'_>, context: &JObject<'_>) -> Result<PathBuf> {
     let file = env
-        .call_method(activity, "getCacheDir", "()Ljava/io/File;", &[])?
+        .call_method(context, "getCacheDir", "()Ljava/io/File;", &[])?
         .l()?;
     if file.is_null() {
         return Err(Error::Io(std::io::Error::other(
-            "Activity.getCacheDir() returned null",
+            "Context.getCacheDir() returned null",
         )));
     }
     let path = env
