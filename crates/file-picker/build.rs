@@ -15,7 +15,11 @@ fn main() {
         let android_jar_path =
             android_build::android_jar(None).expect("Failed to find android.jar");
 
-        // Compile the .java file into a .class file.
+        // Start clean, so that a class we've since removed can't be passed to d8 below.
+        let classes_dir = out_dir.join("robius").join("file_picker");
+        let _ = std::fs::remove_dir_all(&classes_dir);
+
+        // Compile the .java file into .class files.
         assert!(
             android_build::JavaBuild::new()
                 .class_path(android_jar_path.clone())
@@ -27,10 +31,12 @@ fn main() {
             "javac invocation failed"
         );
 
-        let class_file = out_dir
-            .join("robius")
-            .join("file_picker")
-            .join("FilePickerFragment.class");
+        // `javac` writes each nested class, like the fragment's lifecycle callbacks, to its own file.
+        let class_files: Vec<PathBuf> = std::fs::read_dir(&classes_dir)
+            .expect("failed to read javac's output directory")
+            .map(|entry| entry.expect("failed to read javac's output").path())
+            .filter(|path| path.extension().is_some_and(|ext| ext == "class"))
+            .collect();
 
         let d8_jar_path = android_build::android_d8_jar(None).expect("Failed to find d8.jar");
 
@@ -44,7 +50,7 @@ fn main() {
                 .arg("26")
                 .arg("--output")
                 .arg(&out_dir)
-                .arg(&class_file)
+                .args(&class_files)
                 .run()
                 .expect("failed to acquire exit status for java d8.jar invocation")
                 .success(),
