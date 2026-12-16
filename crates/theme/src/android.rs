@@ -29,8 +29,7 @@ type JniResult<T> = jni::errors::Result<T>;
 const DEX: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/classes.dex"));
 
 pub(crate) fn query() -> Result<Option<Theme>> {
-    with_context(|env, context| {
-        let application = application(env, context)?;
+    with_context(|env, application| {
         let resources = env.call_method(application, "getResources", "()Landroid/content/res/Resources;", &[])?.l()?;
         let configuration = env.call_method(resources, "getConfiguration", "()Landroid/content/res/Configuration;", &[])?.l()?;
         Ok(theme(env.get_field(configuration, "uiMode", "I")?.i()?))
@@ -52,8 +51,7 @@ pub(crate) fn start() -> Result<()> {
 }
 
 /// Loads `NativeTheme` and registers one with the `Application`, which keeps it from then on.
-fn register(env: &mut JNIEnv<'_>, context: &JObject<'_>) -> JniResult<()> {
-    let application = application(env, context)?;
+fn register(env: &mut JNIEnv<'_>, application: &JObject<'_>) -> JniResult<()> {
     let dex = env.byte_array_from_slice(DEX)?;
     let dex = env.call_static_method("java/nio/ByteBuffer", "wrap", "([B)Ljava/nio/ByteBuffer;", &[JValue::Object(&dex)])?.l()?;
     // With a null parent, Android 8 and 9 can't resolve even `java.lang.Object`.
@@ -88,17 +86,15 @@ fn theme(ui_mode: jint) -> Option<Theme> {
     }
 }
 
-/// The `Application`, which outlives every `Activity` and has none of their overrides.
-fn application<'local>(env: &mut JNIEnv<'local>, context: &JObject<'_>) -> JniResult<JObject<'local>> {
-    env.call_method(context, "getApplicationContext", "()Landroid/content/Context;", &[])?.l()
-}
-
-/// Runs `run` with the JNI environment and the host app's `Context`, and frees the references it makes.
+/// Runs `run` with the JNI environment and the app's `Application`, and frees the references it makes.
+///
+/// We use the `Application` because it outlives every `Activity` and has none of their overrides.
+/// It also needs no `Activity`, which some apps have to hand to `robius-android-env` first.
 fn with_context<T>(run: impl FnOnce(&mut JNIEnv<'_>, &JObject<'_>) -> JniResult<T>) -> Result<T> {
     let failed = |error| Error::Unavailable(format!("a JNI call failed: {error}"));
     let mut was_called = false;
     let outcome = catch_unwind(AssertUnwindSafe(|| {
-        robius_android_env::with_activity(|env, context| {
+        robius_android_env::with_application_context(|env, context| {
             was_called = true;
             if context.is_null() {
                 return Err(Error::Unavailable("the app has no Android context yet".into()));

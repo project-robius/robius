@@ -49,6 +49,19 @@ A Flatpak app needs `--talk-name=org.sigxcpu.Feedback` to reach feedbackd, and `
 Confined Ubuntu Touch apps need no AppArmor policy group for hfd-service: the ubuntu-sdk and ubuntu-webapp templates allow it since 16.04 OTA-16.
 On iOS, nothing plays while the app records audio, unless its audio session sets `allowHapticsAndSystemSoundsDuringRecording`, which needs iOS 13.
 
+On Android, `perform()` plays through the current `Activity`'s window, except for weaker feedback, which plays through the `Vibrator`.
+Makepad apps get the `Activity` through `robius-use-makepad`.
+An app that uses `android-activity` 0.6.1 or newer (e.g., through winit, egui, or Bevy) has to depend on [`robius-android-env`](https://github.com/project-robius/robius-android-env#usage-of-this-crate-for-other-ui-toolkits) and pass it the `Activity` at the start of `android_main`, or else `perform()` returns `Error::Unavailable`:
+
+```rust,ignore
+#[unsafe(no_mangle)]
+fn android_main(app: android_activity::AndroidApp) {
+    // SAFETY: `app` keeps this reference to its Activity valid.
+    unsafe { robius_android_env::set_activity(app.activity_as_ptr()) }.unwrap();
+    // ...
+}
+```
+
 On iOS, `prepare()` puts the Taptic Engine in a prepared state for a few seconds, as Apple recommends for feedback that must line up with a gesture.
 On Windows, it looks up the device that will play the feedback, and on Linux, unless that type of feedback plays nothing, it connects to feedbackd, or else to hfd-service, which the bus starts if it isn't running. Elsewhere, it does nothing.
 

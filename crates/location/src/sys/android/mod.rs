@@ -74,7 +74,7 @@ impl Manager {
         // An owning `Arc` ref for the Java `LocationCallback`; freed in `drop`.
         let location_callback_ptr = Arc::into_raw(shared.clone());
 
-        let global = with_activity(|env, _| {
+        let global = with_context(|env, _| {
             let callback = construct_callback(env, location_callback_ptr)?;
             env.new_global_ref(callback).map_err(Error::from)
         });
@@ -99,45 +99,37 @@ impl Manager {
 
     pub fn request_authorization(&self, _access: Access, accuracy: Accuracy) -> Result<()> {
         *self.accuracy_slot() = accuracy;
-        with_activity(|env, activity| {
-            // Already allowed (coarse or fine)? Nothing to ask for. Coarse-only counts as enough even
-            // for a `Precise` request, so we don't nag the user every call.
-            if has_location_permission(env, activity)? {
-                return Ok(());
-            }
-            self.launch_permission_request(env, activity, accuracy)
-        })
+        // Already allowed (coarse or fine)? Nothing to ask for. Coarse-only counts as enough even
+        // for a `Precise` request, so we don't nag the user every call.
+        if with_context(has_location_permission)? {
+            return Ok(());
+        }
+        self.launch_permission_request(accuracy)
     }
 
     pub fn update_once(&self) -> Result<()> {
-        with_activity(|env, context| {
-            if has_location_permission(env, context)? {
-                run_update_once(env, context, &self.shared)
-            } else {
-                // Hold it and (re-)ask, so a request made while denied or undecided can still go through.
-                self.pending().update_once = true;
-                self.launch_permission_request(env, context, self.accuracy())
-            }
-        })
+        if with_context(has_location_permission)? {
+            return with_context(|env, context| run_update_once(env, context, &self.shared));
+        }
+        // Hold it and (re-)ask, so a request made while denied or undecided can still go through.
+        self.pending().update_once = true;
+        self.launch_permission_request(self.accuracy())
     }
 
     pub fn start_updates(&self) -> Result<()> {
-        with_activity(|env, context| {
-            if has_location_permission(env, context)? {
-                run_start_updates(env, context, &self.shared)
-            } else {
-                // Hold it and (re-)ask, so a request made while denied or undecided can still go through.
-                self.pending().start_updates = true;
-                self.launch_permission_request(env, context, self.accuracy())
-            }
-        })
+        if with_context(has_location_permission)? {
+            return with_context(|env, context| run_start_updates(env, context, &self.shared));
+        }
+        // Hold it and (re-)ask, so a request made while denied or undecided can still go through.
+        self.pending().start_updates = true;
+        self.launch_permission_request(self.accuracy())
     }
 
     pub fn stop_updates(&self) -> Result<()> {
         // Cancel a deferred `start_updates` so a later grant doesn't start updates after a stop.
         self.pending().start_updates = false;
 
-        with_activity(|env, context| run_remove_updates(env, context, &self.shared))
+        with_context(|env, context| run_remove_updates(env, context, &self.shared))
     }
 
     fn pending(&self) -> std::sync::MutexGuard<'_, Pending> {
@@ -154,12 +146,11 @@ impl Manager {
 
     /// Shows the permission dialog unless one is already in flight. The `requesting` flag makes it
     /// idempotent, so two callers asking at once still show only one dialog.
-    fn launch_permission_request(
-        &self,
-        env: &mut JNIEnv<'_>,
-        activity: &JObject<'_>,
-        accuracy: Accuracy,
-    ) -> Result<()> {
+    ///
+    /// Showing and removing this dialog are the only things here that need the current `Activity`.
+    /// Everything else uses the app's `Context`, so it keeps working while there's no `Activity`,
+    /// e.g., as the app closes.
+    fn launch_permission_request(&self, accuracy: Accuracy) -> Result<()> {
         if self.shared.requesting.swap(true, Ordering::SeqCst) {
             return Ok(());
         }
@@ -171,26 +162,29 @@ impl Manager {
             Accuracy::Precise => &[COARSE_LOCATION_PERMISSION, FINE_LOCATION_PERMISSION][..],
         };
 
-        let array = match permission_array(env, permissions) {
-            Ok(array) => array,
-            Err(error) => {
-                self.shared.requesting.store(false, Ordering::SeqCst);
-                return Err(error);
+        let mut shown = false;
+        let result = with_activity(|env, activity| {
+            let array = permission_array(env, permissions)?;
+            // `show` doesn't block; Java now owns `ptr` and will call the callback once. Only free `ptr`
+            // here if the JNI call itself failed, so Java never got it.
+            let ptr = Arc::into_raw(self.shared.clone());
+            match launch_permission_fragment(env, activity, ptr as jlong, &array) {
+                Ok(()) => {
+                    shown = true;
+                    Ok(())
+                }
+                Err(error) => {
+                    // SAFETY: `ptr` came from `Arc::into_raw` and Java never got it, so free it once.
+                    unsafe { drop(Arc::from_raw(ptr)) };
+                    Err(error)
+                }
             }
-        };
-
-        // `show` doesn't block; Java now owns `ptr` and will call the callback once. Only free `ptr`
-        // here if the JNI call itself failed, so Java never got it.
-        let ptr = Arc::into_raw(self.shared.clone());
-        match launch_permission_fragment(env, activity, ptr as jlong, &array) {
-            Ok(()) => Ok(()),
-            Err(error) => {
-                // SAFETY: `ptr` came from `Arc::into_raw` and Java never got it, so free it once.
-                unsafe { drop(Arc::from_raw(ptr)) };
-                self.shared.requesting.store(false, Ordering::SeqCst);
-                Err(error)
-            }
+        });
+        if !shown {
+            // No dialog is in flight, e.g., because there was no `Activity` to show it in.
+            self.shared.requesting.store(false, Ordering::SeqCst);
         }
+        result
     }
 }
 
@@ -201,7 +195,7 @@ impl Drop for Manager {
 
         // Clean up as best we can (Drop must not panic). Draining the callback makes sure it's
         // finished, so it's safe to free its `Arc` ref below.
-        let drained = with_activity(|env, context| {
+        let drained = with_context(|env, context| {
             let _ = run_remove_updates(env, context, &self.shared);
 
             if let Some(callback) = self.shared.callback.get() {
@@ -214,40 +208,54 @@ impl Drop for Manager {
                     .and_then(|value| value.z())
                 {}
             }
-
-            // Remove any in-flight fragment, so its `onDestroy` frees its `Arc` ref right away.
-            if self.shared.requesting.load(Ordering::SeqCst) {
-                let _ = remove_permission_fragment(env, context);
-            }
             Ok(())
         })
         .is_ok();
+
+        // Remove any in-flight fragment, so its `onDestroy` frees its `Arc` ref right away. Without an
+        // `Activity` to remove it from, it still frees that ref once it gets a result or is destroyed.
+        if self.shared.requesting.load(Ordering::SeqCst) {
+            let _ = with_activity(remove_permission_fragment);
+        }
 
         if drained {
             // SAFETY: the drain waited for `rust_callback` to finish, so it's safe to free the `new` `into_raw` ref.
             unsafe { drop(Arc::from_raw(self.location_callback_ptr)) };
         }
-        // Otherwise we couldn't make sure the callback had finished (e.g., the activity was gone),
-        // so leaking this ref is the safe choice.
+        // Otherwise we couldn't make sure the callback had finished (e.g., the app's `Context` wasn't
+        // available), so leaking this ref is the safe choice.
     }
 }
 
-/// Runs `f` with the JNI env and the current activity, for `Manager` methods and `drop`.
+/// Runs `f` with the JNI env and the app's `Context`, for `Manager` methods and `drop`.
 ///
 /// Callbacks from Java don't need this, as JNI frees their local references once they return.
+fn with_context<T>(f: impl FnOnce(&mut JNIEnv<'_>, &JObject<'_>) -> Result<T>) -> Result<T> {
+    robius_android_env::with_application_context(|env, context| in_local_frame(env, context, f))
+        .map_err(|_| Error::AndroidEnvironment)
+        .and_then(|x| x)
+}
+
+/// Like [`with_context`], but with the current `Activity`, which only the permission dialog needs.
 fn with_activity<T>(f: impl FnOnce(&mut JNIEnv<'_>, &JObject<'_>) -> Result<T>) -> Result<T> {
-    robius_android_env::with_activity(|env, activity| {
-        // A thread that native code attached keeps its local references until it detaches,
-        // so we free the ones `f` makes.
-        let result = env.with_local_frame(16, |env| f(env, activity));
-        // Don't leave a Java exception pending, as this thread may make more JNI calls.
-        if matches!(env.exception_check(), Ok(true)) {
-            let _ = env.exception_clear();
-        }
-        result
-    })
-    .map_err(|_| Error::AndroidEnvironment)
-    .and_then(|x| x)
+    robius_android_env::with_activity(|env, activity| in_local_frame(env, activity, f))
+        .map_err(|_| Error::AndroidEnvironment)
+        .and_then(|x| x)
+}
+
+fn in_local_frame<T>(
+    env: &mut JNIEnv<'_>,
+    context: &JObject<'_>,
+    f: impl FnOnce(&mut JNIEnv<'_>, &JObject<'_>) -> Result<T>,
+) -> Result<T> {
+    // A thread that native code attached keeps its local references until it detaches,
+    // so we free the ones `f` makes.
+    let result = env.with_local_frame(16, |env| f(env, context));
+    // Don't leave a Java exception pending, as this thread may make more JNI calls.
+    if matches!(env.exception_check(), Ok(true)) {
+        let _ = env.exception_clear();
+    }
+    result
 }
 
 /// Runs a held location request, sending any failure to the handler (there's no caller to return an
@@ -256,7 +264,7 @@ fn run_and_report<F>(shared: &Shared, f: F)
 where
     F: FnOnce(&mut JNIEnv, &JObject, &Shared) -> Result<()>,
 {
-    let result = robius_android_env::with_activity(|env, context| f(env, context, shared))
+    let result = robius_android_env::with_application_context(|env, context| f(env, context, shared))
         .map_err(|_| Error::AndroidEnvironment)
         .and_then(|x| x);
     if let Err(error) = result {
@@ -369,7 +377,7 @@ fn location_callback(shared: &Shared) -> &JObject<'static> {
 /// When `getCurrentLocation` gives us nothing: hand back the most recent cached location, or report
 /// [`Error::TemporarilyUnavailable`] if there isn't one.
 pub(super) fn deliver_last_known_or_error(shared: &Shared) {
-    let result = robius_android_env::with_activity(last_known_location)
+    let result = robius_android_env::with_application_context(last_known_location)
         .map_err(|_| Error::AndroidEnvironment)
         .and_then(|x| x);
 
@@ -568,7 +576,7 @@ pub struct Location<'a> {
 
 impl Location<'_> {
     pub fn coordinates(&self) -> Result<Coordinates> {
-        robius_android_env::with_activity(|env, _| {
+        robius_android_env::with_application_context(|env, _| {
             let latitude = env
                 .call_method(&self.inner, "getLatitude", "()D", &[])
                 .map_err(|e| map_android_error(env, e))?
@@ -588,7 +596,7 @@ impl Location<'_> {
     }
 
     pub fn altitude(&self) -> Result<f64> {
-        robius_android_env::with_activity(|env, _| {
+        robius_android_env::with_application_context(|env, _| {
             env.call_method(&self.inner, "getAltitude", "()D", &[])
                 .map_err(|e| map_android_error(env, e))?
                 .d()
@@ -599,7 +607,7 @@ impl Location<'_> {
     }
 
     pub fn bearing(&self) -> Result<f64> {
-        robius_android_env::with_activity(|env, _| {
+        robius_android_env::with_application_context(|env, _| {
             let bearing = env
                 .call_method(&self.inner, "getBearing", "()F", &[])
                 .map_err(|e| map_android_error(env, e))?
@@ -611,7 +619,7 @@ impl Location<'_> {
     }
 
     pub fn speed(&self) -> Result<f64> {
-        robius_android_env::with_activity(|env, _| {
+        robius_android_env::with_application_context(|env, _| {
             let speed = env
                 .call_method(&self.inner, "getSpeed", "()F", &[])
                 .map_err(|e| map_android_error(env, e))?
@@ -623,7 +631,7 @@ impl Location<'_> {
     }
 
     pub fn time(&self) -> Result<SystemTime> {
-        robius_android_env::with_activity(|env, _| {
+        robius_android_env::with_application_context(|env, _| {
             // `Location.getTime()` returns milliseconds since the Unix epoch, as a `long`.
             let millis = env
                 .call_method(&self.inner, "getTime", "()J", &[])

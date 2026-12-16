@@ -23,6 +23,24 @@ so that thread must keep running its event loop, and must not block waiting for 
 You can use your UI toolkit's inter-thread communication primitives (like `Cx::post_action()` in Makepad)
 to deliver the results from the callback that runs on background thread to your main UI thread.
 
+## Android setup
+
+Showing a picker or saving to Downloads needs the app's current `Activity`. Makepad apps get it through
+`robius-use-makepad`. An app that uses `android-activity` 0.6.1 or newer (e.g., through winit, egui, or Bevy)
+has to depend on [`robius-android-env`](https://github.com/project-robius/robius-android-env#usage-of-this-crate-for-other-ui-toolkits)
+and pass it the `Activity` at the start of `android_main`, or else those return `Error::AndroidEnvironment`:
+
+```rust,ignore
+#[unsafe(no_mangle)]
+fn android_main(app: android_activity::AndroidApp) {
+    // SAFETY: `app` keeps this reference to its Activity valid.
+    unsafe { robius_android_env::set_activity(app.activity_as_ptr()) }.unwrap();
+    // ...
+}
+```
+
+Reading or copying a picked file only needs the app's `Context`, so that works either way.
+
 ## Examples
 
 ```rust
