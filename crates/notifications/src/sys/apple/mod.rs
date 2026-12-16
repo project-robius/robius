@@ -132,11 +132,16 @@ pub(crate) fn show(options: &NotificationOptions) -> Result<()> {
             return Ok(());
         }
         let is_showing = listed.iter().any(|listed| listed.is_delivered);
-        // Built before anything is removed, so a show that fails there leaves everything in place.
         let request = build_request(center, options, is_showing && options.alerts_once(), None)?;
-        remove_message_notifications(center, &options.id, &listed);
+        // Its message notifications go after UN has taken it, so a failed show leaves them.
+        // UN may still add one it never answers, but a duplicate beats losing them.
+        add_request(center, request)?;
+        // The add's wait doesn't cover the removals, which UN must have before a hold ends.
+        if remove_message_notifications(center, &options.id, &listed) {
+            wait_until_sent(center);
+        }
         split::remove_tracked(&options.id);
-        add_request(center, request)
+        Ok(())
     })
 }
 
@@ -226,6 +231,8 @@ fn enrich_content(
     Retained::into_super(content)
 }
 
+/// UN may still have taken a request it never answered, but with no in-process schedule or
+/// progress bar here, nothing on screen depends on that.
 pub(crate) fn show_may_have_happened() -> bool {
     false
 }
@@ -821,20 +828,23 @@ fn remove_requests(
     center.removeDeliveredNotificationsWithIdentifiers(&ids);
 }
 
-/// Removes the message notifications in `listed` that belong to notification `id`.
+/// Removes the message notifications in `listed` that belong to notification `id`, returning
+/// whether there were any.
 fn remove_message_notifications(
     center: &UNUserNotificationCenter,
     id: &str,
     listed: &[split::Listed],
-) {
+) -> bool {
     let children: Vec<&str> = listed
         .iter()
         .filter(|listed| split::is_message_notification_of(&listed.id, id))
         .map(|listed| listed.id.as_str())
         .collect();
-    if !children.is_empty() {
-        remove_requests(center, children);
+    if children.is_empty() {
+        return false;
     }
+    remove_requests(center, children);
+    true
 }
 
 fn build_id_list(ids: impl IntoIterator<Item = impl AsRef<str>>) -> Retained<NSArray<NSString>> {

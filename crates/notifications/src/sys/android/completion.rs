@@ -105,6 +105,8 @@ impl CompletionInner {
             Ok(post) => post,
             Err(error) => {
                 log_error!("couldn't prepare an unfinished notice: {error}");
+                // An earlier notice was replaced all the same, so it mustn't show any more.
+                lock(&self.expiry.0).notice = None;
                 return;
             }
         };

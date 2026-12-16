@@ -297,6 +297,8 @@ impl State {
     ) -> Result<()> {
         let quiet = options.alerts_once() && is_showing;
         let toast = self.build_toast(options, tag, quiet, None)?;
+        // Removed before it shows, since at the cap of about 20 toasts a new one pushes out the
+        // oldest, which may be another conversation's rather than one it replaces.
         self.remove_replaced(&options.id, tag, message_tags);
         self.show_built_toast(options, tag, toast)
     }
@@ -421,6 +423,7 @@ impl State {
             // Older Windows versions don't take one on scheduled toasts, which costs nothing else.
             let _ = toast.SetExpirationTime(&expiration);
         }
+        // Removed before it's scheduled, or it would go with every scheduled toast of its tag.
         self.remove_replaced(&options.id, tag, message_tags);
         match self.notifier.AddToSchedule(&toast) {
             Ok(()) => {
