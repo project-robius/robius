@@ -3,7 +3,7 @@
 
 use std::{
     cell::{OnceCell, RefCell},
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     fs,
     future::poll_fn,
     io,
@@ -23,7 +23,7 @@ use zbus::{
     export::futures_core::Stream,
     fdo::DBusProxy,
     message::{Flags, Sequence},
-    names::{BusName, ErrorName, OwnedUniqueName, UniqueName},
+    names::{BusName, ErrorName, OwnedUniqueName, UniqueName, WellKnownName},
     zvariant::Value,
     DBusError, Message, Proxy,
 };
@@ -65,6 +65,10 @@ const DISMISSED_BY_USER: u32 = 2;
 /// KDE Plasma's answer to a `Notify` with the same text as the one it took last, within a second.
 const EXCESS_NOTIFICATION_GENERATION: &str =
     "org.freedesktop.Notifications.Error.ExcessNotificationGeneration";
+/// The bus's answers for a call to a name nobody has, with and without auto-start. A daemon's
+/// unique name gets them once that daemon has left the bus.
+const SERVICE_UNKNOWN: &str = "org.freedesktop.DBus.Error.ServiceUnknown";
+const NAME_HAS_NO_OWNER: &str = "org.freedesktop.DBus.Error.NameHasNoOwner";
 
 const LAUNCHER_ENTRY_PATH: &str = "/com/canonical/unity/launcherentry";
 const LAUNCHER_ENTRY_INTERFACE: &str = "com.canonical.Unity.LauncherEntry";
@@ -77,8 +81,12 @@ thread_local! {
 static EXITING: AtomicBool = AtomicBool::new(false);
 /// Set once the daemon dropped a notification, which is logged only the first time.
 static DROPPED_ANY: AtomicBool = AtomicBool::new(false);
-/// The connection and the server ids of its open notifications, for `run_exit_steps` to close.
-static OPEN_AT_EXIT: Mutex<Option<(Connection, Vec<u32>)>> = Mutex::new(None);
+/// The connection and its open notifications, for `run_exit_steps` to close.
+static OPEN_AT_EXIT: Mutex<Option<(Connection, Vec<OpenNotification>)>> = Mutex::new(None);
+
+/// One of our open notifications as a daemon knows it: the daemon that gave its server id, the
+/// only one that id means anything to, and the id.
+type OpenNotification = (Option<OwnedUniqueName>, u32);
 
 /// Everything the OS thread knows about the daemon.
 #[derive(Default)]
@@ -159,7 +167,8 @@ struct Shown {
     activation_token: Option<String>,
     /// When the daemon answered the `Notify` that showed this version.
     shown_at: Sequence,
-    /// The daemon that answered it, the only one whose signals are about this version.
+    /// The daemon that answered it, the only one whose signals are about this version. Its server
+    /// id means nothing to any other, so closes and replaces go only to this one.
     owner: Option<OwnedUniqueName>,
     /// Whether the daemon gave it a new id, rather than showing it in place of an open one.
     has_new_id: bool,
@@ -178,6 +187,12 @@ struct Listener {
     replaced_at: Sequence,
     /// Wakes the listener once `replaced_at` moves.
     waker: Option<Waker>,
+    /// Whether the listener has heard the name change owner.
+    name_owner_changed: bool,
+    /// The daemons that gave up the name whose notifications the OS thread hasn't forgotten yet,
+    /// unless the listener heard them take it back. Unique names are never reused, so a new daemon
+    /// is never one of them.
+    former_owners: HashSet<OwnedUniqueName>,
 }
 
 pub(super) fn set_identity(identity: AppIdentity) {
@@ -213,15 +228,15 @@ pub(crate) fn cancel(id: &str) -> Result<()> {
 
 pub(crate) fn cancel_all() -> Result<()> {
     with_state(|state| {
-        let server_ids: Vec<u32> = state.tracked.server_ids.values().copied().collect();
+        let open = state.tracked.get_open();
         state.tracked.clear();
         // Sent without waiting, so a hung daemon can't hold up the OS thread for each one.
-        for server_id in server_ids {
+        for (owner, server_id) in open {
             // Gone once a close found it broken, and a new one couldn't close what it showed.
             let Some(connection) = &state.connection else {
                 break;
             };
-            let sent = send_close(connection, server_id);
+            let sent = send_close(connection, owner.as_deref(), server_id);
             if let Err(error) = state.check(sent) {
                 log_error!("couldn't close notification {server_id}: {error}");
             }
@@ -281,15 +296,15 @@ pub(crate) fn query_daemon() -> Result<()> {
 /// closes from a fresh thread without waiting for the daemon, so a hung one can't delay the exit.
 pub(crate) fn run_exit_steps() {
     EXITING.store(true, SeqCst);
-    let Some((connection, server_ids)) = lock(&OPEN_AT_EXIT).take() else {
+    let Some((connection, open)) = lock(&OPEN_AT_EXIT).take() else {
         return;
     };
     let (closed, all_closed) = mpsc::channel();
     let closing = thread::Builder::new()
         .name("robius-notifications-exit".to_owned())
         .spawn(move || {
-            for server_id in server_ids {
-                if let Err(error) = send_close(&connection, server_id) {
+            for (owner, server_id) in open {
+                if let Err(error) = send_close(&connection, owner.as_deref(), server_id) {
                     log_warn!("couldn't close notification {server_id} at exit: {error}");
                     break;
                 }
@@ -311,10 +326,9 @@ fn with_state<T>(f: impl FnOnce(&mut State) -> T) -> T {
     STATE.with_borrow_mut(|state| {
         let result = f(state);
         let open = match &state.connection {
-            Some(connection) if !state.tracked.server_ids.is_empty() => Some((
-                connection.clone(),
-                state.tracked.server_ids.values().copied().collect(),
-            )),
+            Some(connection) if !state.tracked.server_ids.is_empty() => {
+                Some((connection.clone(), state.tracked.get_open()))
+            }
             _ => None,
         };
         *lock(&OPEN_AT_EXIT) = open;
@@ -378,6 +392,25 @@ impl State {
         })
     }
 
+    /// Whether `owner`, the daemon that showed a tracked version, still has the name. It does
+    /// unless it's one of the listener's former owners. A daemon that left stops being one once
+    /// this thread forgets its notifications, after which nothing tracked is its own. The listener
+    /// can hear that a daemon gave up the name before this thread does, but a daemon that just
+    /// took the name can answer this thread before the listener hears of that. So can one that
+    /// took it back, which is refused until the listener hears of that only if it took it back
+    /// before this thread forgot its notifications.
+    fn has_name(&self, owner: Option<&UniqueName<'_>>) -> bool {
+        let Some(listener) = &self.listener else {
+            return true;
+        };
+        let listener = lock(listener);
+        match owner {
+            Some(owner) => !listener.former_owners.contains(owner.as_str()),
+            // Which daemon showed it isn't known, so only until the name changes owner.
+            None => !listener.name_owner_changed,
+        }
+    }
+
     /// The app's desktop entry, looked up the first time it's needed.
     fn get_desktop_entry(&self) -> Option<&DesktopEntry> {
         let identity = self.identity.as_ref()?;
@@ -439,7 +472,15 @@ impl State {
         if EXITING.load(SeqCst) {
             return Err(Error::Platform("the app is exiting".to_owned()));
         }
-        let replaces_id = self.tracked.server_ids.get(&options.id).copied();
+        // Only the daemon that showed it can replace it, and not once it has given up the name,
+        // which the listener can know before this thread does.
+        let replaced = self
+            .tracked
+            .server_ids
+            .get(&options.id)
+            .map(|&server_id| (server_id, self.tracked.get_owner(server_id)))
+            .filter(|(_, owner)| self.has_name(owner.as_deref()));
+        let replaces_id = replaced.as_ref().map(|&(server_id, _)| server_id);
         if replace_only && replaces_id.is_none() {
             return Ok(());
         }
@@ -506,9 +547,25 @@ impl State {
             );
             None
         });
-        // The notification's own image, else the conversation's or the sender's avatar, if one
-        // can be read.
-        let image = image.or_else(|| {
+        // Only the newest message shows, so its picture goes with it, and an older one's would go
+        // with newer text. One that can't be used is left out, like an avatar.
+        let message_image = options
+            .newest_message()
+            .and_then(|message| message.image.as_deref())
+            .and_then(|image| {
+                get_image_path(image)
+                    .map_err(|error| {
+                        log_warn!(
+                            "couldn't use the image of a message of notification {}, so leaving \
+                             it out: {error}",
+                            options.id
+                        )
+                    })
+                    .ok()
+            });
+        // The newest message's picture, else the notification's own image, else the
+        // conversation's or the sender's avatar, if one can be read.
+        let image = message_image.or(image).or_else(|| {
             options
                 .conversation
                 .iter()
@@ -592,13 +649,20 @@ impl State {
             hints,
             expire_timeout,
         );
+        let owner = replaced.as_ref().and_then(|(_, owner)| owner.as_deref());
         let reply = connection.call_method(
-            Some(DESTINATION),
+            Some(get_destination(owner)),
             PATH,
             Some(INTERFACE),
             "Notify",
             &arguments,
         );
+        // The daemon that showed it has left the bus, taking it along, so this shows a new one,
+        // unless it's only an update.
+        if replaces_id.is_some() && reply.as_ref().is_err_and(is_gone) {
+            self.tracked.server_ids.remove(&options.id);
+            return self.notify(options, replace_only, post);
+        }
         // Only an error reply means the daemon didn't take it: a call that timed out, lost its
         // connection or got a reply that doesn't decode may still have shown.
         self.may_have_shown = !matches!(
@@ -656,7 +720,7 @@ impl State {
             if replace_only && server_id != replaced_id {
                 self.tracked.server_ids.remove(&options.id);
                 show::remove_closed_progress(&options.id, options.progress_generation);
-                return self.close_server_id(server_id);
+                return self.close_server_id(reply.header().sender(), server_id);
             }
         }
         let versions = self.tracked.shown.entry(server_id).or_default();
@@ -701,17 +765,21 @@ impl State {
     /// Closes the notification with our `id`, forgetting it first so a late signal finds nothing.
     fn close(&mut self, id: &str) -> Result<()> {
         let server_id = self.tracked.server_ids.get(id).copied();
+        let owner = server_id.and_then(|server_id| self.tracked.get_owner(server_id));
         self.tracked.retain(|shown| shown.id != id);
-        server_id.map_or(Ok(()), |server_id| self.close_server_id(server_id))
+        server_id.map_or(Ok(()), |server_id| {
+            self.close_server_id(owner.as_deref(), server_id)
+        })
     }
 
-    fn close_server_id(&mut self, server_id: u32) -> Result<()> {
+    /// Closes `server_id` at `owner`, the daemon that gave it.
+    fn close_server_id(&mut self, owner: Option<&UniqueName<'_>>, server_id: u32) -> Result<()> {
         // A new connection couldn't close what an earlier one showed.
         let Some(connection) = self.connection.clone() else {
             return Ok(());
         };
         match connection.call_method(
-            Some(DESTINATION),
+            Some(get_destination(owner)),
             PATH,
             Some(INTERFACE),
             "CloseNotification",
@@ -719,7 +787,7 @@ impl State {
         ) {
             // The spec has a daemon answer an error it doesn't name for a notification that's
             // already gone, and GNOME answers `InvalidArgs` for an id the caller no longer owns,
-            // so any error answer means it's gone.
+            // so any error answer means it's gone, like the bus's for a daemon that left.
             Err(zbus::Error::MethodError(..)) => Ok(()),
             result => self.check(result).map(drop),
         }
@@ -750,6 +818,17 @@ impl State {
             &(uri, properties),
         );
         self.check(sent)
+    }
+
+    /// Forgets the notifications of `owner`, a daemon that gave up the name. Nothing tracked is
+    /// its own after that, and anything it shows from then on, it shows while it has the name
+    /// again, so it stops being a former owner.
+    fn forget_departed(&mut self, owner: &UniqueName<'_>) {
+        self.capabilities = None;
+        self.tracked.forget_daemon(owner);
+        if let Some(listener) = &self.listener {
+            lock(listener).former_owners.remove(owner.as_str());
+        }
     }
 
     fn handle_signal(&mut self, signal: &Message) {
@@ -840,7 +919,7 @@ impl State {
                 } else if let Some(mut newest) = newer.pop() {
                     // Closed before it's sent again, since newer KDE Plasma then takes the same
                     // text at once. Plasma 6.8 and earlier still turn that down within a second.
-                    if let Err(error) = self.close_server_id(server_id) {
+                    if let Err(error) = self.close_server_id(newest.owner.as_deref(), server_id) {
                         log_error!("couldn't close notification {server_id}: {error}");
                     }
                     if let Some(options) = newest.options.take().filter(|_| should_show) {
@@ -903,7 +982,7 @@ impl State {
             // Sent without waiting, so a hung daemon can't hold up the OS thread for each click.
             // It still goes out before anything the handler queues.
             if let Some(connection) = self.connection.clone() {
-                let sent = send_close(&connection, server_id);
+                let sent = send_close(&connection, sender, server_id);
                 if let Err(error) = self.check(sent) {
                     log_error!("couldn't close notification {server_id}: {error}");
                 }
@@ -917,7 +996,7 @@ impl State {
             _ => return,
         };
         let reply = connection.call_method(
-            Some(DESTINATION),
+            Some(get_destination(sender)),
             PATH,
             Some(INTERFACE),
             "GetServerInformation",
@@ -982,6 +1061,26 @@ impl Tracked {
         Some(versions)
     }
 
+    /// The daemon that gave `server_id`, the only one that id means anything to.
+    fn get_owner(&self, server_id: u32) -> Option<OwnedUniqueName> {
+        self.shown.get(&server_id)?.last()?.owner.clone()
+    }
+
+    /// Our open notifications, each with the daemon that gave its server id.
+    fn get_open(&self) -> Vec<OpenNotification> {
+        self.server_ids
+            .values()
+            .map(|&server_id| (self.get_owner(server_id), server_id))
+            .collect()
+    }
+
+    /// Forgets what `owner` showed, which went with it when it gave up the name, and anything
+    /// whose daemon isn't known, which could be one of those. That frees their progress, as a
+    /// close would, but reports no dismissal.
+    fn forget_daemon(&mut self, owner: &UniqueName<'_>) {
+        self.retain(|shown| shown.owner.as_deref().is_some_and(|other| other != owner));
+    }
+
     /// Keeps the versions `keep` accepts, and our ids only while their newest version is kept.
     fn retain(&mut self, keep: impl Fn(&Shown) -> bool) {
         self.shown.retain(|_, versions| {
@@ -1009,6 +1108,24 @@ impl Tracked {
     }
 }
 
+impl Listener {
+    /// Notes that the name went from `old_owner` to `new_owner`. A daemon that gave it up is a
+    /// former owner until it takes it back or the OS thread forgets its notifications.
+    fn handle_owner_change(
+        &mut self,
+        old_owner: Option<&UniqueName<'_>>,
+        new_owner: Option<&UniqueName<'_>>,
+    ) {
+        self.name_owner_changed = true;
+        if let Some(old_owner) = old_owner {
+            self.former_owners.insert(old_owner.to_owned().into());
+        }
+        if let Some(new_owner) = new_owner {
+            self.former_owners.remove(new_owner.as_str());
+        }
+    }
+}
+
 /// Listens for the daemon's signals and its name changing owner, on the connection that sends
 /// `Notify`, since most daemons send their signals only to that one.
 fn listen(connection: &Connection, generation: u64) -> Result<Arc<Mutex<Listener>>> {
@@ -1032,6 +1149,8 @@ fn listen(connection: &Connection, generation: u64) -> Result<Arc<Mutex<Listener
         // while a stream's queue is full. The streams only end with the connection.
         let hand_on_signals = move || {
             let mut reported_up_to = Sequence::default();
+            // Daemons that gave up the name, whose notifications go after their signals.
+            let mut departed: Vec<OwnedUniqueName> = Vec::new();
             // zbus runs this too, since with tokio it may only read the socket while some thread
             // is inside its `block_on`. The streams get dropped in there as well.
             zbus::block_on(poll_fn(move |cx| loop {
@@ -1055,17 +1174,27 @@ fn listen(connection: &Connection, generation: u64) -> Result<Arc<Mutex<Listener
                     }
                     Poll::Pending => {}
                 }
+                // zbus queues a message on every stream it's for before reading the next, so the
+                // signals that came before these changes have all been handed on.
+                for owner in departed.drain(..) {
+                    submit_if_current(generation, move |state| state.forget_departed(&owner));
+                }
                 match Pin::new(&mut owner_changes).poll_next(cx) {
-                    // A daemon that just took the name knows nothing yet; one that left took our
-                    // notifications.
-                    Poll::Ready(Some(change))
-                        if change.args().is_ok_and(|args| args.old_owner().is_none()) => {}
                     Poll::Ready(Some(change)) => {
-                        let position = change.message().recv_position();
-                        submit_if_current(generation, move |state| {
-                            state.capabilities = None;
-                            state.tracked.retain(|shown| shown.shown_at > position);
-                        });
+                        let Ok(args) = change.args() else {
+                            continue;
+                        };
+                        let to_owned =
+                            |name: &UniqueName<'_>| OwnedUniqueName::from(name.to_owned());
+                        // Known here first, so the OS thread stops replacing at the old daemon
+                        // before it hears of this.
+                        lock(&shared).handle_owner_change(
+                            args.old_owner().as_ref(),
+                            args.new_owner().as_ref(),
+                        );
+                        // A daemon that just took the name knows nothing yet; one that left took
+                        // our notifications.
+                        departed.extend(args.old_owner().as_ref().map(to_owned));
                     }
                     Poll::Ready(None) => return Poll::Ready(()),
                     Poll::Pending => return Poll::Pending,
@@ -1096,11 +1225,16 @@ fn deliver(interaction: Interaction) {
     interaction::deliver(interaction, Completion::new(CompletionInner::default()));
 }
 
-/// Sends `CloseNotification` without waiting for an answer, so a hung daemon can't hold up the
-/// caller. It starts no daemon either, since one that isn't running shows nothing of ours.
-fn send_close(connection: &Connection, server_id: u32) -> zbus::Result<()> {
+/// Sends `CloseNotification` to `owner`, the daemon that gave `server_id`, without waiting for an
+/// answer, so a hung daemon can't hold up the caller. It starts no daemon either, since one that
+/// isn't running shows nothing of ours.
+fn send_close(
+    connection: &Connection,
+    owner: Option<&UniqueName<'_>>,
+    server_id: u32,
+) -> zbus::Result<()> {
     let call = Message::method_call(PATH, "CloseNotification")?
-        .destination(DESTINATION)?
+        .destination(get_destination(owner))?
         .interface(INTERFACE)?
         .with_flags(Flags::NoReplyExpected)?
         .with_flags(Flags::NoAutoStart)?
@@ -1108,8 +1242,28 @@ fn send_close(connection: &Connection, server_id: u32) -> zbus::Result<()> {
     connection.send(&call)
 }
 
+/// Where a call about a notification `owner` showed goes: to that daemon alone, since one that
+/// took the name since may have given its id to another notification, even another app's. Unique
+/// names are never reused, so once that daemon has left the bus, the call reaches no one. Without
+/// an owner, as for a new notification, it goes to whoever has the name.
+fn get_destination<'a>(owner: Option<&'a UniqueName<'_>>) -> BusName<'a> {
+    match owner {
+        Some(owner) => BusName::Unique(owner.as_ref()),
+        None => BusName::WellKnown(WellKnownName::from_static_str_unchecked(DESTINATION)),
+    }
+}
+
+/// Whether the bus answered that a call's destination isn't on it, as for a daemon that left.
+fn is_gone(error: &zbus::Error) -> bool {
+    matches!(
+        error,
+        zbus::Error::MethodError(name, ..)
+            if matches!(name.as_str(), SERVICE_UNKNOWN | NAME_HAS_NO_OWNER)
+    )
+}
+
 /// `image` as the `image-path` hint takes it, or an error if it can't be read or sent.
-/// `schedule::check_image` checks the same, so the two must stay alike.
+/// `check_image_file` checks the same, so the two must stay alike.
 fn get_image_path(image: &Path) -> Result<String> {
     check_readable_file(image)?;
     let path = fs::canonicalize(image)?.into_os_string();
@@ -1126,16 +1280,172 @@ fn map_error(error: zbus::Error) -> Error {
     };
     // A call to a daemon that won't start gets the bus's or systemd's activation error.
     let is_no_service = name.is_some_and(|name| {
-        matches!(
-            name.as_str(),
-            "org.freedesktop.DBus.Error.ServiceUnknown"
-                | "org.freedesktop.DBus.Error.NameHasNoOwner"
-        ) || name.starts_with("org.freedesktop.DBus.Error.Spawn.")
+        matches!(name.as_str(), SERVICE_UNKNOWN | NAME_HAS_NO_OWNER)
+            || name.starts_with("org.freedesktop.DBus.Error.Spawn.")
             || name.starts_with("org.freedesktop.systemd1.")
     });
     if is_no_service {
         Error::NoService
     } else {
         Error::Platform(format!("a D-Bus call failed: {error}"))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn name(name: &str) -> OwnedUniqueName {
+        OwnedUniqueName::try_from(name).unwrap()
+    }
+
+    /// A version of our `id` that's showing, which daemon `owner` answered.
+    fn showing(id: &str, owner: &str) -> Shown {
+        Shown {
+            id: id.to_owned(),
+            metadata: Vec::new(),
+            inline_reply_action_id: None,
+            is_resident: false,
+            reports_dismissal: true,
+            replace_only: false,
+            progress_generation: 0,
+            was_acted_on: false,
+            action_answered_at: None,
+            activation_token: None,
+            shown_at: Sequence::default(),
+            owner: Some(name(owner)),
+            has_new_id: true,
+            replaced_at: None,
+            options: None,
+        }
+    }
+
+    /// `a` and `b` from a daemon that then left, and `c` from the one that took the name.
+    fn track_across_a_restart() -> Tracked {
+        let mut tracked = Tracked::default();
+        for (id, server_id, owner) in [("a", 1, ":1.5"), ("b", 2, ":1.5"), ("c", 3, ":1.9")] {
+            tracked.server_ids.insert(id.to_owned(), server_id);
+            tracked.shown.insert(server_id, vec![showing(id, owner)]);
+        }
+        tracked
+    }
+
+    #[test]
+    fn a_daemon_that_left_takes_only_its_own_notifications() {
+        let mut tracked = track_across_a_restart();
+        // One no daemon is known for could be the old one's, so it goes too.
+        let mut unknown = showing("d", ":1.9");
+        unknown.owner = None;
+        tracked.server_ids.insert("d".to_owned(), 4);
+        tracked.shown.insert(4, vec![unknown]);
+        tracked.forget_daemon(&name(":1.5"));
+        // Gone from the active ids and the closes at exit, and a later show of `a` has no server
+        // id to replace.
+        assert_eq!(tracked.get_open(), [(Some(name(":1.9")), 3)]);
+        assert!(!tracked.server_ids.contains_key("a"));
+        assert_eq!(tracked.shown.keys().collect::<Vec<_>>(), [&3]);
+    }
+
+    #[test]
+    fn each_close_at_exit_goes_to_the_daemon_that_gave_its_id() {
+        let mut open = track_across_a_restart().get_open();
+        open.sort_unstable_by_key(|&(_, server_id)| server_id);
+        let expected = [
+            (Some(name(":1.5")), 1),
+            (Some(name(":1.5")), 2),
+            (Some(name(":1.9")), 3),
+        ];
+        assert_eq!(open, expected);
+    }
+
+    #[test]
+    fn calls_about_a_notification_go_only_to_its_daemon() {
+        let owner = name(":1.5");
+        assert_eq!(
+            get_destination(Some(&*owner)),
+            BusName::try_from(":1.5").unwrap()
+        );
+        // A new notification goes to whoever has the name, which may start a daemon for it.
+        assert_eq!(get_destination(None), DESTINATION);
+    }
+
+    #[test]
+    fn only_the_bus_missing_the_destination_means_the_daemon_left() {
+        let call = Message::method_call(PATH, "Notify")
+            .unwrap()
+            .build(&())
+            .unwrap();
+        let answer = |name: &str| {
+            let error = Message::error(&call.header(), name).unwrap();
+            zbus::Error::from(error.build(&("why",)).unwrap())
+        };
+        assert!(is_gone(&answer(SERVICE_UNKNOWN)));
+        assert!(is_gone(&answer(NAME_HAS_NO_OWNER)));
+        // The daemon's own answers mean it's still there.
+        assert!(!is_gone(&answer(EXCESS_NOTIFICATION_GENERATION)));
+        assert!(!is_gone(&answer("org.freedesktop.DBus.Error.InvalidArgs")));
+        let timed_out = io::Error::from(io::ErrorKind::TimedOut);
+        assert!(!is_gone(&zbus::Error::InputOutput(Arc::new(timed_out))));
+    }
+
+    /// A state whose listener hasn't heard the name change owner.
+    fn listening() -> (State, Arc<Mutex<Listener>>) {
+        let listener = Arc::new(Mutex::new(Listener::default()));
+        let state = State {
+            listener: Some(listener.clone()),
+            ..State::default()
+        };
+        (state, listener)
+    }
+
+    #[test]
+    fn only_the_daemon_that_has_the_name_may_replace() {
+        let (state, listener) = listening();
+        let (old, new) = (name(":1.5"), name(":1.9"));
+        // Until the name changes owner, the daemon that answered still has it.
+        assert!(state.has_name(Some(&*old)));
+        assert!(state.has_name(None));
+        lock(&listener).handle_owner_change(Some(&*old), None);
+        assert!(!state.has_name(Some(&*old)));
+        lock(&listener).handle_owner_change(None, Some(&*new));
+        assert!(!state.has_name(Some(&*old)));
+        assert!(state.has_name(Some(&*new)));
+        // A version with no known owner can't be told apart from the old daemon's.
+        assert!(!state.has_name(None));
+    }
+
+    #[test]
+    fn the_daemon_that_just_answered_may_replace_before_the_listener_hears_of_it() {
+        let (state, listener) = listening();
+        let (old, new) = (name(":1.5"), name(":1.9"));
+        lock(&listener).handle_owner_change(Some(&*old), None);
+        // A show started a new daemon, which answered before the listener heard it take the name.
+        assert!(state.has_name(Some(&*new)));
+        lock(&listener).handle_owner_change(None, Some(&*new));
+        assert!(state.has_name(Some(&*new)));
+    }
+
+    #[test]
+    fn a_daemon_that_takes_the_name_back_may_replace_again() {
+        let (state, listener) = listening();
+        let (first, second) = (name(":1.5"), name(":1.9"));
+        // The first daemon stays on the bus while the second has the name, then gets it back.
+        lock(&listener).handle_owner_change(Some(&*first), Some(&*second));
+        assert!(!state.has_name(Some(&*first)));
+        lock(&listener).handle_owner_change(Some(&*second), Some(&*first));
+        assert!(state.has_name(Some(&*first)));
+        assert!(!state.has_name(Some(&*second)));
+    }
+
+    #[test]
+    fn a_daemon_whose_notifications_are_forgotten_may_replace_again() {
+        let (mut state, listener) = listening();
+        let (first, second) = (name(":1.5"), name(":1.9"));
+        lock(&listener).handle_owner_change(Some(&*first), Some(&*second));
+        state.forget_departed(&first);
+        // The first daemon took the name back and answered before the listener heard of that.
+        assert!(state.has_name(Some(&*first)));
+        // Departures the OS thread has handled aren't kept for the rest of the connection.
+        assert!(lock(&listener).former_owners.is_empty());
     }
 }

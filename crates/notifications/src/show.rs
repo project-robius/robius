@@ -24,6 +24,8 @@ use crate::{
 
 /// A scheduled time closer than this is shown right away.
 const SCHEDULE_NOW_THRESHOLD: Duration = Duration::from_millis(50);
+/// What every id from [`generate_id`] starts with.
+pub(crate) const GENERATED_ID_PREFIX: &str = "robius-notification-";
 
 impl Notification {
     /// Hands it to the OS without waiting and returns its id; OS-side failures are only logged.
@@ -32,8 +34,6 @@ impl Notification {
     }
 
     /// Like `show`, and `on_shown` gets the OS's answer later, on the crate's callback thread.
-    /// On Android that answer covers the crate's checks and queueing: a failure once the queued
-    /// post goes out is only logged.
     pub fn show_then<F>(self, on_shown: F) -> Result<String>
     where
         F: FnOnce(Result<()>) + Send + 'static,
@@ -247,7 +247,7 @@ pub(crate) fn remove_closed_progress(id: &str, progress_generation: u64) {
 pub(crate) fn generate_id() -> String {
     static NEXT: AtomicUsize = AtomicUsize::new(0);
     format!(
-        "robius-notification-{:016x}-{}",
+        "{GENERATED_ID_PREFIX}{:016x}-{}",
         get_run_seed(),
         NEXT.fetch_add(1, Relaxed)
     )
@@ -291,11 +291,13 @@ fn show(
         // cache changed since, and otherwise its own entry goes, as after a close.
         let undo_show =
             || lock(get_progress_cache()).undo_show(&shown_id, generation, replaced, changes);
+        // A backend that answers once the OS has its post takes `on_shown` then.
+        let mut on_shown = on_shown;
         let result = show_or_schedule(
             options,
             scheduled_in_process,
             sys::check_available,
-            sys::show,
+            |options| sys::show_then(options, &mut on_shown),
             sys::show_may_have_happened,
             undo_show,
         );
@@ -314,7 +316,7 @@ fn show(
 /// On the OS thread: shows or schedules `options`, calling `undo_show` if that failed before the
 /// OS could take it. The backend calls it makes itself are passed in, so tests can fake them.
 fn show_or_schedule(
-    options: NotificationOptions,
+    mut options: NotificationOptions,
     scheduled_in_process: bool,
     check_available: impl FnOnce() -> Result<()>,
     show: impl FnOnce(&NotificationOptions) -> Result<()>,
@@ -323,12 +325,17 @@ fn show_or_schedule(
 ) -> Result<()> {
     if scheduled_in_process {
         // Its image fails it now, as it would an immediate show. No show was tried, so
-        // `may_have_happened` would answer for an earlier call.
+        // `may_have_happened` would answer for an earlier call. Its messages' pictures are
+        // checked once it's due, so one written by then still shows.
         schedule::check_image(&options)
             .and_then(|()| check_available())
             .map(|()| schedule::add(options))
             .inspect_err(|_| undo_show())
     } else {
+        // Before a backend plans a split, so each message's notification is told apart by the
+        // picture it really shows. One the OS schedules is checked now too, since the OS shows
+        // it without the crate.
+        options.leave_out_unusable_message_images();
         // A show the OS may have taken before failing keeps its entry.
         schedule::show_now(options, show).inspect_err(|_| {
             if !may_have_happened() {
@@ -728,6 +735,86 @@ mod tests {
         assert!(matches!(result, Err(Error::Io(_))));
         assert!(is_undone);
         assert!(!schedule::is_pending("unreadable-image-test"));
+    }
+
+    /// Options for `id` with one message, whose picture is a file of `id`'s own that isn't there.
+    fn build_options_with_missing_message_image(id: &str) -> NotificationOptions {
+        let image = format!(
+            "robius-notifications-missing-{id}-{}.png",
+            std::process::id()
+        );
+        let message = Message::new(Person::new("p", "Pat"), "Hi", SystemTime::UNIX_EPOCH)
+            .set_image(std::env::temp_dir().join(image));
+        Notification::new()
+            .set_id(id)
+            .set_conversation(Conversation::new("c", "Chat"))
+            .add_message(message)
+            .options
+    }
+
+    #[test]
+    fn show_leaves_out_a_message_image_it_cant_use() {
+        let options = build_options_with_missing_message_image("message-image-test");
+        let mut shown_image = None;
+        let result = show_or_schedule(
+            options,
+            false,
+            || unreachable!(),
+            |options| {
+                shown_image = Some(options.messages[0].image.clone());
+                Ok(())
+            },
+            || unreachable!(),
+            || unreachable!(),
+        );
+        assert!(result.is_ok());
+        assert_eq!(shown_image, Some(None));
+    }
+
+    /// Schedules `options` in the process, as on Android and Linux.
+    fn schedule_in_process(mut options: NotificationOptions) -> Result<()> {
+        options.scheduled_time = Some(SystemTime::now() + Duration::from_secs(600));
+        show_or_schedule(
+            options,
+            true,
+            || Ok(()),
+            |_| unreachable!(),
+            || unreachable!(),
+            || unreachable!(),
+        )
+    }
+
+    #[test]
+    fn scheduling_with_a_message_image_it_cant_use_still_schedules() {
+        let options = build_options_with_missing_message_image("scheduled-message-image-test");
+        let image = options.messages[0].image.clone();
+        assert!(schedule_in_process(options).is_ok());
+        // It keeps the picture, which may be there once it's due.
+        let pending = schedule::take_pending("scheduled-message-image-test");
+        assert_eq!(
+            pending.map(|options| options.messages[0].image.clone()),
+            Some(image)
+        );
+    }
+
+    #[test]
+    fn message_image_written_after_scheduling_shows_when_due() {
+        let options = build_options_with_missing_message_image("written-message-image-test");
+        let image = options.messages[0].image.clone().unwrap();
+        schedule_in_process(options).unwrap();
+        std::fs::write(&image, b"\x89PNG").unwrap();
+        let pending = schedule::take_pending("written-message-image-test").unwrap();
+        let mut shown_image = None;
+        schedule::show_due(
+            pending,
+            |options| {
+                shown_image = Some(options.messages[0].image.clone());
+                Ok(())
+            },
+            || unreachable!(),
+        );
+        let _ = std::fs::remove_file(&image);
+        assert_eq!(shown_image, Some(Some(image)));
     }
 
     fn determinate(current: u32) -> Progress {

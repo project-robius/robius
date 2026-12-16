@@ -40,21 +40,32 @@ pub(super) struct Arguments {
 }
 
 /// Builds the toast's XML, cutting images, then text, then details it can do without until it fits.
-/// `logo` and `hero` are its pictures' URIs, `quiet` silences it, and `urgent_scenario` says
-/// whether this Windows takes `scenario="urgent"`. Only a message toast has a `fingerprint`.
+/// `logo`, `hero` and `inline_image` are its pictures' URIs, `quiet` silences it, and
+/// `urgent_scenario` says whether this Windows takes `scenario="urgent"`. Only a message toast has
+/// a `fingerprint`.
 pub(super) fn build_toast_xml(
     options: &NotificationOptions,
     fingerprint: Option<u64>,
     logo: Option<String>,
     hero: Option<String>,
+    inline_image: Option<String>,
     quiet: bool,
     urgent_scenario: bool,
 ) -> Result<String> {
-    let mut content = Content::new(options, fingerprint, logo, hero, quiet, urgent_scenario);
+    let mut content = Content::new(
+        options,
+        fingerprint,
+        logo,
+        hero,
+        inline_image,
+        quiet,
+        urgent_scenario,
+    );
     let mut xml = content.to_xml();
     let actions = 0..content.actions.len();
     let cuts = [
         Cut::Hero,
+        Cut::InlineImage,
         Cut::Logo,
         Cut::LongBody,
         Cut::HeaderTitle,
@@ -230,6 +241,8 @@ struct Content {
     attribution: Option<String>,
     logo: Option<String>,
     hero: Option<String>,
+    /// A message's picture, shown after the text.
+    inline_image: Option<String>,
     progress: Option<String>,
     actions: Vec<ActionContent>,
     audio: Option<String>,
@@ -262,6 +275,7 @@ struct Input {
 #[derive(Clone, Copy)]
 enum Cut {
     Hero,
+    InlineImage,
     Logo,
     LongBody,
     HeaderTitle,
@@ -283,6 +297,7 @@ impl Content {
         fingerprint: Option<u64>,
         logo: Option<String>,
         hero: Option<String>,
+        inline_image: Option<String>,
         quiet: bool,
         urgent_scenario: bool,
     ) -> Self {
@@ -398,6 +413,7 @@ impl Content {
             attribution,
             logo,
             hero,
+            inline_image,
             progress,
             actions,
             audio,
@@ -407,6 +423,7 @@ impl Content {
     fn apply(&mut self, cut: Cut, overflow: usize) {
         match cut {
             Cut::Hero => self.hero = None,
+            Cut::InlineImage => self.inline_image = None,
             Cut::Logo => self.logo = None,
             Cut::LongBody => {
                 if let Some(body) = &mut self.body {
@@ -515,6 +532,10 @@ impl Content {
                 escape_xml(hero)
             );
         }
+        // Without a placement, Windows shows it after the text, filling the toast's width.
+        if let Some(inline_image) = &self.inline_image {
+            let _ = write!(xml, r#"<image src="{}"/>"#, escape_xml(inline_image));
+        }
         if let Some(progress) = &self.progress {
             xml.push_str(progress);
         }
@@ -610,12 +631,54 @@ mod tests {
                 .set_title("T")
                 .set_body(ch.to_string().repeat(count))
                 .options;
-            let xml = build_toast_xml(&options, None, None, None, false, false).unwrap();
+            let xml = build_toast_xml(&options, None, None, None, None, false, false).unwrap();
             assert!(xml.len() <= MAX_XML_LEN);
             // Not even one more of them would have fit.
             assert!(MAX_XML_LEN - xml.len() < escaped.len());
             assert!(xml.contains(&format!("<text>{escaped}")));
         }
+    }
+
+    #[test]
+    fn message_picture_shows_after_the_text() {
+        let options = Notification::new()
+            .set_id("id")
+            .set_title("T")
+            .set_body("B")
+            .options;
+        let image = "file:///C:/pictures/photo.png";
+        let inline_image = Some(image.to_owned());
+        let xml = build_toast_xml(&options, None, None, None, inline_image, false, false).unwrap();
+        let image_at = xml.find(&format!(r#"<image src="{image}"/>"#)).unwrap();
+        assert!(xml.rfind("</text>").unwrap() < image_at);
+    }
+
+    #[test]
+    fn message_picture_goes_before_the_avatar_to_fit() {
+        let logo = Some("file:///C:/avatars/pat.png".to_owned());
+        let build = |body: &str, inline_image: Option<String>| {
+            let options = Notification::new()
+                .set_id("id")
+                .set_title("T")
+                .set_body(body)
+                .options;
+            build_toast_xml(
+                &options,
+                None,
+                logo.clone(),
+                None,
+                inline_image,
+                false,
+                false,
+            )
+            .unwrap()
+        };
+        // A body that leaves less room than the picture takes.
+        let body = "a".repeat(MAX_XML_LEN - 10 - build("", None).len());
+        let fits = build(&body, None);
+        assert_eq!(fits.len(), MAX_XML_LEN - 10);
+        let image = Some("file:///C:/pictures/photo.png".to_owned());
+        assert_eq!(build(&body, image), fits);
     }
 
     #[test]
@@ -625,7 +688,7 @@ mod tests {
             .set_title("T")
             .set_subtitle("&".repeat(2000))
             .options;
-        let xml = build_toast_xml(&options, None, None, None, false, false).unwrap();
+        let xml = build_toast_xml(&options, None, None, None, None, false, false).unwrap();
         // The launch arguments have an `&amp;` of their own.
         assert!(xml.contains("<text>&amp;"));
     }
@@ -648,7 +711,7 @@ mod tests {
                 .set_title("t")
                 .add_action(Action::reply(id, "Reply"))
                 .options;
-            let xml = build_toast_xml(&options, None, None, None, false, false).unwrap();
+            let xml = build_toast_xml(&options, None, None, None, None, false, false).unwrap();
             let input_id = read_attribute(&xml, r#"<input id=""#);
             // Windows would read these as spaces, if its parser took them at all.
             assert!(!input_id.contains(|c: char| c < ' ' || c == '\u{FFFE}' || c == '\u{FFFF}'));

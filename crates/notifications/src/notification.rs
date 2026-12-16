@@ -5,6 +5,7 @@ use std::{
 };
 
 use crate::{
+    check_image_file,
     conversation::{Conversation, Message},
     normalize_xml_attribute, sys, Error, Result,
 };
@@ -554,6 +555,7 @@ impl NotificationOptions {
                         && !message.sender.name.trim().is_empty()
                         && !is_empty_path(&message.sender.icon)
                         && !message.text.trim().is_empty()
+                        && !is_empty_path(&message.image)
                 }));
 
         let progress_is_valid = self.progress.map_or(true, Progress::is_valid);
@@ -653,6 +655,35 @@ impl NotificationOptions {
             .or_else(|| self.newest_message().map(|message| message.timestamp))
     }
 
+    /// The picture it shows where one shows: the newest message's, else the one set with
+    /// `set_image`. Never an older message's, which would go with newer text.
+    #[cfg_attr(any(target_os = "android", target_os = "linux"), allow(dead_code))]
+    pub(crate) fn display_image(&self) -> Option<&Path> {
+        self.newest_message()
+            .and_then(|message| message.image.as_deref())
+            .or(self.image.as_deref())
+    }
+
+    /// Leaves out the messages' pictures that can't be used, as avatars are, so one never fails a
+    /// show, and a split sees the picture each message's notification shows. On iOS, macOS and
+    /// Windows that's also one the platform can't show.
+    pub(crate) fn leave_out_unusable_message_images(&mut self) {
+        let id = &self.id;
+        for message in &mut self.messages {
+            let Some(image) = &message.image else {
+                continue;
+            };
+            let result = check_image_file(image).and_then(|()| sys::check_message_image(image));
+            if let Err(error) = result {
+                log_warn!(
+                    "couldn't use the image of a message of notification {id}, so leaving it \
+                     out: {error}"
+                );
+                message.image = None;
+            }
+        }
+    }
+
     /// Whether it alerts only if nothing with its id is showing; progress updates never re-alert.
     pub(crate) fn alerts_once(&self) -> bool {
         self.only_alert_once || self.progress.is_some()
@@ -720,7 +751,72 @@ fn is_empty_path(path: &Option<PathBuf>) -> bool {
 
 #[cfg(test)]
 mod tests {
+    use std::fs;
+
     use super::*;
+    use crate::Person;
+
+    /// A notification of `messages`, oldest first, each with the picture it names, if any.
+    fn build_options(messages: &[Option<&str>]) -> NotificationOptions {
+        let mut notification = Notification::new().set_conversation(Conversation::new("c", "Chat"));
+        for image in messages {
+            let mut message = Message::new(Person::new("p", "Pat"), "Hi", SystemTime::UNIX_EPOCH);
+            if let Some(image) = image {
+                message = message.set_image(image);
+            }
+            notification = notification.add_message(message);
+        }
+        notification.options
+    }
+
+    #[test]
+    fn shown_image_is_the_newest_messages_else_the_notifications() {
+        let mut options = build_options(&[None, Some("newest.png")]);
+        options.image = Some(PathBuf::from("notification.png"));
+        assert_eq!(options.display_image(), Some(Path::new("newest.png")));
+        // An older message's would go with newer text.
+        let mut options = build_options(&[Some("older.png"), None]);
+        assert_eq!(options.display_image(), None);
+        options.image = Some(PathBuf::from("notification.png"));
+        assert_eq!(options.display_image(), Some(Path::new("notification.png")));
+        let mut options = Notification::new().set_title("t").options;
+        options.image = Some(PathBuf::from("notification.png"));
+        assert_eq!(options.display_image(), Some(Path::new("notification.png")));
+    }
+
+    #[test]
+    fn message_images_that_cant_be_used_are_left_out() {
+        let name = format!("robius-notifications-message-images-{}", std::process::id());
+        let folder = std::env::temp_dir().join(name);
+        let _ = fs::remove_dir_all(&folder);
+        fs::create_dir_all(folder.join("folder.png")).unwrap();
+        let readable = folder.join("readable.png");
+        fs::write(&readable, b"\x89PNG").unwrap();
+        let webp = folder.join("picture.webp");
+        fs::write(&webp, b"RIFF\x1a\0\0\0WEBPVP8L").unwrap();
+        let paths = [
+            readable.clone(),
+            folder.join("missing.png"),
+            folder.join("folder.png"),
+            webp.clone(),
+        ];
+        let images: Vec<Option<&str>> = paths.iter().map(|path| path.to_str()).collect();
+        let mut options = build_options(&images);
+        options.image = Some(folder.join("missing.png"));
+        options.leave_out_unusable_message_images();
+        let _ = fs::remove_dir_all(&folder);
+        let images: Vec<Option<PathBuf>> = options
+            .messages
+            .into_iter()
+            .map(|message| message.image)
+            .collect();
+        // iOS, macOS and Windows can't show a WebP.
+        let shown_webp =
+            (!cfg!(any(target_vendor = "apple", target_os = "windows"))).then_some(webp);
+        assert_eq!(images, [Some(readable), None, None, shown_webp]);
+        // The notification's own image is the show's to fail on.
+        assert_eq!(options.image, Some(folder.join("missing.png")));
+    }
 
     #[test]
     fn progress_past_java_ints_keeps_its_ratio() {

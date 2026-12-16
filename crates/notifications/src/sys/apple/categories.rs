@@ -14,7 +14,7 @@ use objc2_user_notifications::{
 use crate::{hash_fnv1a, notification::ActionKind, Action};
 
 /// Every category the crate makes has an id that starts with this.
-const CATEGORY_ID_PREFIX: &str = "robius-notifications-";
+pub(super) const CATEGORY_ID_PREFIX: &str = "robius-notifications-";
 
 thread_local! {
     /// Every category the system has for this app, ours included, once they're seeded.

@@ -37,19 +37,9 @@ impl ToastImage {
     pub(super) fn new(image: &Path, folder: Option<&Path>) -> Result<Self> {
         check_readable_file(image)?;
         let source = fs::canonicalize(image)?;
-        let says_type = source
-            .extension()
-            .and_then(OsStr::to_str)
-            .is_some_and(|extension| {
-                EXTENSIONS
-                    .iter()
-                    .any(|known| extension.eq_ignore_ascii_case(known))
-            });
-        let folder = folder.filter(|_| !says_type);
+        let folder = folder.filter(|_| !says_type(&source));
         // Only the types a toast takes get a copy.
-        let extension = folder.and_then(|_| {
-            read_image_extension(&source).filter(|extension| EXTENSIONS.contains(extension))
-        });
+        let extension = folder.and_then(|_| read_type(&source));
         let (Some(folder), Some(extension)) = (folder, extension) else {
             return Ok(Self {
                 path: source,
@@ -101,6 +91,36 @@ impl ToastImage {
             }
         }
     }
+}
+
+/// Fails on a picture whose type a toast doesn't take, by its name or else its first bytes, as
+/// [`ToastImage::new`] reads them.
+pub(super) fn check_type(image: &Path) -> Result<()> {
+    // First, as reading a FIFO's first bytes would wait for a writer.
+    check_readable_file(image)?;
+    let source = fs::canonicalize(image)?;
+    if says_type(&source) || read_type(&source).is_some() {
+        Ok(())
+    } else {
+        Err(io::Error::new(io::ErrorKind::InvalidData, "not a PNG, JPEG or GIF").into())
+    }
+}
+
+/// Whether `source`'s name says a type a toast takes.
+fn says_type(source: &Path) -> bool {
+    source
+        .extension()
+        .and_then(OsStr::to_str)
+        .is_some_and(|extension| {
+            EXTENSIONS
+                .iter()
+                .any(|known| extension.eq_ignore_ascii_case(known))
+        })
+}
+
+/// The extension `source`'s first bytes call for, if it's a type a toast takes.
+fn read_type(source: &Path) -> Option<&'static str> {
+    read_image_extension(source).filter(|extension| EXTENSIONS.contains(extension))
 }
 
 /// Deletes the copies in `folder` that none of the toasts in `shown` uses, other than `keep`, and

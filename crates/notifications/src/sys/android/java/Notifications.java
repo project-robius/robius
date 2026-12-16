@@ -22,6 +22,7 @@ import android.os.Build;
 import android.provider.Settings;
 import android.util.DisplayMetrics;
 
+import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.HashSet;
 
@@ -86,6 +87,8 @@ public final class Notifications {
      * These must be kept in sync with the natives `class.rs` registers.
      */
     static native void rustPermissionCallback(long callback, boolean isGranted);
+    /* `error` is null when the show went fine. */
+    static native void rustShowCallback(long callback, String error);
     static native void rustScheduleWake(Object hold);
     static native void rustRunCallback(long callback);
     static native void rustDeliverIntent(Intent intent, Object hold);
@@ -161,6 +164,7 @@ public final class Notifications {
             String[] senderIcons,
             String[] texts,
             long[] timestamps,        // ms since the epoch
+            String[] messageImages,   // image paths, or nulls
             int progressCurrent,
             int progressTotal,        // -1 without progress, 0 when indeterminate
             long progressGeneration,  // Rust's number for this showing, or 0 without progress
@@ -214,13 +218,8 @@ public final class Notifications {
         }
         if (conversation != null && texts.length > 0) {
             setMessagingStyle(context, builder, conversation[1],
-                    (flags & FLAG_GROUP_CONVERSATION) != 0, conversation[2],
-                    senderIds, senderNames, senderIcons, texts, timestamps);
-            // MessagingStyle has no room for a picture, so it rides along as the large icon.
-            Bitmap image = Images.decodeLargeIcon(context, imagePath);
-            if (image != null) {
-                builder.setLargeIcon(image);
-            }
+                    (flags & FLAG_GROUP_CONVERSATION) != 0, conversation[2], imagePath,
+                    senderIds, senderNames, senderIcons, texts, timestamps, messageImages);
         } else {
             // Android 8.1 and up shrink a big picture to fit within about the screen's short side
             // both ways, so its longer side counts.
@@ -243,8 +242,9 @@ public final class Notifications {
                 (flags & FLAG_ALERTS_ONCE) != 0, (flags & FLAG_REPLACES_ONLY) != 0);
     }
 
-    public static void post(Post post) {
-        PostQueue.post(post);
+    /* Rust's `callback`, unless it's 0, hears how the show went once the post is out. */
+    public static void post(Post post, long callback) {
+        PostQueue.post(post, callback);
     }
 
     public static void cancel(String id) {
@@ -456,16 +456,24 @@ public final class Notifications {
         return id;
     }
 
+    /*
+     * From Android 9 on, each message shows its image inline, and `imagePath` goes with the newest
+     * message if that has none. Before that, System UI draws no message images, so the newest one,
+     * else `imagePath`, becomes the large icon, which later versions hide or show as an avatar.
+     */
     @SuppressWarnings("deprecation")
     private static void setMessagingStyle(
             Context context, Notification.Builder builder, String conversationName,
-            boolean isGroup, String conversationIconPath, String[] senderIds, String[] senderNames,
-            String[] senderIcons, String[] texts, long[] timestamps) {
+            boolean isGroup, String conversationIconPath, String imagePath, String[] senderIds,
+            String[] senderNames, String[] senderIcons, String[] texts, long[] timestamps,
+            String[] messageImages) {
         Notification.MessagingStyle style;
+        int newest = texts.length - 1;
         if (Build.VERSION.SDK_INT >= 28) {
             Person user = new Person.Builder().setName(USER_NAME).build();
             style = new Notification.MessagingStyle(user);
             HashMap<String, Person> senders = new HashMap<String, Person>();
+            ArrayList<String> copies = new ArrayList<String>();
             for (int i = 0; i < texts.length; i++) {
                 Person sender = senders.get(senderIds[i]);
                 if (sender == null) {
@@ -483,14 +491,31 @@ public final class Notifications {
                     sender = person.build();
                     senders.put(senderIds[i], sender);
                 }
-                style.addMessage(texts[i], timestamps[i], sender);
+                Notification.MessagingStyle.Message message =
+                        new Notification.MessagingStyle.Message(texts[i], timestamps[i], sender);
+                String path = messageImages[i] == null && i == newest
+                        ? imagePath
+                        : messageImages[i];
+                // The text then only shows where the image can't.
+                MessageImages.Copy copy = MessageImages.share(context, path);
+                if (copy != null) {
+                    message.setData(copy.mimeType, copy.uri);
+                    copies.add(copy.name);
+                }
+                style.addMessage(message);
             }
             style.setGroupConversation(isGroup);
+            MessageImages.keep(builder, copies);
         } else {
             // Android 8.x has no Person, but the name-based style still shows the conversation.
             style = new Notification.MessagingStyle(USER_NAME);
             for (int i = 0; i < texts.length; i++) {
                 style.addMessage(texts[i], timestamps[i], senderNames[i]);
+            }
+            Bitmap image = Images.decodeLargeIcon(
+                    context, messageImages[newest] != null ? messageImages[newest] : imagePath);
+            if (image != null) {
+                builder.setLargeIcon(image);
             }
         }
         if (isGroup) {

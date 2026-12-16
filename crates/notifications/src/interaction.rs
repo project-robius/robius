@@ -84,7 +84,8 @@ pub enum Delivery {
 
 /// Keeps the UI handler installed. Dropping it removes the handler. On Windows, in an app
 /// that called `register_app`, it also hands new clicks to the next launch until a UI handler
-/// is set again, though one that comes just after the drop can still reach this process.
+/// is set again, passing on any that still reaches this process. Without `register_app`, an
+/// unpackaged app gets no new clicks until then.
 ///
 /// Dropping it anywhere but on the crate's callback thread also waits for a UI handler call in
 /// progress, so don't drop it on a thread that the UI handler may be waiting for.
@@ -143,7 +144,9 @@ where
 }
 
 /// Sets the handler for interactions the background handler deferred, or for all without one.
-/// Dropping the guard makes them queue again, e.g. while an Android process has no UI.
+/// Dropping the guard makes them queue again, e.g. while an Android process has no UI. On
+/// Windows, new clicks then go to the next launch with `register_app`, and don't reach an
+/// unpackaged app without it, until a UI handler is set again.
 pub fn set_ui_interaction_handler<F>(handler: F) -> Result<UiHandlerGuard>
 where
     F: Fn(Interaction) + Send + Sync + 'static,
@@ -175,6 +178,32 @@ pub(crate) fn deliver(interaction: Interaction, completion: Completion) {
     ANY_ARRIVED.store(true, SeqCst);
     lock(&ROUTING).waiting.push_back((interaction, completion));
     callback::run(pump);
+}
+
+/// Like `deliver`, unless new interactions go to the next launch (Windows), which leaves this one
+/// to the caller. It's judged under the routing lock, which a dropping guard and `on_app_exit`
+/// hold as they start handing them on, so none lands here once the UI handler is gone or the app
+/// exits. Returns whether it queued it.
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+pub(crate) fn deliver_unless_handed_on(
+    interaction: Interaction,
+    completion: impl FnOnce() -> Completion,
+) -> bool {
+    let mut routing = lock(&ROUTING);
+    if lifetime::hands_clicks_on() {
+        return false;
+    }
+    ANY_ARRIVED.store(true, SeqCst);
+    routing.waiting.push_back((interaction, completion()));
+    drop(routing);
+    callback::run(pump);
+    true
+}
+
+/// Runs `f` under the routing lock, so `f` and others under it see each other's work whole.
+pub(crate) fn with_routing_locked<R>(f: impl FnOnce() -> R) -> R {
+    let _routing = lock(&ROUTING);
+    f()
 }
 
 /// Whether a UI handler was ever set, which means this process isn't a background launch.
@@ -300,5 +329,10 @@ mod tests {
         let routing = lock(&ROUTING);
         let queued = routing.waiting.back().map(|(interaction, _)| interaction);
         assert_eq!(queued, Some(&interaction));
+    }
+
+    #[test]
+    fn work_runs_under_the_routing_lock() {
+        assert!(with_routing_locked(|| ROUTING.try_lock().is_err()));
     }
 }

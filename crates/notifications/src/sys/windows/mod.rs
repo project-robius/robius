@@ -41,7 +41,7 @@ pub(crate) const SCHEDULING: Scheduling = Scheduling::Os;
 pub(crate) const EXITS_WITH_UI: bool = true;
 pub(crate) const OPENS_SETTINGS: bool = true;
 
-/// How long `on_app_exit` waits for this process to stop taking clicks.
+/// How long `on_app_exit` waits for this process to stop taking clicks and pass on the last ones.
 const EXIT_PAUSE_TIMEOUT: Duration = Duration::from_secs(1);
 
 pub(crate) fn get_unavailable_error() -> Option<Error> {
@@ -83,6 +83,11 @@ pub(crate) fn show(options: &NotificationOptions) -> Result<()> {
 
 pub(crate) fn show_may_have_happened() -> bool {
     false
+}
+
+/// A toast takes PNG, JPEG and GIF pictures only.
+pub(crate) fn check_message_image(image: &Path) -> Result<()> {
+    images::check_type(image)
 }
 
 pub(crate) fn update_progress(options: &NotificationOptions) -> Result<()> {

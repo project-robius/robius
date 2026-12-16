@@ -17,12 +17,13 @@ use std::{
 
 use uuid::Uuid;
 use windows::{
-    core::{IUnknown, IUnknown_Vtbl, Interface, GUID, HRESULT, HSTRING, PCWSTR},
+    core::{w, IUnknown, IUnknown_Vtbl, Interface, GUID, HRESULT, HSTRING, PCWSTR},
     Win32::{
         Foundation::{
             GetLastError, SetLastError, BOOL, CLASS_E_NOAGGREGATION, CO_E_SERVER_STOPPING,
             ERROR_ALREADY_EXISTS, ERROR_SUCCESS, E_NOINTERFACE, E_POINTER, FALSE, HANDLE,
-            RPC_E_DISCONNECTED, S_OK, TRUE, WAIT_ABANDONED_0, WAIT_FAILED, WAIT_OBJECT_0,
+            REGDB_E_CLASSNOTREG, RPC_E_DISCONNECTED, S_OK, TRUE, WAIT_ABANDONED_0, WAIT_FAILED,
+            WAIT_OBJECT_0,
         },
         System::{
             Com::{
@@ -51,7 +52,7 @@ use crate::{
     dispatch,
     identity::Launch,
     interaction::{self, Interaction, InteractionKind},
-    lifetime::Pause,
+    lifetime::{self, Pause},
     lock, split,
 };
 
@@ -61,13 +62,20 @@ const ELECTION_WAIT: Duration = Duration::from_secs(30);
 const SERVER_START_WAIT: Duration = Duration::from_secs(60);
 /// A pause between hand-offs the primary refused, so a stuck one can't keep this thread spinning.
 const HAND_OFF_RETRY_DELAY: Duration = Duration::from_millis(100);
+/// What the app's processes pass for the AUMID when they hand clicks to one another. No real AUMID
+/// has a space, so a process can tell these from the shell's clicks.
+const HAND_OFF_AUMID: PCWSTR = w!("robius-notifications hand-off");
 
 /// Whether this process takes clicks, which `on_app_exit` waits to see end, the calls running
-/// right now, which pausing waits out, and the references COM holds to our activator.
+/// right now, which pausing waits out, the references COM holds to our activator, which
+/// `on_app_exit` waits for COM to let go of, the calls let in after it stopped, and the clicks
+/// still on their way to another instance.
 static CALLS: Mutex<Calls> = Mutex::new(Calls {
     is_open: false,
     running: 0,
     activators: 0,
+    arriving: 0,
+    passing_on: 0,
 });
 static CALLS_CHANGED: Condvar = Condvar::new();
 /// Whether COM can't bring this app's clicks anywhere, so each toast's own events have to.
@@ -75,6 +83,9 @@ static NEEDS_TOAST_EVENTS: AtomicBool = AtomicBool::new(false);
 /// A COM-started process keeps its clicks here while it finds out whether it's the primary.
 static CAPTURED: Mutex<Option<Vec<Activation>>> = Mutex::new(None);
 static CAPTURED_ONE: Condvar = Condvar::new();
+/// Clicks that reached this process once it hands new ones to the next launch, in order, for the
+/// OS thread to pass on.
+static TO_PASS_ON: Mutex<Vec<Activation>> = Mutex::new(Vec::new());
 
 thread_local! {
     static REGISTRATION: RefCell<Registration> = RefCell::new(Registration::default());
@@ -108,11 +119,16 @@ impl Registration {
 
 struct Calls {
     /// Closes once our class object is revoked and no call is running, so a client still holding
-    /// our activator gets refused. An idle check leaves it open until the process decides to exit.
+    /// our activator gets refused, unless this process hands clicks on. An idle check leaves it
+    /// open until the process decides to exit.
     is_open: bool,
     running: usize,
     /// References COM holds to our activator, through any of which a click may still come.
     activators: u32,
+    /// Calls let in while closed, since this process hands clicks on, until they return.
+    arriving: usize,
+    /// Clicks this process took to pass on that haven't left it yet.
+    passing_on: usize,
 }
 
 /// A click as COM hands it over: the toast's arguments and anything the user typed.
@@ -199,14 +215,14 @@ pub(super) fn elect(
         );
     }
     let outcome = if launch == Launch::Notification {
-        contest_click(identity, &clsid, instance, ready)
+        contest_click(&clsid, instance, ready)
     } else if identity.single_instance {
         // A normal launch hands the primary "open the app", or takes over if it exits.
         let deadline = Instant::now() + ELECTION_WAIT;
         loop {
             match wait_for_election(instance, ready, deadline) {
                 Wake::Primary => break Outcome::Primary(Vec::new()),
-                Wake::Ready => match hand_off(identity, &clsid, &mut vec![Activation::default()]) {
+                Wake::Ready => match hand_off(&clsid, &mut vec![Activation::default()]) {
                     Ok(()) => break Outcome::HandedOff,
                     Err(error) => {
                         log_warn!("couldn't hand this launch to the running instance: {error}");
@@ -310,13 +326,25 @@ pub(super) fn resume() {
     REGISTRATION.with_borrow(|registration| registration.update_toast_events(registered.is_err()));
 }
 
-/// Waits up to `timeout` for this process to stop taking clicks, if it took any.
+/// Waits up to `timeout` for this process to stop taking clicks, if it took any, for COM to let
+/// go of our activator, and to pass on the clicks that still came. A client that got our
+/// activator just before the pause calls it only after that, so its click is still on its way.
 pub(super) fn wait_until_paused(timeout: Duration) {
     let (calls, wait) = CALLS_CHANGED
-        .wait_timeout_while(lock(&CALLS), timeout, |calls| calls.is_open)
+        .wait_timeout_while(lock(&CALLS), timeout, |calls| {
+            calls.is_open || calls.activators > 0 || calls.arriving > 0 || calls.passing_on > 0
+        })
         .unwrap_or_else(PoisonError::into_inner);
+    let is_passing_on = calls.arriving > 0 || calls.passing_on > 0;
     drop(calls);
-    if wait.timed_out() {
+    if !wait.timed_out() {
+        return;
+    }
+    if is_passing_on {
+        log_warn!(
+            "toast clicks were still on their way to another instance as this process exited"
+        );
+    } else {
         log_warn!("toast clicks could still reach this process as it exited");
     }
 }
@@ -341,7 +369,7 @@ enum Wake {
 
 /// A process COM started for a click while another is primary. It takes the click, then hands it
 /// to the primary, or delivers it itself if the primary exits or never gets ready.
-fn contest_click(identity: &Identity, clsid: &GUID, instance: HANDLE, ready: HANDLE) -> Outcome {
+fn contest_click(clsid: &GUID, instance: HANDLE, ready: HANDLE) -> Outcome {
     let started = Instant::now();
     *lock(&CAPTURED) = Some(Vec::new());
     // COM's pending launch completes with the first class object to register, so ours goes up now.
@@ -376,7 +404,7 @@ fn contest_click(identity: &Identity, clsid: &GUID, instance: HANDLE, ready: HAN
                     // COM gave the click to the primary instead.
                     return Outcome::HandedOff;
                 }
-                match hand_off(identity, clsid, &mut clicks) {
+                match hand_off(clsid, &mut clicks) {
                     Ok(()) => return Outcome::HandedOff,
                     Err(error) => {
                         log_warn!("couldn't hand a toast click to the running instance: {error}");
@@ -411,16 +439,13 @@ fn wait_for_election(instance: HANDLE, ready: HANDLE, deadline: Instant) -> Wake
     }
 }
 
-/// Hands `clicks` to the primary in order, through its own activator, dropping each one it took.
-fn hand_off(
-    identity: &Identity,
-    clsid: &GUID,
-    clicks: &mut Vec<Activation>,
-) -> windows::core::Result<()> {
-    let primary: INotificationActivationCallback =
+/// Hands `clicks` in order to the process COM brings our class from, the primary or a new
+/// instance, through its own activator, dropping each one it took.
+fn hand_off(clsid: &GUID, clicks: &mut Vec<Activation>) -> windows::core::Result<()> {
+    let target: INotificationActivationCallback =
         unsafe { CoCreateInstance(clsid, None, CLSCTX_LOCAL_SERVER) }?;
-    // Lets the primary come forward, a right this process has as the user's launch or COM's click.
-    let _ = unsafe { CoAllowSetForegroundWindow(&primary, None) };
+    // Lets it come forward, a right this process has as the user's launch or COM's click.
+    let _ = unsafe { CoAllowSetForegroundWindow(&target, None) };
     while let Some(click) = clicks.first() {
         let keys: Vec<HSTRING> = click.inputs.iter().map(|(key, _)| key.into()).collect();
         let values: Vec<HSTRING> = click.inputs.iter().map(|(_, value)| value.into()).collect();
@@ -432,7 +457,8 @@ fn hand_off(
                 Value: PCWSTR(value.as_ptr()),
             })
             .collect();
-        unsafe { primary.Activate(&identity.aumid, &HSTRING::from(&click.arguments), &inputs) }?;
+        // Marked, so a process handing clicks on refuses it rather than passing it on again.
+        unsafe { target.Activate(HAND_OFF_AUMID, &HSTRING::from(&click.arguments), &inputs) }?;
         clicks.remove(0);
     }
     Ok(())
@@ -523,14 +549,90 @@ pub(super) fn close_calls_if(should_close: impl FnOnce() -> bool) -> bool {
 }
 
 fn deliver(click: Activation) {
-    let Activation { arguments, inputs } = click;
-    let interaction = parse_interaction(&arguments, |key| {
-        inputs
-            .into_iter()
-            .find(|(input, _)| input == key)
-            .map(|(_, text)| text)
+    interaction::deliver(
+        get_interaction(&click),
+        Completion::new(CompletionInner::default()),
+    );
+}
+
+/// Delivers `click` here, unless new clicks go to the next launch. Then the shell's goes on to
+/// another instance, since the shell doesn't send it again, and one from the app's own processes
+/// is refused, so it retries and takes over once this process exits.
+fn deliver_or_pass_on(click: Activation, is_hand_off: bool) -> HRESULT {
+    let completion = || Completion::new(CompletionInner::default());
+    if interaction::deliver_unless_handed_on(get_interaction(&click), completion) {
+        return S_OK;
+    }
+    if is_hand_off {
+        return RPC_E_DISCONNECTED;
+    }
+    lock(&CALLS).passing_on += 1;
+    lock(&TO_PASS_ON).push(click);
+    // Queued behind the pause that came with handing clicks on, so it finds ours revoked.
+    dispatch::submit(pass_on);
+    S_OK
+}
+
+/// On the OS thread: hands the clicks `deliver_or_pass_on` queued to another instance, once our
+/// class object is revoked. They're delivered here instead once a UI handler is back, or when
+/// no instance can take them.
+fn pass_on() {
+    if lock(&TO_PASS_ON).is_empty() {
+        return;
+    }
+    let (clsid, paused, has_server) = REGISTRATION.with_borrow(|registration| {
+        (
+            registration.clsid,
+            registration.paused,
+            registration.has_server,
+        )
     });
-    interaction::deliver(interaction, Completion::new(CompletionInner::default()));
+    // Read under the routing lock, so when it says so, the pause that came with it is queued.
+    let hands_on = interaction::with_routing_locked(lifetime::hands_clicks_on);
+    if hands_on && !paused {
+        // That pause is queued behind this job, so this waits for it.
+        dispatch::submit(pass_on);
+        return;
+    }
+    let mut clicks = std::mem::take(&mut *lock(&TO_PASS_ON));
+    let count = clicks.len();
+    if hands_on {
+        if let Some(clsid) = clsid {
+            // With ours revoked, COM brings another instance that has our class registered, or
+            // starts a new one where Windows can start the app.
+            if let Err(error) = hand_off(&clsid, &mut clicks) {
+                // Without a server to start, that only means no other instance has our class.
+                if has_server || error.code() != REGDB_E_CLASSNOTREG {
+                    log_warn!("couldn't pass toast clicks on to another instance: {error}");
+                }
+            }
+        }
+        // What can't go on waits here, in case a UI handler comes back.
+        for click in clicks {
+            deliver(click);
+        }
+    } else {
+        // A UI handler came back, unless it's gone again, which queues them anew.
+        for click in clicks {
+            let _ = deliver_or_pass_on(click, false);
+        }
+    }
+    let mut calls = lock(&CALLS);
+    calls.passing_on -= count;
+    if calls.passing_on == 0 {
+        CALLS_CHANGED.notify_all();
+    }
+}
+
+/// What the user did, from a click as COM handed it over.
+fn get_interaction(click: &Activation) -> Interaction {
+    parse_interaction(&click.arguments, |key| {
+        click
+            .inputs
+            .iter()
+            .find(|(input, _)| input == key)
+            .map(|(_, text)| text.clone())
+    })
 }
 
 fn stop_capturing() -> Vec<Activation> {
@@ -540,15 +642,33 @@ fn stop_capturing() -> Vec<Activation> {
 /// Counts a `CreateInstance` or `Activate` call while it runs.
 struct CallInProgress;
 
+/// Counts a call let in after this process stopped taking clicks, until it returns.
+struct Arriving;
+
+/// Whether a call gets in, and what counts it.
+enum Entry {
+    /// This process takes clicks.
+    Open(CallInProgress),
+    /// This process stopped taking clicks but hands them on, so a click still gets in.
+    LetIn(Arriving),
+    Refused,
+}
+
 impl CallInProgress {
-    /// Counts a call, unless this process stopped taking clicks.
-    fn enter() -> Option<Self> {
+    /// Counts a call, unless this process stopped taking clicks and doesn't hand them on. It's
+    /// decided and counted under the lock `wait_until_paused` waits on, so that can't miss a click
+    /// let in.
+    fn enter() -> Entry {
         let mut calls = lock(&CALLS);
-        if !calls.is_open {
-            return None;
+        if calls.is_open {
+            calls.running += 1;
+            Entry::Open(Self)
+        } else if lifetime::hands_clicks_on() {
+            calls.arriving += 1;
+            Entry::LetIn(Arriving)
+        } else {
+            Entry::Refused
         }
-        calls.running += 1;
-        Some(Self)
     }
 }
 
@@ -557,6 +677,16 @@ impl Drop for CallInProgress {
         let mut calls = lock(&CALLS);
         calls.running -= 1;
         if calls.running == 0 {
+            CALLS_CHANGED.notify_all();
+        }
+    }
+}
+
+impl Drop for Arriving {
+    fn drop(&mut self) {
+        let mut calls = lock(&CALLS);
+        calls.arriving -= 1;
+        if calls.arriving == 0 {
             CALLS_CHANGED.notify_all();
         }
     }
@@ -600,18 +730,22 @@ static ACTIVATOR: StaticObject<INotificationActivationCallback_Vtbl> = StaticObj
 
 unsafe extern "system" fn activate(
     _this: *mut c_void,
-    _aumid: PCWSTR,
+    aumid: PCWSTR,
     arguments: PCWSTR,
     inputs: *const NOTIFICATION_USER_INPUT_DATA,
     input_count: u32,
 ) -> HRESULT {
     // A client that got our activator before we stopped taking clicks is refused, so a hand-off
-    // waits for whichever process takes clicks next.
-    let Some(_call) = CallInProgress::enter() else {
-        return RPC_E_DISCONNECTED;
+    // waits for whichever process takes clicks next. Once this process hands clicks on, the
+    // shell's still get through, since the shell doesn't send one again, and go on from here.
+    let entry = CallInProgress::enter();
+    let is_open = match entry {
+        Entry::Open(_) => true,
+        Entry::LetIn(_) => false,
+        Entry::Refused => return RPC_E_DISCONNECTED,
     };
     // COM calls this, so a panic mustn't unwind into it.
-    let _ = catch_unwind(AssertUnwindSafe(|| {
+    let taken = catch_unwind(AssertUnwindSafe(|| {
         // COM only lends these for the call, so they're copied first.
         let inputs: &[NOTIFICATION_USER_INPUT_DATA] = if inputs.is_null() {
             &[]
@@ -627,17 +761,19 @@ unsafe extern "system" fn activate(
         };
         let mut captured = lock(&CAPTURED);
         match captured.as_mut() {
-            Some(clicks) => {
+            Some(clicks) if is_open => {
                 clicks.push(click);
                 CAPTURED_ONE.notify_all();
+                S_OK
             }
-            None => {
+            _ => {
                 drop(captured);
-                deliver(click);
+                let is_hand_off = !aumid.is_null() && aumid.as_wide() == HAND_OFF_AUMID.as_wide();
+                deliver_or_pass_on(click, is_hand_off)
             }
         }
     }));
-    S_OK
+    taken.unwrap_or(S_OK)
 }
 
 unsafe extern "system" fn create_instance(
@@ -653,7 +789,7 @@ unsafe extern "system" fn create_instance(
         return CLASS_E_NOAGGREGATION;
     }
     // Counted, so a pause waits until the activator it hands out counts as pending work.
-    let Some(_call) = CallInProgress::enter() else {
+    let Entry::Open(_call) = CallInProgress::enter() else {
         return CO_E_SERVER_STOPPING;
     };
     query(
@@ -740,6 +876,7 @@ unsafe extern "system" fn release_activator(_this: *mut c_void) -> u32 {
     // Outside the lock, since it can queue an idle check. AddRef counts inside it, so pending
     // work never reads too low.
     if activators == 0 {
+        CALLS_CHANGED.notify_all();
         completion::remove_pending();
     }
     activators
@@ -750,5 +887,48 @@ unsafe fn copy_string(text: PCWSTR) -> String {
         String::new()
     } else {
         String::from_utf16_lossy(text.as_wide())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn exit_waits_for_a_click_let_in_after_calls_closed() {
+        let delay = Duration::from_millis(100);
+        let timeout = Duration::from_secs(10);
+        let started = Instant::now();
+        // As `CallInProgress::enter` counts a click it lets in.
+        lock(&CALLS).arriving += 1;
+        let arriving = Arriving;
+        let returned = thread::spawn(move || {
+            thread::sleep(delay);
+            drop(arriving);
+        });
+        wait_until_paused(timeout);
+        let waited = started.elapsed();
+        returned.join().unwrap();
+        assert!(waited >= delay);
+        assert!(waited < timeout);
+    }
+
+    #[test]
+    fn exit_waits_for_com_to_let_go_of_the_activator() {
+        let _pending = lock(&completion::PENDING_TESTS);
+        let delay = Duration::from_millis(100);
+        let timeout = Duration::from_secs(10);
+        let started = Instant::now();
+        // As COM holds our activator for a client that got it just before the pause.
+        unsafe { add_activator_ref(ptr::null_mut()) };
+        let released = thread::spawn(move || {
+            thread::sleep(delay);
+            unsafe { release_activator(ptr::null_mut()) };
+        });
+        wait_until_paused(timeout);
+        let waited = started.elapsed();
+        released.join().unwrap();
+        assert!(waited >= delay);
+        assert!(waited < timeout);
     }
 }

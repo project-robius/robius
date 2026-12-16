@@ -83,20 +83,28 @@ final class PostQueue {
         }
     }
 
-    /* Queues `post`, or merges it into a waiting post for the same notification, in its place. */
-    static void post(Post post) {
+    /*
+     * Queues `post`, or merges it into a waiting post for the same notification, in its place.
+     * Rust's `callback`, unless it's 0, goes with it. It's added last, and the drain can't take
+     * the post before the lock is free, so a throw leaves the callback with the caller.
+     */
+    static void post(Post post, long callback) {
         synchronized (lock) {
             requireStarted();
             PostEntry waiting = mergeable.get(post.key());
             // A post for another channel goes after the waiting one, so each shows in its own.
             if (waiting != null && waiting.post.channelId.equals(post.channelId)) {
-                waiting.post = waiting.post.merge(post);
+                Post older = waiting.post;
+                waiting.post = older.merge(post);
+                MessageImages.dequeue(older.builder);
+                waiting.post.addCallback(callback);
                 return;
             }
             PostEntry entry = new PostEntry(post);
             entries.add(entry);
             mergeable.put(post.key(), entry);
             wake();
+            post.addCallback(callback);
         }
     }
 
@@ -136,6 +144,7 @@ final class PostQueue {
      * waits for a status update of the same notification, which has to land first.
      */
     static void cancel(String tag) {
+        ArrayList<Post> dropped = new ArrayList<Post>();
         synchronized (lock) {
             requireStarted();
             int at = 0;
@@ -149,6 +158,9 @@ final class PostQueue {
             for (int i = entries.size() - 1; i >= at; i--) {
                 Entry entry = entries.get(i);
                 if (entry instanceof PostEntry && ((PostEntry) entry).post.key().equals(key)) {
+                    Post post = ((PostEntry) entry).post;
+                    MessageImages.dequeue(post.builder);
+                    dropped.add(post);
                     entries.remove(i);
                 }
             }
@@ -156,10 +168,15 @@ final class PostQueue {
             entries.add(at, new CancelEntry(tag));
             wake();
         }
+        answerDropped(dropped);
     }
 
-    /* Like `cancel`, for every notification. */
+    /*
+     * Like `cancel`, for every notification, and then deletes the copies of message images that no
+     * waiting post uses. It's called on the thread that makes them, so one made after it stays.
+     */
     static void cancelAll() {
+        ArrayList<Post> dropped = new ArrayList<Post>();
         synchronized (lock) {
             requireStarted();
             int at = 0;
@@ -170,12 +187,24 @@ final class PostQueue {
             }
             for (int i = entries.size() - 1; i >= at; i--) {
                 if (entries.get(i) instanceof PostEntry) {
+                    Post post = ((PostEntry) entries.get(i)).post;
+                    MessageImages.dequeue(post.builder);
+                    dropped.add(post);
                     entries.remove(i);
                 }
             }
             mergeable.clear();
+            MessageImages.startCancel();
             entries.add(at, new CancelAllEntry());
             wake();
+        }
+        answerDropped(dropped);
+    }
+
+    /* The shows of posts a later call took back before they went out were fine all the same. */
+    private static void answerDropped(List<Post> dropped) {
+        for (Post post : dropped) {
+            post.answer(null);
         }
     }
 
@@ -353,6 +382,8 @@ final class PostQueue {
         // Only a replace-only post is sure to come right after a read of NMS's list.
         notifyNow(manager, post.tag, post.id, notification,
                 post.replacesOnly && isListed(post.key()));
+        // It's out, whatever comes after.
+        post.answer(null);
         if (post.isSummary) {
             summariesMayExist = true;
             return;
@@ -746,7 +777,15 @@ final class PostQueue {
             synchronized (lock) {
                 current = post;
             }
-            show(current);
+            try {
+                MessageImages.dequeue(current.builder);
+                show(current);
+            } catch (RuntimeException | Error e) {
+                current.answer(e);
+                throw e;
+            }
+            // Out, or a replace-only post with nothing to replace.
+            current.answer(null);
         }
     }
 
@@ -775,6 +814,9 @@ final class PostQueue {
 
         @Override
         void run() {
+            if (notice != null) {
+                MessageImages.dequeue(notice.builder);
+            }
             showStatus(tag, reply, status, notice);
         }
     }
@@ -821,6 +863,8 @@ final class PostQueue {
             records = new ConcurrentHashMap<String, Record>();
             addChange(new Change(null, null, null));
             summariesMayExist = false;
+            // Nothing shows a copy now, so only the posts still waiting to go out keep theirs.
+            MessageImages.deleteUnused(context);
         }
     }
 

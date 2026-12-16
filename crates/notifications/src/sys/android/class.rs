@@ -18,9 +18,9 @@ use jni::{
 use super::{
     build_optional_string,
     completion::{CompletionInner, Hold},
-    intent, run_after_os_effects, take_exception,
+    intent, read_string, run_after_os_effects, take_exception, ShowCallback,
 };
-use crate::{callback::Callback, dispatch, lock, schedule, Result};
+use crate::{callback::Callback, dispatch, lock, schedule, show, Error, Result};
 
 /// Every `.java` file in `src/sys/android/java`, compiled by `build.rs`.
 const DEX: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/classes.dex"));
@@ -106,6 +106,11 @@ fn load(env: &mut JNIEnv<'_>, context: &JObject<'_>) -> Result<GlobalRef> {
                 rust_permission_callback as *mut c_void,
             ),
             build_native_method(
+                "rustShowCallback",
+                "(JLjava/lang/String;)V",
+                rust_show_callback as *mut c_void,
+            ),
+            build_native_method(
                 "rustScheduleWake",
                 "(Ljava/lang/Object;)V",
                 rust_schedule_wake as *mut c_void,
@@ -168,6 +173,32 @@ extern "system" fn rust_permission_callback(
         let callback = unsafe { Box::from_raw(callback as usize as *mut Callback<bool>) };
         callback.send(Ok(is_granted != 0));
     });
+    clear_exception(&mut env);
+}
+
+/// A show's post went out, or needed nothing posted, with a null `error`, or failed with it.
+extern "system" fn rust_show_callback(
+    mut env: JNIEnv<'_>,
+    _: JClass<'_>,
+    callback: jlong,
+    error: JObject<'_>,
+) {
+    let _ = catch_unwind(AssertUnwindSafe(|| {
+        // SAFETY: `show_then` made it with `Box::into_raw`, and Java answers each one once.
+        let callback = *unsafe { Box::from_raw(callback as usize as *mut ShowCallback) };
+        let result = match read_string(&mut env, &error) {
+            Ok(None) => Ok(()),
+            Ok(Some(error)) => Err(Error::Platform(error)),
+            Err(error) => Err(error),
+        };
+        // It never showed, so like a closed one it has no bar left to move.
+        if result.is_err() && callback.progress_generation != 0 {
+            show::remove_closed_progress(&callback.id, callback.progress_generation);
+        }
+        if let Some(on_shown) = callback.on_shown {
+            on_shown.send(result);
+        }
+    }));
     clear_exception(&mut env);
 }
 

@@ -242,7 +242,7 @@ impl CompletionInner {
             let content = super::build_content(center, &notice, false, None);
             // Logged only once, since every notice with an image goes without it.
             static HAS_WARNED: AtomicBool = AtomicBool::new(false);
-            if notice.image.is_some() && !HAS_WARNED.swap(true, Ordering::Relaxed) {
+            if notice.display_image().is_some() && !HAS_WARNED.swap(true, Ordering::Relaxed) {
                 log_warn!("an iOS unfinished notice shows without its image");
             }
             let id = NSString::from_str(&notice.id);

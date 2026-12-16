@@ -9,7 +9,8 @@ use std::{
 use crate::{dispatch, lifetime, show, sys, Error, Notification, Result};
 
 /// Live `Completion`s, interactions inside a handler call or deferred to the UI, and on Windows
-/// the activators COM holds. On Apple a released hold counts until its main-queue release has run.
+/// the activators COM holds. On Apple a released hold counts until its main-queue release has run,
+/// and a response handed to the delegate the crate replaced counts until that delegate is done.
 static PENDING: AtomicUsize = AtomicUsize::new(0);
 /// Held by tests that change the pending count, since there's one per process.
 #[cfg(test)]

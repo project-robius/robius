@@ -68,7 +68,7 @@ impl Plan {
             posts,
         } = self;
         // Each post has the parent's image, so if it can't be read every post would fail after
-        // the removals had run.
+        // the removals had run. Messages' pictures that can't be used are already left out.
         let images: HashSet<&Path> = posts
             .iter()
             .filter_map(|post| post.options.image.as_deref())
@@ -344,10 +344,11 @@ fn get_fingerprint(child: &NotificationOptions) -> u64 {
                 .map_or("".into(), Path::to_string_lossy),
         ]);
     }
+    // The picture it shows, so one without a message's picture hashes the parent's as it always
+    // did, and its fingerprint stays as it was posted.
     fields.extend([
         child
-            .image
-            .as_deref()
+            .display_image()
             .map_or("".into(), Path::to_string_lossy),
         child.group.as_deref().unwrap_or_default().into(),
     ]);
@@ -364,7 +365,7 @@ mod tests {
     use std::{fs, path::PathBuf, time::SystemTime};
 
     use super::*;
-    use crate::{Conversation, Error, Message, Notification, Person};
+    use crate::{Action, Conversation, Error, Message, Notification, Person};
 
     /// The plan for showing `id`'s two messages with `image` while `id` shows combined, which
     /// the plan removes first.
@@ -487,6 +488,70 @@ mod tests {
         })
         .unwrap();
         steps
+    }
+
+    // Recorded before messages had pictures, so what's showing from before doesn't repost.
+    #[test]
+    fn message_without_a_picture_keeps_its_fingerprint() {
+        let sender = Person::new("p", "Pat").set_icon("/avatars/pat.png");
+        let options = Notification::new()
+            .set_id("golden")
+            .set_conversation(
+                Conversation::new("c", "Chat")
+                    .set_icon("/avatars/chat.png")
+                    .set_group_conversation(true),
+            )
+            .set_message_layout(MessageLayout::Native)
+            .set_image("/pictures/picture.png")
+            .set_group("g")
+            .add_metadata("k", "v")
+            .add_action(Action::reply("reply", "Reply").set_placeholder("Type"))
+            .add_message(Message::new(sender.clone(), "Hi", SystemTime::UNIX_EPOCH).set_id("m1"))
+            .add_message(Message::new(sender, "Bye", SystemTime::UNIX_EPOCH).set_id("m2"))
+            .options;
+        let fingerprints: Vec<u64> = plan_show(&options, &[])
+            .posts
+            .iter()
+            .map(|post| post.fingerprint)
+            .collect();
+        assert_eq!(fingerprints, [0x1619_3087_754a_bd49, 0xfa0b_0abc_7e0a_69ec]);
+    }
+
+    #[test]
+    fn changed_message_picture_reposts_its_message_quietly() {
+        let mut options = build_options("pictures", &["m1", "m2"]);
+        let mut listed = Vec::new();
+        run_show(&options, &mut listed);
+        let m2 = get_message_notification_id("pictures", "m2");
+        // The fingerprint goes by path, so these files needn't be there.
+        for image in [Some("first.png"), Some("second.png"), None] {
+            options.messages[1].image = image.map(PathBuf::from);
+            let steps = run_show(&options, &mut listed);
+            assert_eq!(steps, [format!("post {m2} quietly")], "{image:?}");
+        }
+    }
+
+    #[test]
+    fn notification_image_change_leaves_messages_with_their_own_picture() {
+        let name = format!("robius-notifications-split-images-{}", std::process::id());
+        let folder = std::env::temp_dir().join(name);
+        let _ = fs::remove_dir_all(&folder);
+        fs::create_dir_all(&folder).unwrap();
+        let [first, second] = ["first.png", "second.png"].map(|name| folder.join(name));
+        for image in [&first, &second] {
+            fs::write(image, b"\x89PNG").unwrap();
+        }
+        let mut options = build_options("own-pictures", &["m1", "m2"]);
+        options.messages[0].image = Some(PathBuf::from("own.png"));
+        options.image = Some(first);
+        let mut listed = Vec::new();
+        run_show(&options, &mut listed);
+        options.image = Some(second);
+        let steps = run_show(&options, &mut listed);
+        let _ = fs::remove_dir_all(&folder);
+        // Only m2 shows the notification's image.
+        let m2 = get_message_notification_id("own-pictures", "m2");
+        assert_eq!(steps, [format!("post {m2} quietly")]);
     }
 
     #[test]

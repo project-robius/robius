@@ -10,7 +10,7 @@ use std::{
 };
 
 use crate::{
-    dispatch, lazy_thread::catch_panic, notification::NotificationOptions, show, sys, Error, Result,
+    dispatch, lazy_thread::catch_panic, notification::NotificationOptions, show, sys, Result,
 };
 
 /// The longest the crate's own timer waits, as it doesn't count time spent suspended: the
@@ -85,12 +85,13 @@ pub(crate) fn wake() {
 /// Shows `options` now that it's due, with the backend's `show` and `show_may_have_happened`,
 /// passed in so tests can fake them. A panic in `show` stops only this one, so the rest of what's
 /// due still shows and the alarm is set again.
-fn show_due(
+pub(crate) fn show_due(
     mut options: NotificationOptions,
     show: impl FnOnce(&NotificationOptions) -> Result<()>,
     may_have_happened: impl FnOnce() -> bool,
 ) {
-    // Its image was checked when it was scheduled, so one that went since is left out.
+    // Its image was checked when it was scheduled, so one that went since is left out. Its
+    // messages' pictures are checked only now, and the ones that can't be used are left out.
     if let Err(error) = check_image(&options) {
         log_warn!(
             "couldn't use the image of notification {}, so leaving it out: {error}",
@@ -98,6 +99,7 @@ fn show_due(
         );
         options.image = None;
     }
+    options.leave_out_unusable_message_images();
     match catch_panic(|| show(&options)) {
         Some(Ok(())) => {}
         Some(Err(error)) => {
@@ -119,17 +121,10 @@ fn show_due(
 /// schedule in the process: with `Error::Io` if it can't be read, and with
 /// `Error::InvalidNotification` if its path isn't UTF-8, since both pass it on as text.
 pub(crate) fn check_image(options: &NotificationOptions) -> Result<()> {
-    let Some(image) = &options.image else {
-        return Ok(());
-    };
-    crate::check_readable_file(image)?;
-    // Linux daemons get the resolved path.
-    #[cfg(all(target_os = "linux", not(target_env = "ohos")))]
-    let image = &std::fs::canonicalize(image)?;
-    if image.to_str().is_none() {
-        return Err(Error::InvalidNotification);
-    }
-    Ok(())
+    options
+        .image
+        .as_deref()
+        .map_or(Ok(()), crate::check_image_file)
 }
 
 /// On the OS thread: whether `id` has a pending showing.
@@ -159,6 +154,15 @@ pub(crate) fn add_without_alarm(options: NotificationOptions, deadline: SystemTi
             .entries
             .insert(options.id.clone(), (options, deadline));
     });
+}
+
+/// Removes `id`'s pending showing and returns its options, so tests across the crate can see
+/// what's kept for later.
+#[cfg(test)]
+pub(crate) fn take_pending(id: &str) -> Option<NotificationOptions> {
+    let pending = SCHEDULE.with_borrow(|schedule| schedule.entries.get(id).cloned());
+    remove(id);
+    pending.map(|(options, _)| options)
 }
 
 /// On the OS thread: hands `options` to `show` in place of its in-process pending showing, which
@@ -288,7 +292,7 @@ fn wake_if_current(generation: u64, wake: impl FnOnce()) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::Notification;
+    use crate::{Conversation, Error, Message, Notification, Person};
 
     #[test]
     fn is_pending_while_scheduled() {
@@ -354,6 +358,31 @@ mod tests {
             || unreachable!(),
         );
         // It still shows, only without the image.
+        assert_eq!(shown_image, Some(None));
+    }
+
+    #[test]
+    fn due_show_leaves_out_a_message_image_that_went() {
+        let image = format!(
+            "robius-notifications-gone-message-{}.png",
+            std::process::id()
+        );
+        let message = Message::new(Person::new("p", "Pat"), "Hi", SystemTime::UNIX_EPOCH)
+            .set_image(std::env::temp_dir().join(image));
+        let options = Notification::new()
+            .set_id("due-message-image-test")
+            .set_conversation(Conversation::new("c", "Chat"))
+            .add_message(message)
+            .options;
+        let mut shown_image = None;
+        show_due(
+            options,
+            |options| {
+                shown_image = Some(options.messages[0].image.clone());
+                Ok(())
+            },
+            || unreachable!(),
+        );
         assert_eq!(shown_image, Some(None));
     }
 

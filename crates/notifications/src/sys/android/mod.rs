@@ -57,9 +57,10 @@ const PREPARE_SIGNATURE: &str = concat!(
     "Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;",
     // Channel, urgency, flags, group, image.
     "[Ljava/lang/String;IILjava/lang/String;Ljava/lang/String;",
-    // Conversation, then the messages' sender ids, names, icons, texts and timestamps.
+    // Conversation, then the messages' sender ids, names, icons, texts, timestamps and images.
     "[Ljava/lang/String;",
     "[Ljava/lang/String;[Ljava/lang/String;[Ljava/lang/String;[Ljava/lang/String;[J",
+    "[Ljava/lang/String;",
     // Progress and its generation, when, timeout, visibility.
     "IIJJJI",
     // Metadata keys and values.
@@ -68,7 +69,8 @@ const PREPARE_SIGNATURE: &str = concat!(
     "[Ljava/lang/String;[Ljava/lang/String;[Ljava/lang/String;[I[I[I",
     ")Lrobius/notifications/Post;",
 );
-const POST_SIGNATURE: &str = "(Lrobius/notifications/Post;)V";
+/// The post, and the `ShowCallback` Java answers once it's out or failed, or 0.
+const POST_SIGNATURE: &str = "(Lrobius/notifications/Post;J)V";
 const ENABLED_SIGNATURE: &str = "(Landroid/content/Context;)Z";
 
 pub(crate) fn get_unavailable_error() -> Option<Error> {
@@ -133,6 +135,18 @@ pub(crate) fn init_os_thread() {
 }
 
 pub(crate) fn show(options: &NotificationOptions) -> Result<()> {
+    show_then(options, &mut None)
+}
+
+/// Like `show`, and Java takes `on_shown` once the post is queued. It answers once the post went
+/// out or had nothing to replace, with the answer of a later post merged into it while it waited,
+/// and with `Ok` if a cancel took it back first, since the show itself was fine. A post that fails
+/// at its turn counts as a close, so a show with progress hands Java a `ShowCallback` even without
+/// `on_shown`.
+pub(crate) fn show_then(
+    options: &NotificationOptions,
+    on_shown: &mut Option<Callback<()>>,
+) -> Result<()> {
     // An image that can't be read is the app's to hear about, even while notifications are off.
     get_readable_image(options.image.as_deref())?;
     with_java(ContextKind::Application, |env, context, class| {
@@ -148,8 +162,40 @@ pub(crate) fn show(options: &NotificationOptions) -> Result<()> {
             return Err(Error::PermissionDenied);
         }
         let post = prepare_post(env, class, context, options, false)?;
-        call(env, class, "post", POST_SIGNATURE, &[JValue::Object(&post)]).map(drop)
+        let callback = if on_shown.is_some() || options.progress_generation != 0 {
+            let callback = ShowCallback {
+                on_shown: on_shown.take(),
+                id: options.id.clone(),
+                progress_generation: options.progress_generation,
+            };
+            Box::into_raw(Box::new(callback)) as usize as jlong
+        } else {
+            0
+        };
+        let posted = call(
+            env,
+            class,
+            "post",
+            POST_SIGNATURE,
+            &[JValue::Object(&post), JValue::Long(callback)],
+        );
+        if posted.is_err() && callback != 0 {
+            // SAFETY: Java takes it as its last step, so one that threw never kept it.
+            let callback = *unsafe { Box::from_raw(callback as usize as *mut ShowCallback) };
+            // Only `on_shown` goes back, since the caller handles a failed show's progress.
+            *on_shown = callback.on_shown;
+        }
+        posted.map(drop)
     })
+}
+
+/// What Java answers once a show's post went out or failed: the app's `on_shown`, and the showing
+/// whose progress a failure closes.
+struct ShowCallback {
+    on_shown: Option<Callback<()>>,
+    id: String,
+    /// 0 without progress.
+    progress_generation: u64,
 }
 
 /// A show only queues its post, so one that failed never reaches the OS.
@@ -161,7 +207,15 @@ pub(crate) fn show_may_have_happened() -> bool {
 pub(crate) fn update_progress(options: &NotificationOptions) -> Result<()> {
     with_java(ContextKind::Application, |env, context, class| {
         let post = prepare_post(env, class, context, options, true)?;
-        call(env, class, "post", POST_SIGNATURE, &[JValue::Object(&post)]).map(drop)
+        // An update that fails doesn't count as a close, so it hands Java no `ShowCallback`.
+        call(
+            env,
+            class,
+            "post",
+            POST_SIGNATURE,
+            &[JValue::Object(&post), JValue::Long(0)],
+        )
+        .map(drop)
     })
 }
 
@@ -667,6 +721,20 @@ fn prepare_post<'local>(
         env.set_long_array_region(&array, 0, &millis)?;
         array
     };
+    // Like avatars, a message's image that can't be used is left out and never fails the show.
+    let message_images = build_string_array(
+        env,
+        messages.iter().map(|message| {
+            get_readable_image(message.image.as_deref()).unwrap_or_else(|error| {
+                log_warn!(
+                    "couldn't use the image of a message of notification {}, so leaving it out: \
+                     {error}",
+                    options.id
+                );
+                None
+            })
+        }),
+    )?;
     let metadata = &options.metadata;
     let metadata_keys =
         build_string_array(env, metadata.iter().map(|(key, _)| Some(key.as_str())))?;
@@ -737,6 +805,7 @@ fn prepare_post<'local>(
             JValue::Object(&sender_icons),
             JValue::Object(&texts),
             JValue::Object(&timestamps),
+            JValue::Object(&message_images),
             JValue::Int(progress_current),
             JValue::Int(progress_total),
             JValue::Long(options.progress_generation as jlong),
