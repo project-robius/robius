@@ -1,4 +1,6 @@
-//! The OS thread, where every OS call happens, in the order the app made them.
+//! The OS thread, where every OS call happens, in the order the app made them, except that a
+//! progress update can merge into an earlier one for the same showing, and is dropped if its id
+//! is shown again or cancelled first.
 
 use std::{
     cmp::Ordering,

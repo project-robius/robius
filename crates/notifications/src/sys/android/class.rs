@@ -171,8 +171,8 @@ extern "system" fn rust_permission_callback(
     clear_exception(&mut env);
 }
 
-/// The alarm went off. Its broadcast goes on until the due notifications reach Android, since the
-/// device can sleep again once it ends.
+/// The alarm went off. Its broadcast goes on until the due notifications reach Android, or for at
+/// most 8 s, since the device can sleep again once it ends.
 extern "system" fn rust_schedule_wake(mut env: JNIEnv<'_>, _: JClass<'_>, hold: JObject<'_>) {
     let _ = catch_unwind(AssertUnwindSafe(|| {
         schedule::wake();

@@ -37,17 +37,23 @@ pub(super) fn observe_launch() {
                         UNNotificationDefaultActionIdentifier,
                     )
                 };
-                // A response to a button or reply, rather than to a tap on the notification itself.
-                let is_action_launch = unsafe { notification.as_ref() }
+                let value = unsafe { notification.as_ref() }
                     .userInfo()
-                    .and_then(|info| info.objectForKey(key))
-                    .is_some_and(|value| {
-                        value
-                            .downcast_ref::<UNNotificationResponse>()
-                            .is_some_and(|response| {
-                                *response.actionIdentifier() != *default_action_id
-                            })
-                    });
+                    .and_then(|info| info.objectForKey(key));
+                // AppKit documents an NSUserNotification here, but in practice an app on UN gets
+                // a UNNotificationResponse. Anything else deliberately means a normal launch.
+                let response = value
+                    .as_deref()
+                    .and_then(|value| value.downcast_ref::<UNNotificationResponse>());
+                if value.is_some() && response.is_none() {
+                    log_warn!(
+                        "the launch's notification isn't a UNNotificationResponse, so the launch \
+                         counts as a normal one"
+                    );
+                }
+                // A response to a button or reply, rather than to a tap on the notification itself.
+                let is_action_launch = response
+                    .is_some_and(|response| *response.actionIdentifier() != *default_action_id);
                 if is_action_launch {
                     identity::set_launch(Launch::Notification);
                 }

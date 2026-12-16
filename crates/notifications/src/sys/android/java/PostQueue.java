@@ -23,6 +23,7 @@ import java.util.HashSet;
 import java.util.Iterator;
 import java.util.List;
 import java.util.Map;
+import java.util.Random;
 import java.util.concurrent.ConcurrentHashMap;
 
 /*
@@ -35,10 +36,12 @@ final class PostQueue {
     /* NMS's MAX_PACKAGE_NOTIFICATIONS, minus one for the summary the system groups ours under. */
     private static final int MAX_RECORDS = 50 - 1;
     /*
-     * NMS applies posts and cancels on its own thread, holding posts up to 200 ms for its
-     * assistant, so for a while its list can miss what we just did.
+     * NMS applies posts and cancels on its own thread, in the order they were made, so for a while
+     * its list can miss the latest ones. A post it holds for its assistant is listed already.
      */
     private static final long NMS_LAG_MS = 1_000;
+    /* Each notify's own number, since a status update keeps the post number. */
+    private static final String EXTRA_NOTIFY_NUMBER = "robius.notifications.extra.NOTIFY_NUMBER";
 
     private static final Object lock = new Object();
     /* Guarded by `lock`. */
@@ -57,6 +60,10 @@ final class PostQueue {
     private static long lastNotifyAt = Long.MIN_VALUE / 2;
     /* Our own changes that NMS may not have applied yet, oldest first. */
     private static final ArrayDeque<Change> changes = new ArrayDeque<Change>();
+    /* NMS's own list at the latest read, by key. */
+    private static HashMap<String, Record> listed = new HashMap<String, Record>();
+    /* The next notify's number, from a random start so an earlier run's can't match. */
+    private static long nextNotifyNumber = new Random().nextLong();
     /* Whether one of our group summaries may be showing; false spares the prune its binder call. */
     private static boolean summariesMayExist = true;
     private static final Runnable drain = PostQueue::drain;
@@ -81,7 +88,8 @@ final class PostQueue {
         synchronized (lock) {
             requireStarted();
             PostEntry waiting = mergeable.get(post.key());
-            if (waiting != null) {
+            // A post for another channel goes after the waiting one, so each shows in its own.
+            if (waiting != null && waiting.post.channelId.equals(post.channelId)) {
                 waiting.post = waiting.post.merge(post);
                 return;
             }
@@ -342,7 +350,9 @@ final class PostQueue {
                 return;
             }
         }
-        notifyNow(manager, post.tag, post.id, notification);
+        // Only a replace-only post is sure to come right after a read of NMS's list.
+        notifyNow(manager, post.tag, post.id, notification,
+                post.replacesOnly && isListed(post.key()));
         if (post.isSummary) {
             summariesMayExist = true;
             return;
@@ -399,7 +409,8 @@ final class PostQueue {
         if (timeoutAt >= 0) {
             builder.setTimeoutAfter(Math.max(1, timeoutAt - SystemClock.elapsedRealtime()));
         }
-        notifyNow(manager, tag, Post.NOTIFICATION_ID, builder.build());
+        notifyNow(manager, tag, Post.NOTIFICATION_ID, builder.build(),
+                isListed(Post.key(Post.NOTIFICATION_ID, tag)));
     }
 
     /* Adds the user's reply as their own message, unless it's already the newest one. */
@@ -427,17 +438,17 @@ final class PostQueue {
     /* The notification showing with this tag, counting our own changes NMS may not have applied. */
     private static Notification findShowing(NotificationManager manager, String tag) {
         String key = Post.key(Post.NOTIFICATION_ID, tag);
-        long now = SystemClock.uptimeMillis();
+        // Fresh, since the user may have removed it even right after our latest post.
+        StatusBarNotification[] active = readRecords(manager);
+        if (!records.containsKey(key)) {
+            return null;
+        }
         for (Iterator<Change> recent = changes.descendingIterator(); recent.hasNext(); ) {
             Change change = recent.next();
-            if (now - change.at > NMS_LAG_MS) {
-                break;
-            }
             if (change.key == null || change.key.equals(key)) {
                 return change.notification;
             }
         }
-        StatusBarNotification[] active = manager.getActiveNotifications();
         if (active != null) {
             for (StatusBarNotification sbn : active) {
                 if (sbn.getId() == Post.NOTIFICATION_ID && tag.equals(sbn.getTag())) {
@@ -448,6 +459,25 @@ final class PostQueue {
         return null;
     }
 
+    /*
+     * Whether the latest read found `key` in NMS's own list with every removal of ours before it
+     * applied. NMS lists it through an update then, so a later read without it means a removal.
+     */
+    private static boolean isListed(String key) {
+        if (!listed.containsKey(key)) {
+            return false;
+        }
+        // NMS applies our calls in order, so a listed post had every removal before it applied.
+        for (Iterator<Change> recent = changes.descendingIterator(); recent.hasNext(); ) {
+            Change change = recent.next();
+            boolean concernsKey = change.key == null || change.key.equals(key);
+            if (concernsKey && (change.record == null || change.isListed)) {
+                return change.isListed;
+            }
+        }
+        return true;
+    }
+
     /* Whether `postNumber` is the latest post with this key that we know of, or we know of none. */
     private static boolean isLatestPost(String key, long postNumber) {
         Map<String, Record> known = records;
@@ -455,15 +485,18 @@ final class PostQueue {
         return record == null || record.postNumber == postNumber;
     }
 
-    private static void notifyNow(
-            NotificationManager manager, String tag, int id, Notification notification) {
+    private static void notifyNow(NotificationManager manager, String tag, int id,
+            Notification notification, boolean isListed) {
+        notification.extras.putLong(EXTRA_NOTIFY_NUMBER, nextNotifyNumber++);
         manager.notify(tag, id, notification);
         lastNotifyAt = SystemClock.uptimeMillis();
         Record record = new Record(tag, id, notification, System.currentTimeMillis());
         if (records != null) {
             records.put(record.key(), record);
         }
-        addChange(new Change(record.key(), record, notification));
+        Change change = new Change(record.key(), record, notification);
+        change.isListed = isListed;
+        addChange(change);
     }
 
     /* At the cap, takes away the least recently posted notification that isn't persistent. */
@@ -564,23 +597,30 @@ final class PostQueue {
     }
 
     /*
-     * Reads what's showing, with our own latest changes on top, since NMS may lag behind them.
-     * Returns NMS's own list, or null.
+     * Reads what's showing, with our own latest changes on top, since NMS may lag behind them, and
+     * notes which of our posts NMS lists by now. Returns NMS's own list, or null.
      */
     private static StatusBarNotification[] readRecords(NotificationManager manager) {
         StatusBarNotification[] active = manager.getActiveNotifications();
-        ConcurrentHashMap<String, Record> fresh = new ConcurrentHashMap<String, Record>();
+        listed = new HashMap<String, Record>();
         if (active != null) {
             for (StatusBarNotification sbn : active) {
                 Record record = Record.of(sbn);
-                fresh.put(record.key(), record);
+                listed.put(record.key(), record);
             }
         }
+        ConcurrentHashMap<String, Record> fresh = new ConcurrentHashMap<String, Record>(listed);
         dropOldChanges();
         for (Change change : changes) {
+            Record shown = change.key != null ? listed.get(change.key) : null;
+            if (change.record != null && shown != null
+                    && shown.notifyNumber == change.record.notifyNumber) {
+                change.isListed = true;
+            }
             if (change.key == null) {
                 fresh.clear();
-            } else if (change.record == null) {
+            } else if (change.record == null || (change.isListed && shown == null)) {
+                // NMS lists a post it took until it's removed, so a listed one it lacks is gone.
                 fresh.remove(change.key);
             } else {
                 fresh.put(change.key, change.record);
@@ -613,6 +653,8 @@ final class PostQueue {
         final long postTime;
         /* The number the latest post's tap and delete intents carry, or 0 for none. */
         final long postNumber;
+        /* The latest notify's own number, or 0 for none. */
+        final long notifyNumber;
 
         Record(String tag, int id, Notification notification, long postTime) {
             int flags = notification.flags;
@@ -625,6 +667,7 @@ final class PostQueue {
             this.isSummary = (flags & Notification.FLAG_GROUP_SUMMARY) != 0;
             this.postTime = postTime;
             this.postNumber = notification.extras.getLong(InteractionIntents.EXTRA_POST_NUMBER, 0);
+            this.notifyNumber = notification.extras.getLong(EXTRA_NOTIFY_NUMBER, 0);
         }
 
         static Record of(StatusBarNotification sbn) {
@@ -648,6 +691,14 @@ final class PostQueue {
         /* What's showing after the change: null when it removed. */
         final Record record;
         final Notification notification;
+        /*
+         * Whether a read found this post in NMS's own list, or, for a replace-only post or status
+         * update, found its key right before it with no removal of ours pending. NMS keeps
+         * listing it through updates until a removal, so a read without the key means it's gone.
+         * Any other post starts unlisted, so one removed before a read listed it, whether new or
+         * a re-show, still counts as showing for NMS_LAG_MS.
+         */
+        boolean isListed;
 
         Change(String key, Record record, Notification notification) {
             this.key = key;

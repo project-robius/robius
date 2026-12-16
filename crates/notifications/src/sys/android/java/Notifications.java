@@ -10,8 +10,10 @@ import android.app.NotificationChannelGroup;
 import android.app.NotificationManager;
 import android.app.PendingIntent;
 import android.app.Person;
+import android.content.BroadcastReceiver;
 import android.content.Context;
 import android.content.Intent;
+import android.content.IntentFilter;
 import android.content.LocusId;
 import android.content.res.Resources;
 import android.graphics.Bitmap;
@@ -66,10 +68,18 @@ public final class Notifications {
     /* Who MessagingStyle shows the user's own messages from. */
     private static final String USER_NAME = "You";
 
-    /* What this process gave each channel, so an unchanged one costs no binder calls. */
+    /*
+     * What this process gave each channel, so an unchanged one costs no binder calls. One asking
+     * to bypass Do Not Disturb asks once more after the app's access to it changes.
+     */
     private static final HashMap<String, String> channels = new HashMap<String, String>();
-    /* The channels this process asked to bypass Do Not Disturb. Guarded by `channels`. */
+    /*
+     * The channels this process asked to bypass Do Not Disturb since the app's access to it last
+     * changed. Guarded by `channels`.
+     */
     private static final HashSet<String> bypassingChannels = new HashSet<String>();
+    /* How often that access changed. Guarded by `channels`. */
+    private static long policyAccessChanges;
     private static boolean isInitialized;
 
     /*
@@ -97,7 +107,32 @@ public final class Notifications {
         PostQueue.start(app);
         InteractionReceiver.register(app);
         ActivationWatcher.register(app);
+        watchPolicyAccess(app);
         isInitialized = true;
+    }
+
+    /*
+     * Android only takes a channel's request to bypass Do Not Disturb while the app has access
+     * to it, which the user can grant while the app runs. Each such channel then asks again.
+     */
+    private static void watchPolicyAccess(Context context) {
+        BroadcastReceiver receiver = new BroadcastReceiver() {
+            @Override
+            public void onReceive(Context context, Intent intent) {
+                synchronized (channels) {
+                    policyAccessChanges++;
+                    bypassingChannels.clear();
+                }
+            }
+        };
+        // It carries no data URI, so InteractionReceiver's filter can't take it.
+        IntentFilter filter = new IntentFilter(
+                NotificationManager.ACTION_NOTIFICATION_POLICY_ACCESS_GRANTED_CHANGED);
+        if (Build.VERSION.SDK_INT >= 33) {
+            context.registerReceiver(receiver, filter, Context.RECEIVER_NOT_EXPORTED);
+        } else {
+            context.registerReceiver(receiver, filter);
+        }
     }
 
     public static void setStatusIcon(byte[] png) {
@@ -204,7 +239,7 @@ public final class Notifications {
                 actionPlaceholders, actionKinds, actionFlags, actionSemantics);
 
         return new Post(id, Post.NOTIFICATION_ID, builder, interactions, conversation, group,
-                isPersistent, false, channelId, urgency, (flags & FLAG_SILENT) != 0,
+                isPersistent, false, channelId, (flags & FLAG_SILENT) != 0,
                 (flags & FLAG_ALERTS_ONCE) != 0, (flags & FLAG_REPLACES_ONLY) != 0);
     }
 
@@ -388,10 +423,12 @@ public final class Notifications {
             name = DEFAULT_CHANNEL_NAMES[urgency];
         }
         String given = name + "\u0000" + description + "\u0000" + groupId + "\u0000" + groupName;
+        long accessChanges;
         synchronized (channels) {
             if (given.equals(channels.get(id)) && (!bypassDnd || bypassingChannels.contains(id))) {
                 return id;
             }
+            accessChanges = policyAccessChanges;
         }
         NotificationChannel existing = manager.getNotificationChannel(id);
         int importance = existing != null ? existing.getImportance() : IMPORTANCES[urgency];
@@ -411,7 +448,8 @@ public final class Notifications {
         manager.createNotificationChannel(created);
         synchronized (channels) {
             channels.put(id, given);
-            if (asksToBypass) {
+            // Access that changed meanwhile may have come too late for this call.
+            if (asksToBypass && accessChanges == policyAccessChanges) {
                 bypassingChannels.add(id);
             }
         }

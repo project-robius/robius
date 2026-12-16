@@ -617,7 +617,7 @@ fn prepare_post<'local>(
     // `show` fails on such an image first, so only progress updates and notices go without one.
     let image = get_readable_image(options.image.as_deref()).unwrap_or_else(|error| {
         log_warn!(
-            "couldn't read the image of notification {}, so leaving it out: {error}",
+            "couldn't use the image of notification {}, so leaving it out: {error}",
             options.id
         );
         None
@@ -756,7 +756,8 @@ fn prepare_post<'local>(
     Ok(post.l()?)
 }
 
-/// `image` as Java takes it, or an error if it can't be read.
+/// `image` as Java takes it, or an error if it can't be read. `schedule::check_image` checks the
+/// same, so the two must stay alike.
 fn get_readable_image(image: Option<&Path>) -> Result<Option<&str>> {
     let Some(image) = image else {
         return Ok(None);

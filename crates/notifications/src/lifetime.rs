@@ -53,8 +53,10 @@ where
     Ok(())
 }
 
-/// Says whether the app has notification work it couldn't finish yet. Android and iOS start the app
-/// again for it as `InteractionKind::ResumeWork`; on desktop it keeps a background launch alive.
+/// Says whether the app has notification work it couldn't finish yet. iOS, and Android with
+/// Makepad, start the app again for it as `InteractionKind::ResumeWork`. Other Android toolkits
+/// get no `ResumeWork`, so check for the work when the app starts. On desktop it keeps a
+/// background launch alive.
 pub fn set_has_pending_work(has_pending_work: bool) -> Result<()> {
     HAS_PENDING_WORK.store(has_pending_work, SeqCst);
     // Without notifications nothing can be resumed.

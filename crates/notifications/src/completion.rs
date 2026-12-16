@@ -33,7 +33,13 @@ impl Completion {
 
     /// If the OS takes the app's running time back before this drops, shows `notice` the platform's
     /// way; dropping it first removes a notice that hasn't shown yet. The notice needs an id set
-    /// with `set_id`, so the app can cancel it once it has shown.
+    /// with `set_id`, so the app can cancel it once it has shown; `cancel` and `cancel_all` don't
+    /// take back one that hasn't.
+    ///
+    /// On iOS it waits with the system under that id until it shows: setting it replaces a
+    /// scheduled notification with that id, and clearing it or dropping this removes whatever is
+    /// scheduled under that id. Give it an id that no scheduled notification and no other live
+    /// `Completion`'s notice uses.
     pub fn set_unfinished_notice(&self, notice: Notification) -> Result<()> {
         if notice.options.id.is_empty() {
             return Err(Error::InvalidNotification);

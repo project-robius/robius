@@ -27,8 +27,6 @@ final class Post {
     final boolean isPersistent;
     final boolean isSummary;
     final String channelId;
-    /* The urgency that picked the channel: 0 low, 1 normal, 2 high, 3 critical. */
-    final int urgency;
     final boolean isSilent;
     final boolean alertsOnce;
     /* Only replaces a notification that's still showing, and shows nothing otherwise. */
@@ -36,8 +34,7 @@ final class Post {
 
     Post(String tag, int id, Notification.Builder builder, Interactions interactions,
             String[] conversation, String group, boolean isPersistent, boolean isSummary,
-            String channelId, int urgency, boolean isSilent, boolean alertsOnce,
-            boolean replacesOnly) {
+            String channelId, boolean isSilent, boolean alertsOnce, boolean replacesOnly) {
         this.tag = tag;
         this.id = id;
         this.builder = builder;
@@ -47,7 +44,6 @@ final class Post {
         this.isPersistent = isPersistent;
         this.isSummary = isSummary;
         this.channelId = channelId;
-        this.urgency = urgency;
         this.isSilent = isSilent;
         this.alertsOnce = alertsOnce;
         this.replacesOnly = replacesOnly;
@@ -61,7 +57,7 @@ final class Post {
                 .setGroupAlertBehavior(Notification.GROUP_ALERT_CHILDREN);
         Images.setSmallIcon(context, builder);
         return new Post(SUMMARY_TAG_PREFIX + group, SUMMARY_ID, builder, null, null, group, false,
-                true, channelId, 0, false, true, false);
+                true, channelId, false, true, false);
     }
 
     /* An untagged notification gets a key of its own, apart from the app id "null". */
@@ -74,15 +70,24 @@ final class Post {
     }
 
     /*
-     * `newer`'s content with the strongest alert of both, so a quiet update can't swallow the
-     * alert of a post still waiting for its turn.
+     * `newer`'s content, alerting whenever posting both in turn would, so a quiet update can't
+     * swallow the alert of a post still waiting for its turn. Both are in the same channel. It
+     * alerts more in one case, since no single post's settings alert only over a showing
+     * notification: a silent post that isn't replace-only, merged into a loud replace-only one
+     * while nothing is showing.
      */
     Post merge(Post newer) {
-        Post loudest = !isSilent && (newer.isSilent || urgency > newer.urgency) ? this : newer;
+        // The alert settings go as a pair, since mixing two posts' can make two quiet ones loud.
+        // Once this one shows, `newer` only alerts if it does even over a showing notification.
+        // A quiet replace-only one may not show at all, which leaves the alert to `newer`.
+        // Taking this one's `isSilent` can also change `newer`'s group until the next post, since
+        // a silent post without a group goes in the silent group.
+        boolean alertsAnyway = !isSilent && !alertsOnce;
+        boolean newerAlertsAnyway = !newer.isSilent && !newer.alertsOnce;
+        Post alerting = newerAlertsAnyway || (replacesOnly && !alertsAnyway) ? newer : this;
         return new Post(newer.tag, newer.id, newer.builder, newer.interactions, newer.conversation,
-                newer.group, newer.isPersistent, newer.isSummary, loudest.channelId,
-                loudest.urgency, isSilent && newer.isSilent, alertsOnce && newer.alertsOnce,
-                replacesOnly && newer.replacesOnly);
+                newer.group, newer.isPersistent, newer.isSummary, newer.channelId,
+                alerting.isSilent, alerting.alertsOnce, replacesOnly && newer.replacesOnly);
     }
 
     /* On the queue's thread, right before it's posted, which is when its PendingIntents are made. */

@@ -50,14 +50,17 @@ impl AppIdentity {
     }
 
     /// A later launch hands off to the running instance, which gets `Activated` with an empty id.
-    /// After 30 s without the hand-off or an exit, the later launch starts normally beside it.
+    /// If that one neither gets ready for the hand-off nor exits within 30 s, the later launch
+    /// starts normally beside it. The hand-off itself is quick, unless the running process is
+    /// frozen (in a debugger, or while a crash dump is written), which `register_app` waits out.
     #[must_use]
     pub fn set_single_instance(mut self, single_instance: bool) -> Self {
         self.single_instance = single_instance;
         self
     }
 
-    /// MSIX only: the `ToastActivatorCLSID` from the app's package manifest.
+    /// MSIX only: the `ToastActivatorCLSID` from the app's package manifest, without which
+    /// `register_app` returns `Error::InvalidAppIdentity` in a packaged app.
     #[must_use]
     pub fn set_activator_clsid(mut self, clsid: impl Into<String>) -> Self {
         self.activator_clsid = Some(clsid.into());
@@ -66,14 +69,17 @@ impl AppIdentity {
 
     /// Checks the identity the same way on every platform, so one that works anywhere works everywhere.
     pub(crate) fn validate(&self) -> Result<()> {
-        // An id of only dots would name a parent folder on Windows.
+        // The id is a folder name on Windows too, which drops a trailing dot and can't have
+        // control characters or `<>:"/\|?*`. So each id is its own folder name, and none names a
+        // parent. Ids that differ only in case still share a folder, since Windows ignores case.
         let id_is_valid = !self.id.is_empty()
-            && !self.id.chars().all(|c| c == '.')
+            && !self.id.ends_with('.')
             && self.id.encode_utf16().count() <= MAX_ID_LEN
-            && !self
-                .id
-                .chars()
-                .any(|c| c.is_whitespace() || c == '\\' || c == '\0');
+            && !self.id.chars().any(|c| {
+                c.is_whitespace()
+                    || c.is_control()
+                    || matches!(c, '<' | '>' | ':' | '"' | '/' | '\\' | '|' | '?' | '*')
+            });
         let display_name_is_valid =
             !self.display_name.trim().is_empty() && !self.display_name.contains('\0');
         // A GUID, with or without braces.
@@ -191,4 +197,24 @@ fn unregister(identity: AppIdentity) -> Result<()> {
             "unregistering the app stopped partway".to_owned(),
         ))
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ids_are_their_own_folder_names() {
+        let is_valid = |id: &str| AppIdentity::new(id, "Example").validate().is_ok();
+        assert!(is_valid("org.example.App"));
+        assert!(is_valid("my-co.app_x"));
+        for id in ["a\u{1}b", "a\u{7f}b", "org.app.", ".."] {
+            assert!(!is_valid(id), "{id:?} is valid");
+        }
+        // The rest of what `get_folder_name` replaces on Windows.
+        for c in r#"<>:"/\|?*"#.chars() {
+            let id = format!("org.app{c}a");
+            assert!(!is_valid(&id), "{id:?} is valid");
+        }
+    }
 }

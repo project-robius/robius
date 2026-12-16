@@ -91,7 +91,9 @@ final class Shortcuts {
                 Set<String> categories = shortcut.getCategories();
                 boolean isConversation = categories != null
                         && categories.contains(ShortcutInfo.SHORTCUT_CATEGORY_CONVERSATION);
+                // A manifest's shortcuts can't be removed or disabled, and asking throws.
                 if (!isConversation
+                        || shortcut.isImmutable()
                         || (conversationId != null && !conversationId.equals(shortcut.getId()))) {
                     continue;
                 }
