@@ -68,9 +68,11 @@ objc2 = "0.6.4"
 objc2-app-kit                  = { version = "0.3.2", default-features = false, features = ["std"] }
 objc2-authentication-services  = { version = "0.3.2", default-features = false, features = ["std"] }
 objc2-background-tasks         = { version = "0.3.2", default-features = false, features = ["std"] }
+objc2-core-foundation          = { version = "0.3.2", default-features = false, features = ["std"] }
 objc2-core-location            = { version = "0.3.2", default-features = false, features = ["std"] }
 objc2-foundation               = { version = "0.3.2", default-features = false, features = ["std"] }
 objc2-intents                  = { version = "0.3.2", default-features = false, features = ["std"] }
+objc2-io-kit                   = { version = "0.3.2", default-features = false, features = ["std"] }
 objc2-local-authentication     = { version = "0.3.2", default-features = false, features = ["std"] }
 objc2-photos                   = { version = "0.3.2", default-features = false, features = ["std"] }
 objc2-photos-ui                = { version = "0.3.2", default-features = false, features = ["std"] }
