@@ -662,7 +662,9 @@ The extension's packaging:
 - In its Info.plist, `CFBundlePackageType` `XPC!` and an `NSExtension`
   dictionary with `NSExtensionPointIdentifier`
   `com.apple.usernotifications.service` and `NSExtensionPrincipalClass`
-  `RobiusNotificationService`. `run_service_extension` checks both.
+  `RobiusNotificationService`. On macOS, also `Subsystems`, an array with
+  `NSExtensionService_Subsystem`, or macOS ends the extension after 2 seconds
+  and shows the original. `run_service_extension` checks these three.
 - The app group in the entitlements of both the app and the extension. On
   macOS, the extension also needs the App Sandbox, with
   `com.apple.security.network.client` to fetch anything.

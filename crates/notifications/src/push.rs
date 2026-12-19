@@ -16,8 +16,8 @@ use crate::{show, sys, Notification, Result};
 /// extension's Info.plist must name, and hands the process to the OS, so it only returns if it
 /// can't start: `Error::NoAppBundle` outside an `.appex` bundle, `Error::HandlerAlreadySet` on a
 /// second call, or `Error::Platform` off the main thread or for an Info.plist that doesn't name
-/// the class and the `com.apple.usernotifications.service` extension point. Elsewhere it returns
-/// `Error::Unsupported` at once.
+/// the class, the `com.apple.usernotifications.service` extension point, and on macOS the
+/// `NSExtensionService_Subsystem` subsystem. Elsewhere it returns `Error::Unsupported` at once.
 pub fn run_service_extension<F>(handler: F) -> Result<()>
 where
     F: Fn(PushedNotification) + Send + Sync + 'static,

@@ -19,6 +19,8 @@ use objc2::{
     runtime::AnyObject,
     ClassType, DefinedClass, MainThreadMarker, Message,
 };
+#[cfg(target_os = "macos")]
+use objc2_foundation::NSArray;
 use objc2_foundation::{
     ns_string, NSBundle, NSDictionary, NSJSONSerialization, NSJSONWritingOptions, NSMutableCopying,
     NSNumber, NSObjectProtocol, NSString,
@@ -42,6 +44,10 @@ use crate::{
 const PRINCIPAL_CLASS: &str = "RobiusNotificationService";
 /// The extension point the extension's Info.plist must name.
 const EXTENSION_POINT: &str = "com.apple.usernotifications.service";
+/// The subsystem that hands pushes to the principal class, which the extension's Info.plist must
+/// name on macOS. On iOS, UIKit's does that without being named.
+#[cfg(target_os = "macos")]
+const SUBSYSTEM: &str = "NSExtensionService_Subsystem";
 /// How long the app still has to answer once the OS says it's giving up, before the original
 /// shows. The OS shows the original itself soon after, but without a badge the app set.
 const EXPIRY_GRACE: Duration = Duration::from_secs(1);
@@ -95,13 +101,34 @@ fn check_extension_bundle() -> Result<()> {
     };
     let point = get(ns_string!("NSExtensionPointIdentifier"));
     let class = get(ns_string!("NSExtensionPrincipalClass"));
-    if point.as_deref() == Some(EXTENSION_POINT) && class.as_deref() == Some(PRINCIPAL_CLASS) {
-        return Ok(());
+    if point.as_deref() != Some(EXTENSION_POINT) || class.as_deref() != Some(PRINCIPAL_CLASS) {
+        return Err(Error::Platform(format!(
+            "the extension's Info.plist must give NSExtension an NSExtensionPointIdentifier of \
+             {EXTENSION_POINT} and an NSExtensionPrincipalClass of {PRINCIPAL_CLASS}"
+        )));
     }
-    Err(Error::Platform(format!(
-        "the extension's Info.plist must give NSExtension an NSExtensionPointIdentifier of \
-         {EXTENSION_POINT} and an NSExtensionPrincipalClass of {PRINCIPAL_CLASS}"
-    )))
+    #[cfg(target_os = "macos")]
+    {
+        let subsystems = extension
+            .as_ref()
+            .and_then(|extension| extension.objectForKey(ns_string!("Subsystems")))
+            .and_then(|subsystems| subsystems.downcast::<NSArray>().ok());
+        let has_subsystem = subsystems.is_some_and(|subsystems| {
+            subsystems.iter().any(|subsystem| {
+                subsystem
+                    .downcast_ref::<NSString>()
+                    .is_some_and(|subsystem| subsystem.to_string() == SUBSYSTEM)
+            })
+        });
+        // Without it, macOS ends the extension after 2 seconds and shows the original.
+        if !has_subsystem {
+            return Err(Error::Platform(format!(
+                "on macOS, the extension's Info.plist must also give NSExtension a Subsystems \
+                 array with {SUBSYSTEM}"
+            )));
+        }
+    }
+    Ok(())
 }
 
 pub(super) struct ServiceIvars {
