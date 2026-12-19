@@ -64,8 +64,8 @@ impl PushedNotification {
         self.inner.show_original();
     }
 
-    /// Shows nothing if the extension may filter notifications (the
-    /// `com.apple.developer.usernotifications.filtering` entitlement), else the original.
+    /// Shows nothing, except on iOS without the entitlement that lets the extension filter
+    /// notifications (`com.apple.developer.usernotifications.filtering`), where the original shows.
     pub fn hide(self) {
         self.inner.hide();
     }

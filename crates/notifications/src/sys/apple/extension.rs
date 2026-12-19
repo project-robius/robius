@@ -51,7 +51,7 @@ const SUBSYSTEM: &str = "NSExtensionService_Subsystem";
 /// How long the app still has to answer once the OS says it's giving up, before the original
 /// shows. The OS shows the original itself soon after, but without a badge the app set.
 const EXPIRY_GRACE: Duration = Duration::from_secs(1);
-/// The entitlement that lets an extension show nothing for a push.
+/// The entitlement that lets an extension show nothing for a push on iOS.
 const FILTERING_ENTITLEMENT: &str = "com.apple.developer.usernotifications.filtering";
 
 type Handler = Box<dyn Fn(PushedNotification) + Send + Sync>;
@@ -310,7 +310,7 @@ enum Reply {
     Content(Retained<UNNotificationContent>),
     /// What was pushed.
     Original,
-    /// Nothing, where the extension may filter notifications, else the original.
+    /// Nothing, where the extension may do that (see `may_filter`), else the original.
     Hidden,
 }
 
@@ -471,11 +471,14 @@ fn get_payload(request: &UNNotificationRequest) -> Vec<u8> {
     }
 }
 
-/// Whether this extension may show nothing for a push.
+/// Whether this extension may show nothing for a push. Any extension may on macOS, which doesn't
+/// show empty content, while iOS shows the original instead without the entitlement.
 fn may_filter() -> bool {
     static MAY_FILTER: OnceLock<bool> = OnceLock::new();
-    *MAY_FILTER
-        .get_or_init(|| autoreleasepool(|_| super::entitlements::is_set(FILTERING_ENTITLEMENT)))
+    *MAY_FILTER.get_or_init(|| {
+        cfg!(target_os = "macos")
+            || autoreleasepool(|_| super::entitlements::is_set(FILTERING_ENTITLEMENT))
+    })
 }
 
 /// On the OS thread: what the push shows for `options`, which takes the place of what UN shows
