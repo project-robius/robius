@@ -1,5 +1,6 @@
 //! The backend for platforms without notifications, and the reference for what every backend has.
-//! "Caller" items never wait on the OS (but Windows' election); "OS thread" ones may, in call order.
+//! "Caller" items never wait on the OS (but the single-instance election); "OS thread" ones may,
+//! in call order.
 
 use std::time::SystemTime;
 
@@ -48,6 +49,14 @@ pub(crate) fn init_interaction_listener() -> Result<()> {
 
 /// `on_app_exit`'s platform step; returns within 1 s.
 pub(crate) fn run_exit_steps() {}
+
+/// Whether notifications this process showed still need it to run: only it gets their
+/// interactions, and they can go once it exits (Linux). Right after that starts, the backend calls
+/// `lifetime::note_needed`, and once it stops, it queues an idle check with
+/// `lifetime::queue_idle_check`.
+pub(crate) fn has_notifications_needing_process() -> bool {
+    false
+}
 
 // OS thread:
 
@@ -127,11 +136,14 @@ pub(crate) fn unregister_app(_identity: &AppIdentity) -> Result<()> {
 /// `lifetime::hands_clicks_on` says so.
 pub(crate) fn pause_activations(_reason: Pause) {}
 
-/// Does nothing when not paused.
+/// Takes activations again after `pause_activations`, and after `close_activations_if` closed
+/// them, which a UI handler set after the idle handler ran takes back. Does nothing when not
+/// paused.
 pub(crate) fn resume_activations() {}
 
-/// On the callback thread, as an idle process decides to exit: refuses activations for good if
-/// `is_idle` still holds, judged so that none can arrive in between. Returns whether it did.
+/// On the callback thread, as an idle process decides to exit: refuses activations until
+/// `resume_activations` if `is_idle` still holds, judged so that none can arrive in between.
+/// Returns whether it did.
 pub(crate) fn close_activations_if(is_idle: impl FnOnce() -> bool) -> bool {
     is_idle()
 }

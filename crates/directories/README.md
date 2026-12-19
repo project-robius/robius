@@ -188,6 +188,31 @@ This argument is used verbatim and is not adapted to operating system standards.
 
 The use of `ProjectDirs::from_path` is strongly discouraged, as its results will not follow operating system standards on at least two of three platforms.
 
+### `app_group_dir`
+
+On Apple platforms, an app extension (such as a notification service extension) runs in its own process
+with its own directories, so the data it shares with its app must live in the container of an app group.
+`app_group_dir(group_id)` returns that directory:
+
+```rust
+let data_dir = robius_directories::app_group_dir("group.com.example.app")
+    .or_else(|| ProjectDirs::from("com", "Example", "App").map(|dirs| dirs.data_dir().to_path_buf()));
+```
+
+| Value on iOS                                         | Value on macOS                                | Value elsewhere |
+| ---------------------------------------------------- | --------------------------------------------- | --------------- |
+| `containerURLForSecurityApplicationGroupIdentifier:` | `$HOME`/Library/Group Containers/`<group_id>` | `None`          |
+
+- It returns `None` if the app isn't entitled to the group: the `com.apple.security.application-groups`
+  entitlement of the app and of each extension must list it.
+- On macOS, it also returns `None` if the app's signature doesn't authorize the group id, so the system
+  wouldn't let the app use the directory. Group ids that start with the app's team id are always authorized;
+  `group.` ids need a provisioning profile that grants them, embedded in the app as `Contents/embedded.provisionprofile`.
+  From macOS 15, the system asks the user before it lets an app use an unauthorized group's directory, again at
+  each launch, so for such a group it returns `None` without touching the directory.
+- Unlike the other functions, it gets the directory from the system, and creates it if it's missing.
+- Other platforms have no app groups, because all of an app's processes share its normal directories.
+
 ## Comparison
 
 There are other crates in the Rust ecosystem that try similar or related things.

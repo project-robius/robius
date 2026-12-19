@@ -18,8 +18,11 @@ let identity = AppIdentity::new("org.example.App", "Example");
 if robius_notifications::register_app(identity)? == Launch::Exit {
     std::process::exit(0);
 }
-// Ends a launch the OS made only for interactions, once nothing is left to do.
-robius_notifications::set_idle_handler(|| std::process::exit(0))?;
+// Ends a launch without a UI once nothing is left to do (see Background launches).
+robius_notifications::set_idle_handler(|| {
+    robius_notifications::on_app_exit();
+    std::process::exit(0);
+})?;
 robius_notifications::set_interaction_handler(|interaction: Interaction, completion| {
     match interaction.kind {
         // Work that needs no UI happens here, and `completion` drops once it's done.
@@ -209,6 +212,10 @@ Notification::new()
 - A message's metadata goes on top of the notification's, replacing its pairs
   with the same keys. A message's own notification carries its message's, and
   one that combines messages carries its newest message's, in either layout.
+  Pairs you add with `add_combined_metadata` go on top of that where one
+  notification combines the messages. So a tap can open the message it was on
+  where each has a notification, and the oldest one where they share one: add
+  `.add_combined_metadata("event", "$event-1")` above.
 - Interactions with a message's notification report the conversation
   notification's id (`room-42` above), with that message's metadata, and a tap
   on the conversation's header on Windows reports that id with no metadata.
@@ -409,11 +416,11 @@ replies) arrives as `Activated`, so the app opens the conversation instead.
   awaits, or a UI action handled after a task's message. The exception is a
   progress update still waiting its turn: a later one for the same
   notification replaces it, and showing or cancelling its id drops it.
-- No call waits on the OS, except `register_app` (on Windows, up to 30 s in a
-  single-instance launch and 60 s in one for a click, longer only while the
-  running instance is frozen), `unregister_app` (for uninstallers) and
-  `on_app_exit` (at most 2 seconds). Everything else checks its arguments and
-  returns.
+- No call waits on the OS, except `register_app` (up to 30 s in a
+  single-instance launch, and on Windows 60 s in one for a click, longer only
+  while the running instance is frozen), `unregister_app` (for uninstallers)
+  and `on_app_exit` (at most 2 seconds). Everything else checks its arguments
+  and returns.
 - Dropping a `UiHandlerGuard` anywhere but on the callback thread waits for a
   UI handler call in progress, so no interaction lands in a UI that's going
   away. Don't drop it on a thread the UI handler may be waiting for, e.g. the
@@ -429,8 +436,9 @@ When a tap should bring your window forward, do it in the same turn the
 interaction reaches your UI, before any other work:
 
 - **Linux**: pass `Interaction::activation_token` to your toolkit's window
-  activation (Makepad: `WindowRef::activate`). The desktop accepts a token
-  once, and only for a short while.
+  activation (Makepad: `WindowRef::activate`). A click brings one, and so does
+  a later launch's hand-off (see `set_single_instance`). The desktop accepts a
+  token once, and only for a short while.
 - **Windows**: raise your window from the interaction. The click gives your
   process the right to come forward, and a second launch hands that right on.
 - **Apple and Android** bring the app forward themselves for body taps and for
@@ -441,18 +449,41 @@ interaction reaches your UI, before any other work:
 
 Some interactions start the app without showing it: a Windows click on a toast
 of an app that isn't running (one that calls `register_app`), or a macOS button
-or reply, even a foreground one. The process should then do its work without a
+or reply, even a foreground one. The app can also start itself that way, e.g.
+for a push (see `robius-push`). The process should then do its work without a
 window and end once nothing is left to do:
 
 - `get_launch()` (and `register_app`'s result) says `Launch::Notification` for
-  such a process. On macOS it can turn from `Normal` to `Notification` once
-  launch finishes, going by the notification response macOS hands the launch;
-  a launch that comes without one starts normally, with its window.
+  a process started for an interaction. On macOS it can turn from `Normal` to
+  `Notification` once launch finishes, going by the notification response
+  macOS hands the launch; a launch that comes without one starts normally,
+  with its window. Until launch finishes (or 60 s pass), a macOS process
+  doesn't end through the idle handler.
 - `set_idle_handler` runs its callback when such a process has nothing left to
-  do: no live `Completion`, nothing in a handler or waiting for the UI, no
-  pending work, and at least one interaction came (or 60 s passed). End the
-  process there; the crate has already done what `on_app_exit` does. It never
+  do: no live `Completion` or `ProcessHold`, nothing in a handler or waiting
+  for the UI, no pending work, and at least one interaction came (or 60 s
+  passed). End the process there. For a launch the OS started for
+  interactions, the crate has already done what `on_app_exit` does. It never
   runs once a UI handler was set.
+- `set_quits_when_idle(true)` ends a launch the app started itself the same
+  way once that work is done, without waiting for an interaction, but leaves
+  `on_app_exit` to the app's exit: a launch whose UI hasn't set its UI handler
+  yet looks like one without a UI, and a UI handler set later takes the end
+  back. So the idle handler should only end a launch without a UI, as
+  Makepad's `Cx::quit_background_launch` does. `set_quits_when_idle(false)`
+  keeps the process running until `true` again, a `Launch::Notification` one
+  too. On Android and iOS, where the OS ends the app's processes, it does
+  nothing.
+- `hold_process()` keeps the process running until the `ProcessHold` it
+  returns drops, whatever `set_quits_when_idle` says. Take one on the thread
+  that gets new work, before handing the work on (e.g. in `robius-push`'s
+  handler, for each push), and move it along with the work until that's done.
+  Then the process can't end while the work is on its way, even if the app
+  says `true` for earlier work meanwhile. It returns `None` once the process
+  is ending (its idle handler runs or ran, `on_app_exit` was called, or
+  `register_app` returned `Launch::Exit`), so the work came too late. It's
+  cheap and safe on any thread. On Android and iOS it keeps nothing running,
+  since there the OS's time for the work does (a `Completion`, a push's hold).
 - `set_has_pending_work(true)` tells the OS the app has notification work it
   couldn't finish (e.g. a reply without a network). Android runs a job for it
   that survives reboots (with Makepad, see Android integration), iOS a
@@ -462,15 +493,26 @@ window and end once nothing is left to do:
   the first handler and keep its `Completion` until the work is done, since
   deferring it lets the OS's time go at once.
 
+On Linux, only the process that showed a notification gets its interactions,
+and GNOME removes an app's notifications once that process leaves the bus. So
+there the idle handler also waits until each notification the process showed
+is closed (dismissed, expired on a daemon other than GNOME, which keeps them in
+its list, or acted on, which closes one that isn't persistent), and until each
+one it scheduled has shown, counting each from its `show` call. Elsewhere the
+OS keeps an app's notifications after the app exits, and starts the app again
+for their interactions, though on Windows only for an app that calls
+`register_app` (see Windows integration).
+
 On macOS, a button or reply that goes to the delegate the crate replaced (see
 iOS and macOS integration) also launches the app without a window. The crate
 waits for that delegate to finish before it runs the idle handler, but the app
 isn't told.
 
 A UI toolkit must not open a window in such a launch until the app asks for
-one (Makepad does this on Windows and macOS). So ask for one before deferring
-an interaction to the UI handler there: a deferred interaction keeps the
-process alive until a UI handler takes it.
+one (Makepad does this on Windows and macOS, and on Linux for
+`--background-launch`). So ask for one before deferring an interaction to the
+UI handler there: a deferred interaction keeps the process alive until a UI
+handler takes it.
 
 Call `on_app_exit()` last as the app exits. It hands new clicks to the next
 launch on Windows with `register_app` and removes this run's notifications on
@@ -512,12 +554,17 @@ if robius_notifications::register_app(identity)? == Launch::Exit {
   background, as a 96 x 96 PNG (24 dp at the densest screens). Only its alpha
   channel is drawn.
 - `set_single_instance(true)` makes a later launch hand off to the running one
-  (Windows), which gets `Activated` with an empty id; the later launch gets
-  `Launch::Exit`. If the running one neither gets ready for the hand-off nor
-  exits within 30 s, the later launch starts normally beside it and takes over
-  clicks once it exits. The hand-off itself is quick, unless the running
-  process is frozen (in a debugger, or while a crash dump is written), which
-  `register_app` then waits out.
+  (Windows and Linux; the other platforms keep one instance anyway), which gets
+  `Activated` with an empty id; the later launch gets `Launch::Exit`. The
+  running one takes hand-offs while it has a UI handler or never had one (a
+  background launch), until it ends through the idle handler or calls
+  `on_app_exit`, and makes them wait a moment while it checks whether it's
+  idle. If it neither takes the hand-off nor exits within 30 s, the later
+  launch starts normally beside it and takes its place once it exits (on
+  Windows, it takes over clicks then too). The hand-off itself is quick,
+  unless the running process is frozen (in a debugger, or while a crash dump
+  is written), which `register_app` then waits out, logging after 5 s on Linux
+  that it waits.
 - On Windows the crate also takes the app's icon from the executable. An MSIX
   package's manifest names the app and its icon instead; pass its
   `ToastActivatorCLSID` to `set_activator_clsid` (see App packaging
@@ -547,6 +594,81 @@ With NSIS, that's `ExecWait '"$INSTDIR\app.exe" --unregister-notifications'`.
 | Windows | a packaged app's badge; for an unpackaged one, a count on the taskbar button ("1" to "9", then "9+") |
 | Linux | the launcher entry's count, on docks that show one (KDE Plasma, Ubuntu Dock, Dash to Dock) |
 | Android | nothing: launchers count notifications themselves |
+
+## Pushed notifications
+
+On iOS and macOS, the app's notification service extension can show a pushed
+notification the way the app would, even while the app isn't running. The OS
+hands it each push whose payload has `"mutable-content": 1` and an alert. The
+extension is a small binary of its own, whose `main` calls
+`run_service_extension`:
+
+```rust,no_run
+use robius_notifications::{Notification, PushedNotification};
+
+fn main() {
+    let result = robius_notifications::run_service_extension(|pushed: PushedNotification| {
+        // Fetch what the push is about, e.g. by an id in `pushed.payload()`.
+        let notification = Notification::new()
+            .set_id("conversation-1")
+            .set_title("Alice")
+            .set_body("Are you coming?");
+        if let Err(e) = pushed.show(&notification) {
+            eprintln!("{e}");
+        }
+    });
+    // It only returns when this process can't be an extension, and at once off Apple platforms.
+    eprintln!("{result:?}");
+}
+```
+
+- Each push gets its own thread for the handler. Answer it with `show`,
+  `show_original` or `hide`; dropping it shows what was pushed. The OS gives
+  the extension about 30 seconds and little memory (about 24 MB on iOS).
+  `on_expiring` runs when the time is nearly up, and the original shows a
+  second later unless the push is answered by then.
+- `show` shows a notification as `Notification::show` would: it takes the
+  place of the one showing with its id, and with `MessageLayout::Native` the
+  push becomes the newest message's notification. The app knows it by that id
+  afterwards: `get_active_notification_ids`, `cancel`, `show`,
+  `update_after_reply` and interactions treat it like the app's own.
+- `hide` shows nothing only if the extension has the
+  `com.apple.developer.usernotifications.filtering` entitlement, which Apple
+  grants on request. Without it, the original shows.
+- `set_badge` sets the app's badge with the answer, unless the shown
+  notification has a badge count of its own.
+- The extension needs no `register_app` or handlers, since interactions go to
+  the app. Other calls work there too, like `show` for another notification,
+  and reach the OS before the push's answer.
+- The extension can't tell a message whose notification the user dismissed
+  from a new one, so with `MessageLayout::Native` it shows such a message
+  again, quietly, as the app does after a restart. Leave out messages the user
+  has seen.
+- The app and the extension share files only through an app group's
+  directory (`robius_directories::app_group_dir`).
+- An app that shows notifications itself while it's active (say, from a live
+  connection) calls `set_present_pushed_while_active(false)` to avoid
+  duplicates. While the app is active, a push that shows as it came then isn't
+  presented at all, and one the extension showed only goes to the notification
+  list, since it may have taken the place of one the app showed. Before iOS 14
+  and macOS 11, where only a banner puts it in the list, it shows a banner
+  without sound.
+
+The extension's packaging:
+
+- An `.appex` bundle in the app's `PlugIns` folder (`Contents/PlugIns` on
+  macOS), with its own bundle id under the app's (e.g. `org.example.App.nse`),
+  App ID and provisioning profile.
+- In its Info.plist, `CFBundlePackageType` `XPC!` and an `NSExtension`
+  dictionary with `NSExtensionPointIdentifier`
+  `com.apple.usernotifications.service` and `NSExtensionPrincipalClass`
+  `RobiusNotificationService`. `run_service_extension` checks both.
+- The app group in the entitlements of both the app and the extension. On
+  macOS, the extension also needs the App Sandbox, with
+  `com.apple.security.network.client` to fetch anything.
+- With the `apple-communication` feature, the extension shows communication
+  notifications too. Their entitlement and `NSUserActivityTypes` go on the app
+  (see App packaging requirements).
 
 ## Notification preferences
 
@@ -614,6 +736,8 @@ is listed here:
 | `com.apple.developer.usernotifications.critical-alerts` (granted by Apple) | `set_bypass_do_not_disturb` on Apple | Apple entitlements |
 | `com.apple.developer.usernotifications.communication`, plus `INSendMessageIntent` in `NSUserActivityTypes` | the `apple-communication` feature (plain rendering without them) | Apple entitlements and Info.plist |
 | Running from a bundled `.app` | the whole crate on macOS (`Error::NoAppBundle` otherwise) | macOS packaging |
+| A notification service extension: an `.appex` whose Info.plist names the `com.apple.usernotifications.service` extension point and the `RobiusNotificationService` class | `run_service_extension` (see Pushed notifications) | Apple packaging |
+| `com.apple.developer.usernotifications.filtering` (granted by Apple) on the extension | `PushedNotification::hide` showing nothing (the original shows without it) | Apple entitlements |
 | An installed `.desktop` file | the app's name, icon and badge on Linux | Linux packaging |
 | The package manifest's `ToastActivatorCLSID`, passed to `set_activator_clsid` | `register_app` in an MSIX-packaged Windows app (`Error::InvalidAppIdentity` otherwise) | the app's `AppIdentity` |
 | Running the app with `--unregister-notifications` before uninstalling it | removing the app's registration, icon, picture copies and notifications on Windows | the app's uninstaller |
@@ -725,14 +849,16 @@ enabled, so Android 13 and newer never show the prompt.
 
 ## iOS and macOS integration
 
-- The app must run from a bundled `.app`; a bare binary (`cargo run` on macOS)
-  gets `Error::NoAppBundle` from every call that would reach the OS, while
-  setting the handlers still succeeds.
+- The app must run from a bundled `.app`, and its notification service
+  extension from its `.appex`; a bare binary (`cargo run` on macOS) gets
+  `Error::NoAppBundle` from every call that would reach the OS, while setting
+  the handlers still succeeds.
 - At its first show, permission request or handler setup, the crate becomes
   `UNUserNotificationCenter`'s delegate. A delegate it replaces, which it logs
   with the `log` feature, still gets the taps, buttons, replies, foreground
-  presentations and settings links of notifications the crate didn't post,
-  such as push notifications and other SDKs', where it implements them. The
+  presentations and settings links of notifications the crate didn't post or
+  show through `PushedNotification::show`, such as other push notifications
+  and other SDKs', where it implements them. The
   crate gets the rest, including the Settings app's settings link, until the
   app or an SDK sets another delegate, which takes them all from the crate for
   the rest of the run. On macOS, a button or reply that goes to the replaced
@@ -755,7 +881,7 @@ enabled, so Android 13 and newer never show the prompt.
   by its first bytes, and the crate attaches a copy, so your file stays put.
 - While the app is in the foreground, notifications still show, except that
   quiet ones (`Urgency::Low` or a quiet update) only go to the notification
-  list.
+  list, and pushes follow `set_present_pushed_while_active`.
 - Before iOS 15 and macOS 12, quiet ones still show a banner while the app is
   in the background, and `Urgency::Low` still plays its sound. Before iOS 14
   and macOS 11 they also show a banner in the foreground, without a sound.
@@ -807,7 +933,9 @@ enabled, so Android 13 and newer never show the prompt.
   closes can end up not showing, though `show_then` reported `Ok`.
 - `on_app_exit` closes this run's notifications, since their clicks can't reach
   a later run. After a crash, KDE, dunst and mako keep them; GNOME removes them
-  once the app's connection is gone.
+  once the app's connection is gone. That's why a launch that
+  `set_quits_when_idle` ends stays while they're open (see Background
+  launches).
 - After the notification daemon restarts, what the old one showed counts as
   gone: it leaves `get_active_notification_ids` without a `Dismissed`
   interaction, `update_progress` returns `Error::InvalidNotification` for it,
@@ -822,6 +950,15 @@ enabled, so Android 13 and newer never show the prompt.
   notification's image, else the conversation's or the sender's avatar.
 - Without `register_app`, the app's name is the executable's, and there's no
   desktop entry, so no app icon and no badge.
+- A single instance's hand-off goes through a socket in the user's runtime
+  folder (`$XDG_RUNTIME_DIR/robius-notifications`, in a Flatpak under
+  `$XDG_RUNTIME_DIR/app/$FLATPAK_ID`), so it needs no permission in a Flatpak
+  or a Snap, and leaves the app id's D-Bus name to the app (robius-push takes
+  it). The interaction carries the later launch's activation token
+  (`XDG_ACTIVATION_TOKEN`, else `DESKTOP_STARTUP_ID`). Without a runtime
+  folder, every launch starts normally, and so it does where the
+  `robius-notifications` folder there isn't the user's own, or others can
+  change it.
 
 ## What maps where
 
@@ -849,3 +986,4 @@ enabled, so Android 13 and newer never show the prompt.
 | channels and channel groups | ✓ | – | – | – |
 | lock-screen visibility | ✓ | – | – | – |
 | `set_suggested_actions` | Android 10+ | – | – | – |
+| `run_service_extension`, `set_present_pushed_while_active` | – | ✓ | – | – |

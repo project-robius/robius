@@ -85,7 +85,8 @@ pub enum Delivery {
 /// Keeps the UI handler installed. Dropping it removes the handler. On Windows, in an app
 /// that called `register_app`, it also hands new clicks to the next launch until a UI handler
 /// is set again, passing on any that still reaches this process. Without `register_app`, an
-/// unpackaged app gets no new clicks until then.
+/// unpackaged app gets no new clicks until then. On Windows and Linux, later single-instance
+/// launches don't hand off to this process until then either.
 ///
 /// Dropping it anywhere but on the crate's callback thread also waits for a UI handler call in
 /// progress, so don't drop it on a thread that the UI handler may be waiting for.
@@ -167,6 +168,10 @@ where
         }
     }
     UI_HANDLER_WAS_SET.store(true, SeqCst);
+    lifetime::note_needed();
+    // Only now, so an idle check that went idle without seeing this handler is taken back. Also
+    // without notifications, where `hold_process` works too.
+    lifetime::resume_after_idle();
     if is_listening {
         callback::run(pump);
     }
@@ -180,11 +185,17 @@ pub(crate) fn deliver(interaction: Interaction, completion: Completion) {
     callback::run(pump);
 }
 
-/// Like `deliver`, unless new interactions go to the next launch (Windows), which leaves this one
-/// to the caller. It's judged under the routing lock, which a dropping guard and `on_app_exit`
-/// hold as they start handing them on, so none lands here once the UI handler is gone or the app
-/// exits. Returns whether it queued it.
-#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+/// Like `deliver`, unless new interactions go to the next launch (Windows clicks, and hand-offs on
+/// Windows and Linux), which leaves this one to the caller. It's judged under the routing lock,
+/// which a dropping guard and `on_app_exit` hold as they start handing them on, so none lands here
+/// once the UI handler is gone or the app exits. Returns whether it queued it.
+#[cfg_attr(
+    not(any(
+        target_os = "windows",
+        all(target_os = "linux", not(target_env = "ohos"))
+    )),
+    allow(dead_code)
+)]
 pub(crate) fn deliver_unless_handed_on(
     interaction: Interaction,
     completion: impl FnOnce() -> Completion,

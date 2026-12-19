@@ -49,10 +49,15 @@ impl AppIdentity {
         self
     }
 
-    /// A later launch hands off to the running instance, which gets `Activated` with an empty id.
-    /// If that one neither gets ready for the hand-off nor exits within 30 s, the later launch
-    /// starts normally beside it. The hand-off itself is quick, unless the running process is
-    /// frozen (in a debugger, or while a crash dump is written), which `register_app` waits out.
+    /// A later launch hands off to the running instance, which gets `Activated` with an empty id
+    /// (on Linux, with the later launch's activation token), and the later launch gets
+    /// `Launch::Exit`. That's on Windows and Linux; the other platforms keep one instance anyway.
+    /// The running instance takes hand-offs while it has a UI handler or never had one, until it
+    /// ends through the idle handler or calls `on_app_exit`, and makes them wait a moment while
+    /// it checks whether it's idle. If it neither takes the hand-off nor exits within 30 s, the
+    /// later launch starts normally beside it, and takes its place once it exits. The hand-off
+    /// itself is quick, unless the running process is frozen (in a debugger, or while a crash
+    /// dump is written), which `register_app` waits out.
     #[must_use]
     pub fn set_single_instance(mut self, single_instance: bool) -> Self {
         self.single_instance = single_instance;

@@ -12,7 +12,9 @@ use std::{
 
 use crate::{
     callback::{self, Callback},
-    dispatch, lock,
+    dispatch,
+    lifetime::ProcessHold,
+    lock,
     notification::{
         is_valid_id, is_valid_notification_id, sanitize_text, MessageLayout, NotificationOptions,
         MAX_CONVERSATION_MESSAGES,
@@ -217,10 +219,13 @@ pub fn update_after_reply(id: &str, update: ReplyUpdate) -> Result<()> {
     if let Some(notice) = &update.notice {
         cache.seal(&notice.id);
     }
+    // As for a show, since the notice is one.
+    let hold = update.notice.is_some().then(ProcessHold::new);
     dispatch::queue(move || {
         if let Err(error) = sys::update_after_reply(&id, update) {
             log_error!("couldn't update notification {id} after a reply: {error}");
         }
+        drop(hold);
     })
 }
 
@@ -230,6 +235,25 @@ pub(crate) fn prepare_notice(mut options: NotificationOptions) -> Result<Notific
     options.scheduled_time = None;
     options.message_layout = MessageLayout::Combined;
     prepare(options)
+}
+
+/// Validates and cleans up what a push shows instead, which shows right away. Its pictures that
+/// can't be used are left out, since showing the push without them beats showing what came.
+#[cfg_attr(not(target_vendor = "apple"), allow(dead_code))]
+pub(crate) fn prepare_pushed(mut options: NotificationOptions) -> Result<NotificationOptions> {
+    options.scheduled_time = None;
+    let mut options = prepare(options)?;
+    if let Some(image) = &options.image {
+        if let Err(error) = crate::check_image_file(image) {
+            log_warn!(
+                "couldn't use the image of notification {}, so leaving it out: {error}",
+                options.id
+            );
+            options.image = None;
+        }
+    }
+    options.leave_out_unusable_message_images();
+    Ok(options)
 }
 
 /// A backend saw progress notification `id` close, or the scheduler couldn't show it when due:
@@ -286,6 +310,9 @@ fn show(
     let mut cache = lock(get_progress_cache());
     let (replaced, changes) = cache.record_show(&mut options);
     let generation = options.progress_generation;
+    // Keeps the process from here until the OS thread has noted the notification as open or
+    // waiting (Linux), so an idle check in between can't end the process before it shows.
+    let hold = ProcessHold::new();
     dispatch::submit(move || {
         // A failed show didn't happen, so the id's earlier entry comes back if nothing in the
         // cache changed since, and otherwise its own entry goes, as after a close.
@@ -301,6 +328,7 @@ fn show(
             sys::show_may_have_happened,
             undo_show,
         );
+        drop(hold);
         match on_shown {
             Some(on_shown) => on_shown.send(result),
             None => {
@@ -377,10 +405,9 @@ fn prepare(mut options: NotificationOptions) -> Result<NotificationOptions> {
     } else {
         // Combined for good, so a backend that later shows it without its schedule can't split it.
         options.message_layout = MessageLayout::Combined;
-        if let Some(message) = options.newest_message() {
-            options.metadata = options.get_message_metadata(message);
-        }
+        options.metadata = options.get_combined_metadata();
     }
+    options.combined_metadata = Vec::new();
     Ok(options)
 }
 

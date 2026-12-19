@@ -3,12 +3,15 @@ mod categories;
 mod communication;
 mod completion;
 mod delegate;
+mod entitlements;
+mod extension;
 #[cfg(target_os = "macos")]
 mod launch;
 #[cfg(target_os = "ios")]
 mod pending_work;
 
 use std::{
+    collections::HashMap,
     iter,
     path::{Path, PathBuf},
     ptr::NonNull,
@@ -30,8 +33,8 @@ use objc2::{
     sel, ClassType,
 };
 use objc2_foundation::{
-    ns_string, NSArray, NSBundle, NSDictionary, NSError, NSInteger, NSNumber, NSObject,
-    NSObjectProtocol, NSString, NSURL,
+    ns_string, NSArray, NSBundle, NSDictionary, NSError, NSInteger, NSMutableCopying, NSNumber,
+    NSObject, NSObjectProtocol, NSString, NSURL,
 };
 use objc2_user_notifications::{
     UNAuthorizationOptions, UNAuthorizationStatus, UNErrorCode, UNErrorDomain,
@@ -42,6 +45,9 @@ use objc2_user_notifications::{
 };
 
 pub(crate) use completion::CompletionInner;
+pub(crate) use extension::{run_service_extension, PushedInner};
+#[cfg(target_os = "macos")]
+pub(crate) use launch::is_launch_pending;
 
 use super::Scheduling;
 use crate::{
@@ -67,6 +73,9 @@ const METADATA_KEY: &str = "robius.metadata";
 const PASSIVE_KEY: &str = "robius.passive";
 /// The userInfo key a message's own notification keeps its fingerprint under.
 const FINGERPRINT_KEY: &str = "robius.fingerprint";
+/// The userInfo key that keeps the id the app knows a notification by, where its request id isn't
+/// that: an extension shows a push under the id the OS gave the push.
+const ID_KEY: &str = "robius.id";
 /// The largest image UN attaches, which its documentation gives as 10 MB: 10 × 1024 × 1024 bytes.
 const MAX_IMAGE_ATTACHMENT_LEN: u64 = 10 * 1024 * 1024;
 
@@ -91,6 +100,10 @@ pub(crate) fn splits_messages() -> bool {
 }
 
 pub(crate) fn register_app(_identity: &AppIdentity) -> Result<Launch> {
+    // An extension isn't launched for interactions and can't schedule background tasks.
+    if is_app_extension() {
+        return Ok(Launch::Normal);
+    }
     autoreleasepool(|_| {
         #[cfg(target_os = "macos")]
         launch::observe_launch();
@@ -102,6 +115,17 @@ pub(crate) fn register_app(_identity: &AppIdentity) -> Result<Launch> {
 }
 
 pub(crate) fn run_exit_steps() {}
+
+/// UN keeps the app's notifications after it exits, and launches it for their interactions.
+pub(crate) fn has_notifications_needing_process() -> bool {
+    false
+}
+
+/// Only macOS says late why it started the app, once launch finishes.
+#[cfg(not(target_os = "macos"))]
+pub(crate) fn is_launch_pending() -> bool {
+    false
+}
 
 pub(crate) fn init_os_thread() {}
 
@@ -122,44 +146,49 @@ fn show_with(options: &NotificationOptions, is_image_required: bool) -> Result<(
         let center = get_notification_center()?;
         // Without our delegate installed, a foregrounded app shows nothing.
         ensure_delegate(center);
-        let listed = if needs_listing(options) {
+        let listing = if needs_listing(options) {
             list_notifications_of(center, &options.id)?
         } else {
-            Vec::new()
+            Listing::default()
         };
         if options.splits_messages() {
             let mut removed_any = false;
-            let result = split::plan_show(options, &listed).run(|step| match step {
+            let result = split::plan_show(options, &listing.listed).run(|step| match step {
                 Step::Remove(id) => {
-                    remove_requests(center, [id]);
+                    remove_notification(center, id, &listing);
                     removed_any = true;
                     Ok(())
                 }
-                Step::Post(post) => build_request(
-                    center,
-                    &post.options,
-                    post.is_quiet,
-                    Some(post.fingerprint),
-                    is_image_required,
-                )
-                .and_then(|request| add_request(center, request)),
+                Step::Post(post) => {
+                    let request = build_request(
+                        center,
+                        &post.options,
+                        post.is_quiet,
+                        Some(post.fingerprint),
+                        is_image_required,
+                    )?;
+                    add_request(center, request)?;
+                    removed_any |= remove_extension_shown(center, &post.options.id, &listing);
+                    Ok(())
+                }
             });
             if removed_any {
                 wait_until_sent(center);
             }
             return result;
         }
-        if options.replace_only && listed.is_empty() {
+        if options.replace_only && listing.listed.is_empty() {
             return Ok(());
         }
-        let is_showing = listed.iter().any(|listed| listed.is_delivered);
+        let is_showing = listing.listed.iter().any(|listed| listed.is_delivered);
         let is_quiet = is_showing && options.alerts_once();
         let request = build_request(center, options, is_quiet, None, is_image_required)?;
         // Its message notifications go after UN has taken it, so a failed show leaves them.
         // UN may still add one it never answers, but a duplicate beats losing them.
         add_request(center, request)?;
         // The add's wait doesn't cover the removals, which UN must have before a hold ends.
-        if remove_message_notifications(center, &options.id, &listed) {
+        let removed_messages = remove_message_notifications(center, &options.id, &listing);
+        if remove_extension_shown(center, &options.id, &listing) || removed_messages {
             wait_until_sent(center);
         }
         split::remove_tracked(&options.id);
@@ -167,11 +196,10 @@ fn show_with(options: &NotificationOptions, is_image_required: bool) -> Result<(
     })
 }
 
-/// Whether a show needs what UN has for its id. A generated id has nothing to replace.
+/// Whether a show needs what UN has for its id. A generated id has nothing to replace, but any
+/// other may have an extension's notification to take the place of.
 fn needs_listing(options: &NotificationOptions) -> bool {
-    // Where messages split, even a combined show takes the place of its message notifications.
     !options.has_generated_id
-        && (splits_messages() || options.replace_only || options.alerts_once())
 }
 
 /// The request for `options`, with a message notification's `fingerprint` in it. It attaches the
@@ -185,37 +213,7 @@ fn build_request(
     is_image_required: bool,
 ) -> Result<BuiltRequest> {
     let content = build_content(center, options, is_quiet, fingerprint);
-    // A message's own notification shows its message's picture, and a combined one its newest
-    // message's. One the OS won't attach counts as left out too.
-    let message_image_copy = options
-        .newest_message()
-        .and_then(|message| message.image.as_deref())
-        .and_then(|image| {
-            check_message_image(image)
-                .and_then(|()| attach_image(&content, image))
-                .unwrap_or_else(|error| {
-                    log_warn!(
-                        "couldn't use the image of a message of notification {}, so leaving it \
-                         out: {error}",
-                        options.id
-                    );
-                    None
-                })
-        });
-    let image_copy = match (message_image_copy, &options.image) {
-        (Some(copy), _) => Some(copy),
-        (None, Some(image)) => match attach_image(&content, image) {
-            Err(error) if !is_image_required => {
-                log_warn!(
-                    "couldn't use the image of notification {}, so leaving it out: {error}",
-                    options.id
-                );
-                None
-            }
-            result => result?,
-        },
-        (None, None) => None,
-    };
+    let image_copy = attach_images(&content, options, is_image_required)?;
     // Conversation notifications get the full communication treatment
     // (sender avatar, Focus integration) when the feature is enabled.
     let content = enrich_content(content, options);
@@ -243,6 +241,47 @@ fn build_request(
         request,
         image_copy,
     })
+}
+
+/// Attaches the newest message's picture to `content`, else the notification's image, which
+/// fails if it can't be read or copied and `is_image_required`. Any other picture that can't be
+/// used is left out. Returns the attached copy, which UN takes away once it accepts the content.
+fn attach_images(
+    content: &UNMutableNotificationContent,
+    options: &NotificationOptions,
+    is_image_required: bool,
+) -> Result<Option<PathBuf>> {
+    // A message's own notification shows its message's picture, and a combined one its newest
+    // message's. One the OS won't attach counts as left out too.
+    let message_image_copy = options
+        .newest_message()
+        .and_then(|message| message.image.as_deref())
+        .and_then(|image| {
+            check_message_image(image)
+                .and_then(|()| attach_image(content, image))
+                .unwrap_or_else(|error| {
+                    log_warn!(
+                        "couldn't use the image of a message of notification {}, so leaving it \
+                         out: {error}",
+                        options.id
+                    );
+                    None
+                })
+        });
+    match (message_image_copy, &options.image) {
+        (Some(copy), _) => Ok(Some(copy)),
+        (None, Some(image)) => match attach_image(content, image) {
+            Err(error) if !is_image_required => {
+                log_warn!(
+                    "couldn't use the image of notification {}, so leaving it out: {error}",
+                    options.id
+                );
+                Ok(None)
+            }
+            result => result,
+        },
+        (None, None) => Ok(None),
+    }
 }
 
 /// A request ready for UN, and the image copy UN takes away once it accepts the request.
@@ -298,12 +337,13 @@ pub(crate) fn update_progress(_options: &NotificationOptions) -> Result<()> {
 pub(crate) fn cancel(id: &str) -> Result<()> {
     autoreleasepool(|_| {
         let center = get_notification_center()?;
-        // Its message notifications go with it, though it still goes if UN won't list them.
-        let listed = list_notifications_of(center, id);
-        let listed_ids = listed.iter().flatten().map(|listed| listed.id.as_str());
-        remove_requests(center, iter::once(id).chain(listed_ids));
+        // Its message notifications and what an extension showed for it go with it, though it
+        // still goes if UN won't list them.
+        let listing = list_notifications_of(center, id);
+        let os_ids = listing.iter().flat_map(|listing| &listing.os_ids);
+        remove_requests(center, iter::once(id).chain(os_ids.map(String::as_str)));
         wait_until_sent(center);
-        listed.map(drop)
+        listing.map(drop)
     })
 }
 
@@ -366,7 +406,9 @@ pub(crate) fn init_interaction_listener() -> Result<()> {
         ensure_delegate(get_notification_center()?);
         // Also here, so a macOS launch for a button or reply is seen even without `register_app`.
         #[cfg(target_os = "macos")]
-        launch::observe_launch();
+        if !is_app_extension() {
+            launch::observe_launch();
+        }
         dispatch::submit(|| {
             autoreleasepool(|_| {
                 if let Ok(center) = get_notification_center() {
@@ -446,6 +488,10 @@ fn set_badge_on_main_queue(count: u32) {
 /// Sets the Dock tile's label, for macOS before 13.
 #[cfg(target_os = "macos")]
 fn set_badge_on_main_queue(count: u32) {
+    // An extension has no Dock tile, and asking for the app object would make one.
+    if is_app_extension() {
+        return;
+    }
     DispatchQueue::main().exec_async(move || {
         let Some(mtm) = objc2::MainThreadMarker::new() else {
             return;
@@ -473,6 +519,10 @@ pub(crate) fn get_active_notification_ids(callback: Callback<Vec<String>>) {
 
 // No per-channel or per-conversation pages here: every scope opens the same page.
 pub(crate) fn open_notification_settings(_scope: SettingsScope) -> Result<()> {
+    // An extension can't open other apps.
+    if is_app_extension() {
+        return Err(Error::Unsupported);
+    }
     DispatchQueue::main().exec_async(open_app_settings);
     Ok(())
 }
@@ -522,6 +572,10 @@ fn map_setting(setting: UNNotificationSetting) -> Option<bool> {
 // Installs our delegate on the center. show() needs this too (for foreground
 // presentation); interactions wait in the crate until the app sets a handler.
 fn ensure_delegate(center: &UNUserNotificationCenter) {
+    // The OS never calls an extension's delegate: the app gets the interactions.
+    if is_app_extension() {
+        return;
+    }
     // The center only holds its delegate weakly, so this static keeps ours alive forever.
     static DELEGATE: OnceLock<DelegateHolder> = OnceLock::new();
     // Another delegate that takes the center over is only reported once.
@@ -570,15 +624,31 @@ impl DelegateHolder {
 }
 
 // A bare binary can carry an embedded Info.plist with a bundle id (Makepad adds one),
-// so only a `.app` path shows the system knows the app.
+// so only a `.app` path, or an app extension's `.appex`, shows the system knows the app.
 fn ensure_app_bundle() -> Result<()> {
     let bundle = NSBundle::mainBundle();
-    let is_app_bundle = bundle.bundlePath().to_string().ends_with(".app");
-    if is_app_bundle && bundle.bundleIdentifier().is_some() {
+    let path = bundle.bundlePath().to_string();
+    let is_bundle = path.ends_with(".app") || path.ends_with(".appex");
+    if is_bundle && bundle.bundleIdentifier().is_some() {
         Ok(())
     } else {
         Err(Error::NoAppBundle)
     }
+}
+
+/// Whether this process is an app extension, like a notification service extension, rather than
+/// the app.
+fn is_app_extension() -> bool {
+    // The main bundle can't change while the process runs.
+    static IS_APP_EXTENSION: OnceLock<bool> = OnceLock::new();
+    *IS_APP_EXTENSION.get_or_init(|| {
+        autoreleasepool(|_| {
+            NSBundle::mainBundle()
+                .bundlePath()
+                .to_string()
+                .ends_with(".appex")
+        })
+    })
 }
 
 /// The notification center, or [`Error::NoAppBundle`] where the system won't give one.
@@ -607,9 +677,13 @@ struct CenterHolder(Retained<UNUserNotificationCenter>);
 unsafe impl Send for CenterHolder {}
 unsafe impl Sync for CenterHolder {}
 
-/// The app's `UIApplication`, or `None` before `UIApplicationMain` made it.
+/// The app's `UIApplication`, or `None` before `UIApplicationMain` made it, and in an extension,
+/// which has none.
 #[cfg(target_os = "ios")]
 fn get_shared_application() -> Option<Retained<objc2_ui_kit::UIApplication>> {
+    if is_app_extension() {
+        return None;
+    }
     // SAFETY: `sharedApplication` takes nothing and only returns the app UIKit made, or nil.
     // The handle is typed main-thread-only, as the app is, except that Apple documents
     // `beginBackgroundTaskWithName:expirationHandler:` and `endBackgroundTask:` as safe to call
@@ -751,6 +825,7 @@ fn is_crate_notification(request: &UNNotificationRequest) -> bool {
         ns_string!(METADATA_KEY),
         ns_string!(PASSIVE_KEY),
         ns_string!(FINGERPRINT_KEY),
+        ns_string!(ID_KEY),
     ];
     keys.into_iter()
         .any(|key| user_info.objectForKey(key).is_some())
@@ -762,6 +837,29 @@ fn is_crate_notification(request: &UNNotificationRequest) -> bool {
             .identifier()
             .to_string()
             .starts_with(GENERATED_ID_PREFIX)
+}
+
+/// The id the app knows `request` by: the one stored with an extension's notification, else the
+/// request's own.
+fn get_notification_id(request: &UNNotificationRequest) -> String {
+    request
+        .content()
+        .userInfo()
+        .objectForKey(ns_string!(ID_KEY))
+        .and_then(|id| Some(id.downcast::<NSString>().ok()?.to_string()))
+        .filter(|id| !id.is_empty())
+        .unwrap_or_else(|| request.identifier().to_string())
+}
+
+/// Stores `id` in `content`'s userInfo as the id the app knows it by.
+fn set_notification_id(content: &UNMutableNotificationContent, id: &str) {
+    let user_info = content.userInfo().mutableCopy();
+    let id = NSString::from_str(id);
+    // SAFETY: both are strings, which userInfo takes.
+    unsafe {
+        let _: () = msg_send![&*user_info, setObject: &*id, forKey: ns_string!(ID_KEY)];
+        content.setUserInfo(&user_info);
+    }
 }
 
 /// Reads back the metadata pairs that [`build_content`] stored in userInfo.
@@ -919,7 +1017,10 @@ fn wait_until_sent_by(center: &UNUserNotificationCenter, deadline: Option<Instan
 
 /// The ids of a delivered or pending request and of its category.
 struct RequestIds {
+    /// The id the app knows it by.
     id: String,
+    /// UN's identifier for it, which differs from `id` for an extension's notification.
+    os_id: String,
     category_id: String,
     /// The fingerprint a message notification was posted with.
     fingerprint: Option<u64>,
@@ -935,7 +1036,8 @@ impl RequestIds {
                 split::decode_fingerprint(&value.downcast_ref::<NSString>()?.to_string())
             });
         Self {
-            id: request.identifier().to_string(),
+            id: get_notification_id(request),
+            os_id: request.identifier().to_string(),
             category_id: content.categoryIdentifier().to_string(),
             fingerprint,
         }
@@ -988,11 +1090,28 @@ fn get_pending_requests_until(
     )
 }
 
-/// What UN has for notification `id`, delivered or pending: itself and its messages' notifications.
-fn list_notifications_of(
-    center: &UNUserNotificationCenter,
-    id: &str,
-) -> Result<Vec<split::Listed>> {
+/// What UN has for a notification, delivered or pending: itself and its messages' notifications,
+/// by the ids the app knows them by, whether the app or an extension showed them.
+#[derive(Default)]
+struct Listing {
+    listed: Vec<split::Listed>,
+    /// UN's identifier for each of `listed`, in the same order.
+    os_ids: Vec<String>,
+}
+
+impl Listing {
+    /// UN's identifiers for what the app knows as `id`.
+    fn get_os_ids<'a>(&'a self, id: &'a str) -> impl Iterator<Item = &'a str> + 'a {
+        self.listed
+            .iter()
+            .zip(&self.os_ids)
+            .filter(move |(listed, _)| listed.id == id)
+            .map(|(_, os_id)| os_id.as_str())
+    }
+}
+
+/// What UN has for notification `id`.
+fn list_notifications_of(center: &UNUserNotificationCenter, id: &str) -> Result<Listing> {
     list_notifications_of_until(center, id, None).ok_or_else(build_never_answered_error)
 }
 
@@ -1001,25 +1120,38 @@ fn list_notifications_of_until(
     center: &UNUserNotificationCenter,
     id: &str,
     deadline: Option<Instant>,
-) -> Option<Vec<split::Listed>> {
+) -> Option<Listing> {
     // Pending goes first, so a request that fires in between still shows up in one of them.
     let pending = get_pending_requests_until(center, deadline)?;
     let delivered = get_delivered_requests_until(center, deadline)?;
-    let requests = pending
+    let requests: Vec<(RequestIds, bool)> = pending
         .into_iter()
         .map(|request| (request, false))
-        .chain(delivered.into_iter().map(|request| (request, true)));
-    let listed = requests
+        .chain(delivered.into_iter().map(|request| (request, true)))
         .filter(|(request, _)| {
             request.id == id || split::is_message_notification_of(&request.id, id)
         })
-        .map(|(request, is_delivered)| split::Listed {
-            id: request.id,
-            is_delivered,
-            fingerprint: request.fingerprint,
-        })
         .collect();
-    Some(listed)
+    // Two showing with one id, the app's and an extension's from shows that crossed, can't both be
+    // up to date, so a split posts that message again, which leaves just one.
+    let mut showing_counts: HashMap<&str, usize> = HashMap::new();
+    for (request, is_delivered) in &requests {
+        if *is_delivered {
+            *showing_counts.entry(&request.id).or_default() += 1;
+        }
+    }
+    let is_duplicate = |id: &str| showing_counts.get(id).is_some_and(|count| *count > 1);
+    let mut listing = Listing::default();
+    for (request, is_delivered) in &requests {
+        let fingerprint = request.fingerprint.filter(|_| !is_duplicate(&request.id));
+        listing.listed.push(split::Listed {
+            id: request.id.clone(),
+            is_delivered: *is_delivered,
+            fingerprint,
+        });
+        listing.os_ids.push(request.os_id.clone());
+    }
+    Some(listing)
 }
 
 /// Removes the delivered and pending notifications with these ids.
@@ -1032,22 +1164,43 @@ fn remove_requests(
     center.removeDeliveredNotificationsWithIdentifiers(&ids);
 }
 
-/// Removes the message notifications in `listed` that belong to notification `id`, returning
+/// Removes what UN has that the app knows as `id`, whoever showed it.
+fn remove_notification(center: &UNUserNotificationCenter, id: &str, listing: &Listing) {
+    remove_requests(center, iter::once(id).chain(listing.get_os_ids(id)));
+}
+
+/// Removes the message notifications in `listing` that belong to notification `id`, returning
 /// whether there were any.
 fn remove_message_notifications(
     center: &UNUserNotificationCenter,
     id: &str,
-    listed: &[split::Listed],
+    listing: &Listing,
 ) -> bool {
-    let children: Vec<&str> = listed
+    let children: Vec<&str> = listing
+        .listed
         .iter()
-        .filter(|listed| split::is_message_notification_of(&listed.id, id))
-        .map(|listed| listed.id.as_str())
+        .zip(&listing.os_ids)
+        .filter(|(listed, _)| split::is_message_notification_of(&listed.id, id))
+        .map(|(_, os_id)| os_id.as_str())
         .collect();
     if children.is_empty() {
         return false;
     }
     remove_requests(center, children);
+    true
+}
+
+/// Removes what an extension showed in `listing` for `id`, which a request with that id just
+/// replaced, returning whether there was any.
+fn remove_extension_shown(center: &UNUserNotificationCenter, id: &str, listing: &Listing) -> bool {
+    let os_ids: Vec<&str> = listing
+        .get_os_ids(id)
+        .filter(|os_id| *os_id != id)
+        .collect();
+    if os_ids.is_empty() {
+        return false;
+    }
+    remove_requests(center, os_ids);
     true
 }
 
@@ -1104,21 +1257,23 @@ pub(crate) fn update_after_reply(id: &str, update: ReplyUpdateOptions) -> Result
     let removed = if update.is_sent && !is_replaced {
         autoreleasepool(|_| {
             let center = get_notification_center()?;
-            let listed = list_notifications_of(center, id);
-            let children: Vec<&str> = listed
+            let listing = list_notifications_of(center, id);
+            let delivered: Vec<(&str, &str)> = listing
                 .iter()
-                .flatten()
-                .filter(|listed| listed.is_delivered && listed.id != id)
-                .map(|listed| listed.id.as_str())
+                .flat_map(|listing| listing.listed.iter().zip(&listing.os_ids))
+                .filter(|(listed, _)| listed.is_delivered)
+                .map(|(listed, os_id)| (listed.id.as_str(), os_id.as_str()))
                 .collect();
-            let ids = iter::once(id).chain(children.iter().copied());
-            center.removeDeliveredNotificationsWithIdentifiers(&build_id_list(ids));
+            let os_ids = delivered.iter().map(|(_, os_id)| *os_id);
+            center.removeDeliveredNotificationsWithIdentifiers(&build_id_list(
+                iter::once(id).chain(os_ids),
+            ));
             // We forget just the ones we remove, so a message the user dismissed stays gone.
-            for child in children {
+            for (child, _) in delivered.iter().filter(|(child, _)| *child != id) {
                 split::remove_tracked(child);
             }
             wait_until_sent(center);
-            listed.map(drop)
+            listing.map(drop)
         })
     } else {
         Ok(())

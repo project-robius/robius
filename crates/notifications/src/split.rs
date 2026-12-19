@@ -12,7 +12,7 @@ use std::{
 use crate::{
     hash_fnv1a, keep_first_error,
     notification::{ActionKind, MessageLayout, NotificationOptions, MESSAGE_ID_SEPARATOR},
-    Result, SemanticAction,
+    Message, Result, SemanticAction,
 };
 
 thread_local! {
@@ -124,29 +124,11 @@ pub(crate) fn plan_show(options: &NotificationOptions, listed: &[Listed]) -> Pla
         .with_borrow(|all_tracked| all_tracked.get(&parent_id).cloned())
         .unwrap_or_default();
 
-    let template = NotificationOptions {
-        messages: Vec::new(),
-        ..options.clone()
-    };
+    let template = build_template(options);
     let children: Vec<NotificationOptions> = options
         .messages
         .iter()
-        .filter_map(|message| {
-            Some(NotificationOptions {
-                id: get_message_notification_id(&parent_id, message.id.as_deref()?),
-                metadata: options.get_message_metadata(message),
-                messages: vec![message.clone()],
-                message_layout: MessageLayout::Combined,
-                timestamp: Some(message.timestamp),
-                // The plan applies these to the parent as a whole.
-                only_alert_once: false,
-                replace_only: false,
-                reports_dismissal: false,
-                progress: None,
-                progress_generation: 0,
-                ..template.clone()
-            })
-        })
+        .filter_map(|message| build_child(options, &template, message))
         .collect();
 
     let mut removals: Vec<String> = Vec::new();
@@ -217,6 +199,47 @@ pub(crate) fn plan_show(options: &NotificationOptions, listed: &[Listed]) -> Pla
         removals,
         posts,
     }
+}
+
+/// The child that shows `options`' newest message, and its fingerprint, as a plan would post it.
+#[cfg_attr(not(target_vendor = "apple"), allow(dead_code))]
+pub(crate) fn build_newest_message_notification(
+    options: &NotificationOptions,
+) -> Option<(NotificationOptions, u64)> {
+    let child = build_child(options, &build_template(options), options.newest_message()?)?;
+    let fingerprint = get_fingerprint(&child);
+    Some((child, fingerprint))
+}
+
+/// `options` without their messages, which each child starts from.
+fn build_template(options: &NotificationOptions) -> NotificationOptions {
+    NotificationOptions {
+        messages: Vec::new(),
+        ..options.clone()
+    }
+}
+
+/// The child that shows `message` of `options`, made from their `template`; `None` for a message
+/// without an id.
+fn build_child(
+    options: &NotificationOptions,
+    template: &NotificationOptions,
+    message: &Message,
+) -> Option<NotificationOptions> {
+    Some(NotificationOptions {
+        id: get_message_notification_id(&options.id, message.id.as_deref()?),
+        metadata: options.get_message_metadata(message),
+        messages: vec![message.clone()],
+        message_layout: MessageLayout::Combined,
+        timestamp: Some(message.timestamp),
+        // The plan applies these to the parent as a whole.
+        only_alert_once: false,
+        replace_only: false,
+        reports_dismissal: false,
+        progress: None,
+        progress_generation: 0,
+        ..template.clone()
+    })
 }
 
 /// Stops tracking `id`'s children, or `id` alone when it's a child. `cancel` does this itself, so

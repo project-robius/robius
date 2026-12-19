@@ -1,0 +1,153 @@
+[package]
+name = "robius-push"
+version.workspace = true
+edition.workspace = true
+rust-version = "1.77.0"
+authors.workspace = true
+description = "Rust abstractions for getting a push endpoint from the platform's push service and receiving the messages sent to it, across multiple platforms"
+documentation = "https://docs.rs/robius-push"
+homepage.workspace = true
+keywords = ["robius", "push", "unifiedpush", "apns", "webpush"]
+categories.workspace = true
+license.workspace = true
+repository.workspace = true
+readme = "README.md"
+
+
+## Note: ideally this would be only included when we're building for Android,
+## but Cargo doesn't support target-specific build scripts yet.
+## See: <https://github.com/rust-lang/cargo/issues/4932> and
+## <https://github.com/rust-lang/cargo/issues/14378#issuecomment-2278333431>.
+[build-dependencies]
+android-build.workspace = true
+
+
+[features]
+## Logs failures that no caller hears about, through the `log` crate.
+log = ["dep:log"]
+
+
+[dependencies]
+cfg-if.workspace = true
+log = { workspace = true, optional = true }
+## For the state file that backends keep their instances in.
+serde = { version = "1.0.100", features = ["derive"] }
+serde_json = "1.0.40"
+
+
+[target.'cfg(target_os = "android")'.dependencies]
+jni.workspace = true
+robius-android-env.workspace = true
+
+
+[target.'cfg(any(target_os = "ios", target_os = "macos"))'.dependencies]
+block2.workspace = true
+dispatch2 = { workspace = true, features = ["objc2"] }
+objc2 = { workspace = true, features = ["exception"] }
+objc2-foundation = { workspace = true, features = [
+    "NSArray",
+    "NSBundle",
+    "NSData",
+    "NSDate",
+    "NSDictionary",
+    "NSEnumerator",
+    "NSError",
+    "NSFileManager",
+    "NSJSONSerialization",
+    "NSNotification",
+    "NSObjCRuntime",
+    "NSObject",
+    "NSPathUtilities",
+    "NSProcessInfo",
+    "NSString",
+    "NSThread",
+    "NSURL",
+    "NSUserDefaults",
+    "NSValue",
+    "block2",
+] }
+
+
+[target.'cfg(target_os = "ios")'.dependencies]
+objc2-ui-kit = { workspace = true, features = [
+    "UIApplication",
+    "UIResponder",
+    "block2",
+] }
+
+
+[target.'cfg(target_os = "macos")'.dependencies]
+objc2-app-kit = { workspace = true, features = [
+    "NSApplication",
+    "NSResponder",
+] }
+
+
+## Web Push (RFC 8291) keys and decryption, for UnifiedPush on Android and Linux,
+## and for Google Play services' Web Push on Android.
+## These stay on the RustCrypto releases that build with this crate's MSRV.
+[target.'cfg(any(target_os = "android", all(target_os = "linux", not(target_env = "ohos"))))'.dependencies]
+aes-gcm = { version = "0.10.3", default-features = false, features = ["aes", "alloc"] }
+base64 = { version = "0.22.1", default-features = false, features = ["alloc"] }
+getrandom = "0.2.10"
+hkdf = "0.12.4"
+p256 = { version = "0.13.2", default-features = false, features = ["ecdh"] }
+sha2 = { version = "0.10.8", default-features = false }
+
+
+## OHOS reports itself as Linux but has no D-Bus, so it gets no backend.
+[target.'cfg(all(target_os = "linux", not(target_env = "ohos")))'.dependencies]
+libc.workspace = true
+## Workspace zbus has default features off, so pick the executor and blocking API we need.
+## Never turn on "tokio" here: see the README's note on zbus and tokio.
+zbus = { workspace = true, features = ["async-io", "blocking-api"] }
+
+
+[target.'cfg(target_os = "windows")'.dependencies]
+windows = { workspace = true, features = [
+    "ApplicationModel",
+    "ApplicationModel_Background",
+    "Foundation",
+    "Foundation_Collections",
+    "Networking_PushNotifications",
+    "Storage",
+    "Storage_Streams",
+    "Win32_Foundation",
+    "Win32_Storage_Packaging_Appx",
+    "Win32_System_Com",
+    "Win32_System_WinRT",
+] }
+
+
+## What this crate needs in an Android app's manifest. cargo-makepad adds it to any manifest,
+## and Makepad provides the components. The exported receiver and service only forward the
+## actions listed here; the cloud messaging receiver only takes Google Play services' two.
+[package.metadata.android-manifest]
+uses-permissions = [
+    "android.permission.WAKE_LOCK",
+    "com.google.android.c2dm.permission.RECEIVE",
+]
+toolkit-components = [
+    "exported-intent-receiver",
+    "cloud-messaging-receiver",
+    "bind-service",
+    "keep-alive-service",
+]
+exported-receiver-actions = [
+    "org.unifiedpush.android.connector.MESSAGE",
+    "org.unifiedpush.android.connector.NEW_ENDPOINT",
+    "org.unifiedpush.android.connector.REGISTRATION_FAILED",
+    "org.unifiedpush.android.connector.UNREGISTERED",
+    "org.unifiedpush.android.connector.TEMP_UNAVAILABLE",
+]
+bind-service-actions = ["org.unifiedpush.android.connector.RAISE_TO_FOREGROUND"]
+query-intent-actions = [
+    "org.unifiedpush.android.distributor.REGISTER",
+    "org.unifiedpush.android.distributor.UNREGISTER",
+    "org.unifiedpush.android.distributor.MESSAGE_ACK",
+]
+query-packages = ["com.google.android.gms"]
+
+## What this crate needs in an iOS app's Info.plist, for silent (content-available) pushes.
+[package.metadata.ios-info-plist]
+background-modes = ["remote-notification"]
