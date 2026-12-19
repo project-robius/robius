@@ -5,12 +5,16 @@
 use std::{
     cell::RefCell,
     collections::HashMap,
-    sync::atomic::{AtomicBool, Ordering::Relaxed},
+    sync::atomic::{
+        AtomicBool,
+        Ordering::{Relaxed, SeqCst},
+    },
     time::{Duration, SystemTime},
 };
 
 use crate::{
-    dispatch, lazy_thread::catch_panic, notification::NotificationOptions, show, sys, Result,
+    dispatch, lazy_thread::catch_panic, lifetime, notification::NotificationOptions, show, sys,
+    Result,
 };
 
 /// The longest the crate's own timer waits, as it doesn't count time spent suspended: the
@@ -19,6 +23,8 @@ const MAX_TIMER_DELAY: Duration = Duration::from_secs(60);
 
 /// Set once the backend's alarm couldn't be set, which is logged only the first time.
 static ALARM_FAILED: AtomicBool = AtomicBool::new(false);
+/// Set while a notification waits here for its time, which needs the process.
+static HAS_PENDING: AtomicBool = AtomicBool::new(false);
 
 thread_local! {
     static SCHEDULE: RefCell<Schedule> = RefCell::new(Schedule::default());
@@ -132,6 +138,11 @@ pub(crate) fn is_pending(id: &str) -> bool {
     SCHEDULE.with_borrow(|schedule| schedule.entries.contains_key(id))
 }
 
+/// On any thread: whether a notification waits here for its time, which needs the process.
+pub(crate) fn has_any_pending() -> bool {
+    HAS_PENDING.load(SeqCst)
+}
+
 /// On the OS thread: shows `options` at its `scheduled_time`, replacing an earlier one with its id.
 pub(crate) fn add(mut options: NotificationOptions) {
     let Some(deadline) = options.scheduled_time.take() else {
@@ -231,6 +242,7 @@ pub(crate) fn stop() {
     if had_alarm {
         sys::cancel_wake();
     }
+    update_has_pending();
 }
 
 /// Points the alarm at the earliest deadline, or turns it off when nothing is waiting.
@@ -239,6 +251,19 @@ fn update_alarm() {
         // A timer can't be taken back, so one for an alarm that has moved since does nothing.
         dispatch::submit_after(delay, move || wake_if_current(generation, wake));
     });
+    update_has_pending();
+}
+
+/// Says whether anything still waits, which `wake` only does once what was due has shown. The
+/// first one waiting needs the process, and the last one going may leave it with nothing to do.
+fn update_has_pending() {
+    let has_pending = SCHEDULE.with_borrow(|schedule| !schedule.entries.is_empty());
+    let had_pending = HAS_PENDING.swap(has_pending, SeqCst);
+    if has_pending && !had_pending {
+        lifetime::note_needed();
+    } else if had_pending && !has_pending {
+        lifetime::queue_idle_check();
+    }
 }
 
 /// `update_alarm` with the backend's alarm calls and the crate's own timer passed in, so tests

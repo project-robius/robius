@@ -368,19 +368,20 @@ fn expire(state: &Mutex<State>) {
                     !was_finished && guard.pending_work_task.is_some(),
                 )
             };
-            // Like a combined show of its id, the notice replaces that id's message notifications.
-            let shown_id = shown_id.filter(|_| super::splits_messages());
+            // Like a combined show of its id, the notice replaces that id's message notifications,
+            // and what an extension showed for it.
             if let (Some(id), Ok(center)) = (shown_id, super::get_notification_center()) {
                 match super::list_notifications_of_until(center, &id, Some(deadline)) {
-                    Some(listed) => {
-                        super::remove_message_notifications(center, &id, &listed);
+                    Some(listing) => {
+                        super::remove_message_notifications(center, &id, &listing);
+                        super::remove_extension_shown(center, &id, &listing);
                         // Their tracking lives on the OS thread, so we forget it there.
                         dispatch::submit(move || split::remove_tracked(&id));
                     }
                     None => {
                         log_warn!(
-                            "UN didn't list the message notifications the notice replaces in \
-                             time, or at all"
+                            "UN didn't list the notifications the notice replaces in time, or at \
+                             all"
                         );
                     }
                 }

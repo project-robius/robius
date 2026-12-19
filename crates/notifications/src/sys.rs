@@ -53,6 +53,58 @@ pub(crate) fn show_then(
     show(options)
 }
 
+/// What a `PushedNotification` holds. Only Apple platforms have pushed notifications to show, so
+/// elsewhere there's never one.
+#[cfg(not(target_vendor = "apple"))]
+pub(crate) enum PushedInner {}
+
+#[cfg(not(target_vendor = "apple"))]
+impl PushedInner {
+    pub(crate) fn payload(&self) -> &[u8] {
+        match *self {}
+    }
+
+    pub(crate) fn set_badge(&mut self, _count: Option<u32>) {
+        match *self {}
+    }
+
+    pub(crate) fn show(self, _options: crate::notification::NotificationOptions) -> Result<()> {
+        match self {}
+    }
+
+    pub(crate) fn show_original(self) {
+        match self {}
+    }
+
+    pub(crate) fn hide(self) {
+        match self {}
+    }
+
+    pub(crate) fn can_hide(&self) -> bool {
+        match *self {}
+    }
+
+    pub(crate) fn on_expiring(&self, _f: Box<dyn FnOnce() + Send>) {
+        match *self {}
+    }
+}
+
+/// Runs the process as a notification service extension, which only Apple platforms have.
+#[cfg(not(target_vendor = "apple"))]
+pub(crate) fn run_service_extension(
+    _handler: Box<dyn Fn(crate::PushedNotification) + Send + Sync>,
+) -> Result<()> {
+    Err(Error::Unsupported)
+}
+
+/// Whether the process still waits to hear why the OS started it, so it can't end through the idle
+/// handler yet. Once it stops waiting, the backend queues an idle check. Only the Apple backend
+/// waits, on macOS until launch finishes.
+#[cfg(not(target_vendor = "apple"))]
+pub(crate) fn is_launch_pending() -> bool {
+    false
+}
+
 /// Fails on a message's picture that can be read but that the platform can't show. Only the Apple
 /// and Windows backends have a check of their own.
 #[cfg(not(any(target_vendor = "apple", target_os = "windows")))]

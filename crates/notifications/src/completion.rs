@@ -98,6 +98,7 @@ pub(crate) fn get_pending_count() -> usize {
 
 pub(crate) fn add_pending() {
     PENDING.fetch_add(1, SeqCst);
+    lifetime::note_needed();
 }
 
 pub(crate) fn remove_pending() {

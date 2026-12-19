@@ -38,6 +38,9 @@ There's also a [status table](#platform-status-table-for-each-crate) that shows 
 * [`robius-open`](crates/open/): opens a URI/URL in the default system app.
   * Works with `http://`, `tel:`, `mailto:`, `file://`, custom schemes, and more.
   * This uses `NSWorkspace` on macOS, `UIApplication` on iOS, `Intent` on Android, `xdg-open` on Linux, and WinRT's `Launcher` on Windows.
+* [`robius-push`](crates/push/): gets a push endpoint from the platform's push service and delivers the messages sent to it, also when the OS starts your app in the background for them.
+  * This uses UnifiedPush distributors and Google Play services (as Web Push, without the Firebase SDK) on Android, APNs on iOS and macOS, UnifiedPush over D-Bus on Linux, and WNS on Windows.
+  * Web Push messages encrypted for the app (RFC 8291) arrive decrypted.
 * [`robius-share`](crates/share/): opens the native system share sheet so you can share a file or other content with a different app on your system.
   * This is implemented using `Intent.createChooser` on Android, `UIActivityViewController` on iOS, `NSSharingServicePicker` on macOS, and the WinRT Share UI on Windows.
   * Linux doesn't really have a system share sheet, so we wrote a custom XDG portal connection that still supports every possible type of share payload.
@@ -62,6 +65,7 @@ Symbol legend: ✅ fully supported · ⚠️ partial, or has issues · 🚧 unde
 | [`robius-location`](crates/location/) | ✅ `CLLocationManager` (CoreLocation) | ✅ `CLLocationManager` (CoreLocation) | ✅ `LocationManager` | ✅ `Geolocator` (`Windows.Devices.Geolocation`, WinRT) | ✅ XDG Location portal, with a `GeoClue` fallback |
 | [`robius-notifications`](crates/notifications/) | ✅ `UNUserNotificationCenter` (UserNotifications) | ✅ `UNUserNotificationCenter` (UserNotifications) | ✅ `NotificationManager` + notification channels | ✅ WinRT toasts (`ToastNotificationManager`) + a COM activator | ✅ `org.freedesktop.Notifications` (D-Bus) |
 | [`robius-open`](crates/open/) | ✅ `NSWorkspace.openURL` | ✅ `UIApplication.openURL` | ✅ `Intent` (`ACTION_VIEW`) | ✅ `Launcher.LaunchUriAsync` (WinRT) | ✅ `xdg-open` |
+| [`robius-push`](crates/push/) | ✅ APNs (`NSApplication.registerForRemoteNotifications`) | ✅ APNs (`UIApplication.registerForRemoteNotifications`), with silent pushes in the background | ✅ UnifiedPush distributors (AND_3.1.0), and Google Play services' Web Push through its Messenger IPC | 🚧 WNS (`PushNotificationChannelManager`), for apps with package identity | 🚧 UnifiedPush distributors over D-Bus (DBUS_0.3.0), with D-Bus activation |
 | [`robius-share`](crates/share/) | ✅ `NSSharingServicePicker` | ✅ `UIActivityViewController` | ✅ `ACTION_SEND` / `ACTION_SEND_MULTIPLE` via `Intent.createChooser` | ✅ WinRT Share UI (`DataTransferManager`) | ✅ XDG portal "Open With" chooser (`OpenURI` / `OpenFile`), or its `SaveFiles` dialog for multi-item payloads; `xdg-open` fallback |
 | [`robius-speech`](crates/speech/) | ✅ `SFSpeechRecognizer` + `AVAudioEngine` | ✅ `SFSpeechRecognizer` + `AVAudioEngine` | ✅ `SpeechRecognizer` (needs an installed recognition service) | ✅ SAPI dictation (needs an installed speech language) | ❌ no OS-native speech-to-text service exists |
 | [`robius-theme`](crates/theme/) | ✅ `AppleInterfaceStyle` preference + `AppleInterfaceThemeChangedNotification` | ✅ `UIScreen` traits + `registerForTraitChanges` (`traitCollectionDidChange` before iOS 17) | ✅ `Configuration.uiMode` + `ComponentCallbacks` | ✅ `AppsUseLightTheme` registry value + `RegNotifyChangeKeyValue` | ✅ XDG Settings portal (`color-scheme`) |
@@ -85,6 +89,7 @@ On Android, most crates support API Level 26 and up (Android 8.0), but we're alw
 | `robius-location` | 1.77 | 26 |
 | `robius-notifications` | 1.77 | 26 |
 | `robius-open` | 1.72 | None |
+| `robius-push` | 1.77 | 26 |
 | `robius-share` | 1.77 | 26 |
 | `robius-theme` | 1.77 | 26 |
 | `robius-web-auth-session` | 1.71 | Unsupported |
@@ -96,6 +101,7 @@ On Android, most crates support API Level 26 and up (Android 8.0), but we're alw
 Any thread can call the functions in `robius` crates, though a few have rules of their own, such as:
 * `robius-notifications`' `register_app()` comes first, once, before any window (on Apple platforms, before launch finishes), on the thread that will create the windows.
 * `robius-notifications` runs its handlers and callbacks on a thread of its own, one at a time, so none may wait for another. Dropping its `UiHandlerGuard` on any other thread, such as the main thread, waits for a UI handler call in progress, so don't drop it on a thread that handler may be waiting for.
+* `robius-push`'s `init()` comes first, once per process, as early as possible (Makepad: in `AppMain::init_process`), since the OS may start the app just to deliver a push. Its handler runs on an arbitrary thread and must return quickly. Hand its messages and endpoint changes to the app's own thread or runtime rather than to the UI, which such a process may not have.
 * On Android and Windows, a `robius-location` `Manager` isn't `Send`, so it stays on the thread that created it.
 * On Linux, if any crate in the app turns on zbus's `tokio` feature, don't call `robius` crates, or wait for their callbacks, from a D-Bus method that zbus's blocking API serves: some calls, e.g., into `robius-haptics` or `robius-location`, can hang there.
 

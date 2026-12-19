@@ -22,7 +22,8 @@ use objc2_foundation::{ns_string, NSNumber, NSObject, NSObjectProtocol};
 use objc2_user_notifications::{
     UNNotification, UNNotificationDefaultActionIdentifier, UNNotificationDismissActionIdentifier,
     UNNotificationInterruptionLevel, UNNotificationPresentationOptions, UNNotificationResponse,
-    UNTextInputNotificationResponse, UNUserNotificationCenter, UNUserNotificationCenterDelegate,
+    UNPushNotificationTrigger, UNTextInputNotificationResponse, UNUserNotificationCenter,
+    UNUserNotificationCenterDelegate,
 };
 
 use super::CompletionInner;
@@ -102,8 +103,9 @@ define_class!(
                     }
                 };
                 Some(Interaction {
-                    // A message's own notification reports as its conversation's.
-                    notification_id: split::get_parent_id(&request.identifier().to_string())
+                    // A message's own notification reports as its conversation's, and an
+                    // extension's by the id it was shown with.
+                    notification_id: split::get_parent_id(&super::get_notification_id(&request))
                         .to_owned(),
                     kind,
                     metadata: super::get_metadata(&request.content()),
@@ -146,22 +148,46 @@ define_class!(
                 unsafe { forward.will_present(center, notification, &handler) };
                 return;
             }
-            let is_passive = catch_unwind(AssertUnwindSafe(|| {
-                let content = notification.request().content();
+            let (is_passive, pushed) = catch_unwind(AssertUnwindSafe(|| {
+                let request = notification.request();
+                let content = request.content();
                 // Before iOS 15/macOS 12 there's no interruption level, so we go by our own flag.
-                if content.respondsToSelector(sel!(interruptionLevel)) {
+                let is_passive = if content.respondsToSelector(sel!(interruptionLevel)) {
                     content.interruptionLevel() == UNNotificationInterruptionLevel::Passive
                 } else {
                     content
                         .userInfo()
                         .objectForKey(ns_string!(super::PASSIVE_KEY))
                         .is_some()
-                }
+                };
+                let is_pushed = request.trigger().is_some_and(|trigger| {
+                    trigger
+                        .downcast_ref::<UNPushNotificationTrigger>()
+                        .is_some()
+                });
+                let pushed = is_pushed.then(|| super::is_crate_notification(&request));
+                (is_passive, pushed)
             }))
-            .unwrap_or(false);
+            .unwrap_or((false, None));
             // A passive one (low urgency, or a quiet update) only goes to the list, like it does
             // in the background from iOS 15 and macOS 12 on.
-            let options = if !objc2::available!(ios = 14.0, macos = 11.0, ..) {
+            let options = if let Some(is_ours) =
+                pushed.filter(|_| !crate::push::presents_pushed_while_active())
+            {
+                // An extension's rendering may have taken the place of one the app showed, so it
+                // stays in the list, quietly. Before iOS 14 and macOS 11 only a banner lists it,
+                // so it keeps a silent one, as a passive one does.
+                if is_ours && objc2::available!(ios = 14.0, macos = 11.0, ..) {
+                    UNNotificationPresentationOptions::List
+                        | UNNotificationPresentationOptions::Badge
+                } else if is_ours {
+                    #[allow(deprecated)]
+                    let alert = UNNotificationPresentationOptions::Alert;
+                    alert | UNNotificationPresentationOptions::Badge
+                } else {
+                    UNNotificationPresentationOptions::empty()
+                }
+            } else if !objc2::available!(ios = 14.0, macos = 11.0, ..) {
                 // Banner/List replaced Alert in iOS 14/macOS 11. Before that, only Alert puts it
                 // in the list, so a passive one keeps its banner and just loses its sound.
                 #[allow(deprecated)]
@@ -210,7 +236,7 @@ define_class!(
                     Some(notification) => {
                         let request = notification.request();
                         (
-                            split::get_parent_id(&request.identifier().to_string()).to_owned(),
+                            split::get_parent_id(&super::get_notification_id(&request)).to_owned(),
                             super::get_metadata(&request.content()),
                         )
                     }

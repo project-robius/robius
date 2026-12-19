@@ -5,7 +5,11 @@
 use std::{
     panic::{catch_unwind, AssertUnwindSafe},
     ptr::NonNull,
-    sync::{Mutex, Once},
+    sync::{
+        atomic::{AtomicBool, Ordering::SeqCst},
+        Mutex, Once,
+    },
+    time::Duration,
 };
 
 use block2::RcBlock;
@@ -17,17 +21,38 @@ use objc2_foundation::{NSNotification, NSNotificationCenter, NSObjectProtocol};
 use objc2_user_notifications::{UNNotificationDefaultActionIdentifier, UNNotificationResponse};
 
 use crate::{
+    dispatch,
     identity::{self, Launch},
-    lock,
+    lifetime, lock,
 };
+
+/// How long the process waits for launch to finish before it may end without knowing why macOS
+/// started it. Launch finishes once the app's run loop runs, and an observer added after that
+/// never hears of it.
+const LAUNCH_WAIT: Duration = Duration::from_secs(60);
 
 /// The observer `observe_launch` added, until launch finishes.
 static OBSERVER: Mutex<Option<Observer>> = Mutex::new(None);
+/// Set from just before the observer is added until launch finishes or `LAUNCH_WAIT` passes.
+static IS_WAITING: AtomicBool = AtomicBool::new(false);
+
+/// Whether the process waits for launch to finish, which says whether it's for a button or reply.
+/// Until then such a launch looks normal, so it can't end through the idle handler yet.
+pub(crate) fn is_launch_pending() -> bool {
+    IS_WAITING.load(SeqCst)
+}
 
 /// Watches for the end of launch, once per process.
 pub(super) fn observe_launch() {
     static OBSERVE: Once = Once::new();
     OBSERVE.call_once(|| {
+        // Only an app bundle gets notifications, so only its launch can be for one.
+        let can_be_for_notification = super::get_unavailable_error().is_none();
+        if can_be_for_notification {
+            // Before the observer, so a launch that finishes right away can't leave it set.
+            IS_WAITING.store(true, SeqCst);
+            lifetime::note_needed();
+        }
         let on_launch_finished = RcBlock::new(|notification: NonNull<NSNotification>| {
             // Nothing may unwind into AppKit, which calls this.
             let _ = catch_unwind(AssertUnwindSafe(|| {
@@ -65,6 +90,9 @@ pub(super) fn observe_launch() {
                         NSNotificationCenter::defaultCenter().removeObserver(observer.as_ref())
                     };
                 }
+                // Only now that the launch is known, so an idle check can't take one for a
+                // button or reply as normal.
+                stop_waiting();
             }));
         });
         // SAFETY: the name is AppKit's, and with no queue the block runs right where AppKit
@@ -78,7 +106,17 @@ pub(super) fn observe_launch() {
             )
         };
         *lock(&OBSERVER) = Some(Observer(observer));
+        if can_be_for_notification {
+            dispatch::submit_after(LAUNCH_WAIT, stop_waiting);
+        }
     });
+}
+
+/// Lets the process end through the idle handler once nothing needs it.
+fn stop_waiting() {
+    if IS_WAITING.swap(false, SeqCst) {
+        lifetime::queue_idle_check();
+    }
 }
 
 struct Observer(Retained<ProtocolObject<dyn NSObjectProtocol>>);

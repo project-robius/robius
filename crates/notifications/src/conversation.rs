@@ -96,7 +96,9 @@ impl Message {
     }
 
     /// Attaches a key-value pair that interactions with this message get, on top of the
-    /// notification's metadata. A notification that combines messages carries its newest one's.
+    /// notification's metadata. A notification that combines messages carries its newest one's,
+    /// with [`Notification::add_combined_metadata`](crate::Notification::add_combined_metadata) on
+    /// top.
     #[must_use]
     pub fn add_metadata(mut self, key: impl Into<String>, value: impl Into<String>) -> Self {
         self.metadata.push((key.into(), value.into()));

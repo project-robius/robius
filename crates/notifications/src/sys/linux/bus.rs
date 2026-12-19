@@ -39,7 +39,7 @@ use crate::{
     dispatch, escape_xml, hash_fnv1a,
     identity::AppIdentity,
     interaction::{self, Interaction, InteractionKind},
-    lock,
+    lifetime, lock,
     notification::{ActionKind, NotificationOptions},
     show::{self, ReplyUpdateOptions},
     Error, Progress, Result, Sound, Urgency,
@@ -83,6 +83,9 @@ static EXITING: AtomicBool = AtomicBool::new(false);
 static DROPPED_ANY: AtomicBool = AtomicBool::new(false);
 /// The connection and its open notifications, for `run_exit_steps` to close.
 static OPEN_AT_EXIT: Mutex<Option<(Connection, Vec<OpenNotification>)>> = Mutex::new(None);
+/// Set while the connection has notifications open, whose interactions only this process gets,
+/// and which GNOME removes once this process leaves the bus.
+static HAS_OPEN: AtomicBool = AtomicBool::new(false);
 
 /// One of our open notifications as a daemon knows it: the daemon that gave its server id, the
 /// only one that id means anything to, and the id.
@@ -321,9 +324,15 @@ pub(crate) fn run_exit_steps() {
     }
 }
 
-/// Runs `f` with the OS thread's state, then updates what `run_exit_steps` closes.
+/// Whether this process has notifications open: they keep it running, since they need it.
+pub(crate) fn has_notifications_needing_process() -> bool {
+    HAS_OPEN.load(SeqCst)
+}
+
+/// Runs `f` with the OS thread's state, then updates what `run_exit_steps` closes and whether
+/// notifications keep the process running.
 fn with_state<T>(f: impl FnOnce(&mut State) -> T) -> T {
-    STATE.with_borrow_mut(|state| {
+    let (result, has_open) = STATE.with_borrow_mut(|state| {
         let result = f(state);
         let open = match &state.connection {
             Some(connection) if !state.tracked.server_ids.is_empty() => {
@@ -331,9 +340,19 @@ fn with_state<T>(f: impl FnOnce(&mut State) -> T) -> T {
             }
             _ => None,
         };
+        let has_open = open.is_some();
         *lock(&OPEN_AT_EXIT) = open;
-        result
-    })
+        (result, has_open)
+    });
+    // The first one opening needs the process, and the last one closing may leave it with nothing
+    // to do.
+    let had_open = HAS_OPEN.swap(has_open, SeqCst);
+    if has_open && !had_open {
+        lifetime::note_needed();
+    } else if had_open && !has_open {
+        lifetime::queue_idle_check();
+    }
+    result
 }
 
 impl State {
