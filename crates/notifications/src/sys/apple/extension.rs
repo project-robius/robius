@@ -253,6 +253,10 @@ impl PushedInner {
         answer_later(self.pushed, true);
     }
 
+    pub(crate) fn can_hide(&self) -> bool {
+        may_filter()
+    }
+
     pub(crate) fn on_expiring(&self, f: Box<dyn FnOnce() + Send>) {
         let mut state = lock(&self.pushed.state);
         if state.answer.is_none() {
@@ -547,6 +551,9 @@ fn render_newest_message(
             ));
             Ok(())
         }
+        // The push keeps the time it came, so one that's posted again would end up on top of it.
+        // On macOS, the app can't see or remove anything but the push, so nothing else is posted.
+        Step::Post(post) if post.is_only_for_order || cfg!(target_os = "macos") => Ok(()),
         Step::Post(post) => {
             let request = super::build_request(
                 center,

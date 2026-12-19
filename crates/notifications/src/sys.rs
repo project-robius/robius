@@ -80,6 +80,10 @@ impl PushedInner {
         match self {}
     }
 
+    pub(crate) fn can_hide(&self) -> bool {
+        match *self {}
+    }
+
     pub(crate) fn on_expiring(&self, _f: Box<dyn FnOnce() + Send>) {
         match *self {}
     }

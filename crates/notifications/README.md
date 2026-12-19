@@ -634,12 +634,17 @@ fn main() {
   `update_after_reply` and interactions treat it like the app's own.
 - `hide` shows nothing on macOS. On iOS it only does with the
   `com.apple.developer.usernotifications.filtering` entitlement, which Apple
-  grants on request, and the original shows without it.
+  grants on request, and the original shows without it. `can_hide` says which,
+  e.g. to leave a push to a running app that shows its own notification.
 - `set_badge` sets the app's badge with the answer, unless the shown
   notification has a badge count of its own.
 - The extension needs no `register_app` or handlers, since interactions go to
   the app. Other calls work there too, like `show` for another notification,
   and reach the OS before the push's answer.
+- On macOS, the app can't see or remove anything the extension posts besides
+  the push's answer. So with `MessageLayout::Native`, only the newest message
+  shows there, next to those that show already, and the extension shouldn't
+  `show` other notifications.
 - The extension can't tell a message whose notification the user dismissed
   from a new one, so with `MessageLayout::Native` it shows such a message
   again, quietly, as the app does after a restart. Leave out messages the user
