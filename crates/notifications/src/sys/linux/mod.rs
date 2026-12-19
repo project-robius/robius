@@ -1,9 +1,11 @@
 //! Linux backend: the `org.freedesktop.Notifications` D-Bus service, on X11 and Wayland alike.
-//! D-Bus calls and signals go through the crate's OS thread, except the closes at exit.
+//! D-Bus calls and signals go through the crate's OS thread, except the closes at exit. A single
+//! instance's hand-offs come through a socket of their own.
 
 mod alarm;
 mod bus;
 mod desktop_entry;
+mod instance;
 
 use super::Scheduling;
 use crate::{
@@ -17,8 +19,9 @@ use crate::{
 
 pub(crate) use alarm::{cancel_wake, wake_at};
 pub(crate) use bus::{
-    cancel, cancel_all, check_available, get_active_notification_ids, run_exit_steps,
-    set_app_badge, show, show_may_have_happened, update_after_reply, update_progress,
+    cancel, cancel_all, check_available, get_active_notification_ids,
+    has_notifications_needing_process, run_exit_steps, set_app_badge, show, show_may_have_happened,
+    update_after_reply, update_progress,
 };
 
 pub(crate) const SUPPORTED: bool = true;
@@ -38,8 +41,13 @@ pub(crate) fn splits_messages() -> bool {
 }
 
 pub(crate) fn register_app(identity: &AppIdentity) -> Result<Launch> {
-    let identity = identity.clone();
-    dispatch::queue(move || bus::set_identity(identity))?;
+    let app = identity.clone();
+    dispatch::queue(move || bus::set_identity(app))?;
+    // After the only step that can fail, so a registration the app tries again can't find this
+    // process holding the instance lock already.
+    if identity.single_instance {
+        return Ok(instance::elect(&identity.id));
+    }
     Ok(Launch::Normal)
 }
 
@@ -88,12 +96,17 @@ pub(crate) fn unregister_app(_identity: &AppIdentity) -> Result<()> {
     Ok(())
 }
 
-pub(crate) fn pause_activations(_reason: Pause) {}
+/// Clicks still come to the process that showed the notification, so only hand-offs pause.
+pub(crate) fn pause_activations(_reason: Pause) {
+    instance::pause();
+}
 
-pub(crate) fn resume_activations() {}
+pub(crate) fn resume_activations() {
+    instance::resume();
+}
 
 pub(crate) fn close_activations_if(is_idle: impl FnOnce() -> bool) -> bool {
-    is_idle()
+    instance::close_if(is_idle)
 }
 
 /// Earlier jobs' D-Bus calls were all sent before this job runs.

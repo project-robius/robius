@@ -124,6 +124,24 @@ impl Notification {
         self
     }
 
+    /// Attaches a key-value pair that interactions get where this one notification shows all of its
+    /// messages, on top of the newest message's metadata. That's with `MessageLayout::Combined`,
+    /// and with `Native` on platforms where a message has no notification of its own.
+    ///
+    /// E.g. each message can name itself as the one to open, while a notification that combines
+    /// them names the oldest.
+    #[must_use]
+    pub fn add_combined_metadata(
+        mut self,
+        key: impl Into<String>,
+        value: impl Into<String>,
+    ) -> Self {
+        self.options
+            .combined_metadata
+            .push((key.into(), value.into()));
+        self
+    }
+
     /// Adds a button or quick-reply field. Put the important ones first.
     #[must_use]
     pub fn add_action(mut self, action: Action) -> Self {
@@ -482,6 +500,8 @@ pub(crate) struct NotificationOptions {
     pub(crate) image: Option<PathBuf>,
     pub(crate) timeout: Option<Duration>,
     pub(crate) metadata: Vec<(String, String)>,
+    /// `show` moves it into `metadata`, or drops it if the messages split.
+    pub(crate) combined_metadata: Vec<(String, String)>,
     pub(crate) actions: Vec<Action>,
     pub(crate) conversation: Option<Conversation>,
     pub(crate) messages: Vec<Message>,
@@ -527,8 +547,9 @@ impl NotificationOptions {
         });
 
         // Where a notification splits, each message's metadata goes on top of this, so every
-        // message's has to fit with it.
+        // message's has to fit with it, and the newest one's with what only a combined one gets.
         let metadata_is_valid = is_valid_metadata(&self.metadata)
+            && is_valid_metadata(&self.get_combined_metadata())
             && self
                 .messages
                 .iter()
@@ -716,6 +737,23 @@ impl NotificationOptions {
             .chain(&message.metadata)
             .cloned()
             .collect()
+    }
+
+    /// What interactions with the one notification that shows all the messages carry: the newest
+    /// one's metadata minus the keys `combined_metadata` has, then those pairs.
+    pub(crate) fn get_combined_metadata(&self) -> Vec<(String, String)> {
+        let Some(message) = self.newest_message() else {
+            return self.metadata.clone();
+        };
+        let mut metadata = self.get_message_metadata(message);
+        metadata.retain(|(key, _)| {
+            !self
+                .combined_metadata
+                .iter()
+                .any(|(top_key, _)| top_key == key)
+        });
+        metadata.extend_from_slice(&self.combined_metadata);
+        metadata
     }
 }
 

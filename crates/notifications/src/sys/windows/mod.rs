@@ -69,6 +69,12 @@ pub(crate) fn run_exit_steps() {
     activator::wait_until_paused(EXIT_PAUSE_TIMEOUT);
 }
 
+/// Windows keeps the app's toasts after it exits, and with `register_app` starts it for their
+/// clicks.
+pub(crate) fn has_notifications_needing_process() -> bool {
+    false
+}
+
 pub(crate) fn init_os_thread() {
     // Every WinRT and COM object here lives in the multithreaded apartment, so none of them
     // ever needs the app's UI thread.

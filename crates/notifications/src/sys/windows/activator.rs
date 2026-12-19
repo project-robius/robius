@@ -120,7 +120,8 @@ impl Registration {
 struct Calls {
     /// Closes once our class object is revoked and no call is running, so a client still holding
     /// our activator gets refused, unless this process hands clicks on. An idle check leaves it
-    /// open until the process decides to exit.
+    /// open until the process decides to exit, and registering our class again opens it, as when
+    /// a UI handler set after the idle handler ran takes that end back.
     is_open: bool,
     running: usize,
     /// References COM holds to our activator, through any of which a click may still come.

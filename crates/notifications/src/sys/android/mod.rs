@@ -130,6 +130,11 @@ pub(crate) fn init_interaction_listener() -> Result<()> {
 
 pub(crate) fn run_exit_steps() {}
 
+/// Android keeps the app's notifications after its process ends, and starts it for them.
+pub(crate) fn has_notifications_needing_process() -> bool {
+    false
+}
+
 /// Attaches the OS thread to the JVM for good.
 pub(crate) fn init_os_thread() {
     let _ = robius_android_env::with_application_context(|_, _| ());

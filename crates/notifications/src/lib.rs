@@ -38,6 +38,7 @@ mod interaction;
 mod lazy_thread;
 mod lifetime;
 mod notification;
+mod push;
 mod schedule;
 mod settings;
 mod show;
@@ -60,11 +61,15 @@ pub use interaction::{
     set_interaction_handler, set_ui_interaction_handler, Delivery, Interaction, InteractionKind,
     UiHandlerGuard,
 };
-pub use lifetime::{on_app_exit, set_has_pending_work, set_idle_handler};
+pub use lifetime::{
+    hold_process, on_app_exit, set_has_pending_work, set_idle_handler, set_quits_when_idle,
+    ProcessHold,
+};
 pub use notification::{
     Action, LockScreenVisibility, MessageLayout, Notification, NotificationChannel, Progress,
     SemanticAction, Sound, Urgency, MAX_CONVERSATION_MESSAGES, MAX_PORTABLE_METADATA_LEN,
 };
+pub use push::{run_service_extension, set_present_pushed_while_active, PushedNotification};
 pub use settings::{NotificationSettings, PermissionOptions, SettingsScope};
 pub use show::{
     cancel, cancel_all, remove_all_conversations, remove_conversation, set_app_badge,

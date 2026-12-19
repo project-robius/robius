@@ -50,6 +50,7 @@ mod lin;
     target_arch = "wasm32"
 )))]
 use lin as sys;
+mod app_group;
 
 /// `BaseDirs` provides paths of user-invisible standard directories, following the conventions of the operating system the library is running on.
 ///
@@ -531,6 +532,32 @@ impl ProjectDirs {
     pub fn state_dir(&self) -> Option<&Path> {
         self.state_dir.as_ref().map(|p| p.as_path())
     }
+}
+
+/// Returns the path to the directory that an app shares with its extensions
+/// through the app group `group_id`.
+///
+/// An app extension, such as a notification service extension, runs in its own process
+/// with its own directories, so any data it shares with its app must live in this directory.
+///
+/// The returned value is either
+/// - `Some`, containing the group's container directory, which is created if it's missing, or
+/// - `None`, if the app isn't entitled to the group (`com.apple.security.application-groups`),
+///   if the system won't let the app use it (on macOS, a group id that the app's signature doesn't authorize),
+///   or on platforms without app groups, where all of an app's processes already share its directories.
+///
+/// On macOS, a group id is authorized if it starts with the team id of the app's signature,
+/// or if the provisioning profile embedded in the app (`Contents/embedded.provisionprofile`) lists it.
+/// From macOS 15, the system asks the user before it lets an app use an unauthorized group's directory,
+/// again at each launch, so this returns `None` for such a group without touching its directory.
+///
+/// |Platform | Value                                                     | Example                                                      |
+/// | ------- | --------------------------------------------------------- | ------------------------------------------------------------ |
+/// | iOS     | `containerURLForSecurityApplicationGroupIdentifier:`      | /private/var/mobile/Containers/Shared/AppGroup/`UUID`        |
+/// | macOS   | `$HOME`/Library/Group Containers/`group_id`               | /Users/Alice/Library/Group Containers/ABCDE12345.com.foo.bar |
+/// | Others  | –                                                         | –                                                            |
+pub fn app_group_dir(group_id: &str) -> Option<PathBuf> {
+    app_group::app_group_dir(group_id)
 }
 
 #[cfg(test)]

@@ -17,7 +17,8 @@ pub enum Error {
     InvalidAppIdentity,
     /// The user or system hasn't allowed this app to show notifications.
     PermissionDenied,
-    /// The app isn't running from an app bundle (macOS `cargo run`).
+    /// The app isn't running from an app bundle (macOS `cargo run`), or an app extension isn't
+    /// running from its `.appex` bundle.
     NoAppBundle,
     /// No notification service is running, e.g. no Linux notification daemon.
     NoService,
@@ -59,7 +60,9 @@ impl fmt::Display for Error {
                 f.write_str("the app identity is invalid, or was registered twice or too late")
             }
             Self::PermissionDenied => f.write_str("the app isn't allowed to show notifications"),
-            Self::NoAppBundle => f.write_str("the app isn't running from an app bundle"),
+            Self::NoAppBundle => {
+                f.write_str("the app isn't running from an app or extension bundle")
+            }
             Self::NoService => f.write_str("no notification service is running"),
             Self::HandlerAlreadySet => f.write_str("an interaction handler was already set"),
             Self::Unsupported => f.write_str("notifications aren't supported here"),
