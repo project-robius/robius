@@ -50,6 +50,9 @@ There's also a [status table](#platform-status-table-for-each-crate) that shows 
 * [`robius-theme`](crates/theme/): gets the system's light or dark theme, and allows you to subscribe and receive a callback whenever it changes.
   * This reads the `AppleInterfaceStyle` preference on macOS, the main `UIScreen`'s traits on iOS, `Configuration.uiMode` on Android, the `AppsUseLightTheme` registry value on Windows, and the XDG Settings portal on Linux.
   * The system reports each change, so nothing is checked on a timer. On macOS and Windows it has no dependencies at all.
+* [`robius-url-handler`](crates/url-handler/): hands your app the URLs (deep links) that the OS opens in it, e.g., links with its own URL schemes, both when they launch the app and while it runs.
+  * This uses a "get URL" Apple event on macOS, the app or scene delegate on iOS, `ACTION_VIEW` intents on Android, and command-line arguments on Windows and Linux, where a later launch hands its URLs to the running instance.
+  * It also tells whether a scheme's URLs open in this very app, e.g., for a login's redirect in the browser.
 * [`robius-web-auth-session`](crates/web_auth_session/): runs an OAuth/SSO login process in the OS's own in-app browser session, and then sends the result back to your app.
   * Currently this is for iOS only, based on `ASWebAuthenticationSession`. There's no other safe/supported way to do web login on iOS, because otherwise iOS will suspend your app while showing the browser.
 
@@ -69,6 +72,7 @@ Symbol legend: ✅ fully supported · ⚠️ partial, or has issues · 🚧 unde
 | [`robius-share`](crates/share/) | ✅ `NSSharingServicePicker` | ✅ `UIActivityViewController` | ✅ `ACTION_SEND` / `ACTION_SEND_MULTIPLE` via `Intent.createChooser` | ✅ WinRT Share UI (`DataTransferManager`) | ✅ XDG portal "Open With" chooser (`OpenURI` / `OpenFile`), or its `SaveFiles` dialog for multi-item payloads; `xdg-open` fallback |
 | [`robius-speech`](crates/speech/) | ✅ `SFSpeechRecognizer` + `AVAudioEngine` | ✅ `SFSpeechRecognizer` + `AVAudioEngine` | ✅ `SpeechRecognizer` (needs an installed recognition service) | ✅ SAPI dictation (needs an installed speech language) | ❌ no OS-native speech-to-text service exists |
 | [`robius-theme`](crates/theme/) | ✅ `AppleInterfaceStyle` preference + `AppleInterfaceThemeChangedNotification` | ✅ `UIScreen` traits + `registerForTraitChanges` (`traitCollectionDidChange` before iOS 17) | ✅ `Configuration.uiMode` + `ComponentCallbacks` | ✅ `AppsUseLightTheme` registry value + `RegNotifyChangeKeyValue` | ✅ XDG Settings portal (`color-scheme`) |
+| [`robius-url-handler`](crates/url-handler/) | ✅ "get URL" Apple events (`NSAppleEventManager`), universal links via the app delegate | ✅ app delegate's `application:openURL:options:`, or the scene delegate's URL contexts, and universal links | ✅ `ACTION_VIEW` intents to the app's activity (with Makepad) | ✅ command-line arguments, handed to the running instance through a message window | ✅ command-line arguments, handed to the running instance through a socket |
 | [`robius-web-auth-session`](crates/web_auth_session/) | ❌ not supported | ✅ `ASWebAuthenticationSession` | 🚧 planned (custom chrome tabs) | ❌ not supported | ❌ not supported |
 
 
@@ -92,6 +96,7 @@ On Android, most crates support API Level 26 and up (Android 8.0), but we're alw
 | `robius-push` | 1.77 | 26 |
 | `robius-share` | 1.77 | 26 |
 | `robius-theme` | 1.77 | 26 |
+| `robius-url-handler` | 1.77 | None |
 | `robius-web-auth-session` | 1.71 | Unsupported |
 
 
@@ -102,6 +107,7 @@ Any thread can call the functions in `robius` crates, though a few have rules of
 * `robius-notifications`' `register_app()` comes first, once, before any window (on Apple platforms, before launch finishes), on the thread that will create the windows.
 * `robius-notifications` runs its handlers and callbacks on a thread of its own, one at a time, so none may wait for another. Dropping its `UiHandlerGuard` on any other thread, such as the main thread, waits for a UI handler call in progress, so don't drop it on a thread that handler may be waiting for.
 * `robius-push`'s `init()` comes first, once per process, as early as possible (Makepad: in `AppMain::init_process`), since the OS may start the app just to deliver a push. Its handler runs on an arbitrary thread and must return quickly. Hand its messages and endpoint changes to the app's own thread or runtime rather than to the UI, which such a process may not have.
+* `robius-url-handler`'s `register()` comes first, once, before any window (on Apple platforms, before launch finishes), on the thread that will create the windows, and before `robius-notifications`' `register_app()`, since that one takes a later launch over without its URLs. Its handlers run on whatever thread a URL arrives on.
 * On Android and Windows, a `robius-location` `Manager` isn't `Send`, so it stays on the thread that created it.
 * On Linux, if any crate in the app turns on zbus's `tokio` feature, don't call `robius` crates, or wait for their callbacks, from a D-Bus method that zbus's blocking API serves: some calls, e.g., into `robius-haptics` or `robius-location`, can hang there.
 

@@ -1,42 +1,92 @@
 [package]
 name = "robius-url-handler"
-version = "0.1.0"
-edition = "2021"
+version.workspace = true
+edition.workspace = true
+rust-version = "1.77.0"
 authors = [
     "Klim Tsoutsman <klim@tsoutsman.com>",
     "Kevin Boos <kevinaboos@gmail.com>",
     "Project Robius Maintainers",
 ]
-description = "Rust abstractions for registering application URL handlers"
+description = "Rust abstractions for receiving the URLs (deep links) that the OS opens in an app, across multiple platforms"
 documentation = "https://docs.rs/robius-url-handler"
-homepage = "https://robius.rs/"
-keywords = ["uri", "deep-link", "intent"]
-categories = ["os", "api-bindings"]
-license = "MIT"
+homepage.workspace = true
+keywords = ["robius", "url", "deep-link", "uri", "intent"]
+categories.workspace = true
+license.workspace = true
+repository.workspace = true
 readme = "README.md"
-repository = "https://github.com/project-robius/robius-url-handler"
+
+
+[features]
+## Logs failures that no caller hears about, through the `log` crate.
+log = ["dep:log"]
+
 
 [dependencies]
-cfg-if = "1.0.0"
+cfg-if.workspace = true
+log = { workspace = true, optional = true }
 
-[target.'cfg(target_os = "macos")'.dependencies.objc2]
-version = "0.5.2"
-default-features = false
 
-[target.'cfg(target_os = "macos")'.dependencies.objc2-foundation]
-version = "0.2.2"
-features = [
-    # We currently roll our own version of the following structs because they don't have all the required functionality.
-    # See the comment in sys::macos::objc2 for more details.
-    # "NSAppleEventManager",
-    # "NSAppleEventDescriptor",
+[target.'cfg(target_os = "android")'.dependencies]
+jni.workspace = true
+robius-android-env.workspace = true
+
+
+[target.'cfg(any(target_os = "ios", target_os = "macos"))'.dependencies]
+dispatch2 = { workspace = true, features = ["objc2"] }
+objc2.workspace = true
+objc2-foundation = { workspace = true, features = [
+    "NSArray",
+    "NSBundle",
+    "NSDictionary",
+    "NSEnumerator",
+    "NSNotification",
+    "NSObjCRuntime",
+    "NSObject",
+    "NSSet",
     "NSString",
     "NSURL",
-]
+    "NSUserActivity",
+    "block2",
+] }
+block2.workspace = true
 
-[target.'cfg(target_os = "windows")'.dependencies.windows]
-version = "0.57.0"
-features = [
-    "ApplicationModel_Activation",
-    "ApplicationModel_Core",
-]
+
+[target.'cfg(target_os = "ios")'.dependencies]
+objc2-ui-kit = { workspace = true, features = [
+    "UIApplication",
+    "UIResponder",
+    "UIScene",
+] }
+
+
+[target.'cfg(target_os = "macos")'.dependencies]
+objc2-app-kit = { workspace = true, features = [
+    "NSApplication",
+    "NSResponder",
+    "NSWorkspace",
+] }
+objc2-foundation = { workspace = true, features = [
+    "NSAppleEventDescriptor",
+    "NSAppleEventManager",
+] }
+
+
+## OHOS reports itself as Linux, but has none of the desktop's launchers or runtime folders.
+[target.'cfg(all(target_os = "linux", not(target_env = "ohos")))'.dependencies]
+libc.workspace = true
+
+
+[target.'cfg(target_os = "windows")'.dependencies]
+windows = { workspace = true, features = [
+    "Win32_Foundation",
+    ## For the message window's class.
+    "Win32_Graphics_Gdi",
+    "Win32_Security",
+    "Win32_System_DataExchange",
+    "Win32_System_LibraryLoader",
+    "Win32_System_Threading",
+    "Win32_UI_Shell",
+    "Win32_UI_WindowsAndMessaging",
+] }
