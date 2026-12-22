@@ -15,7 +15,7 @@ use jni::{
     JNIEnv,
 };
 
-pub(crate) use self::completion::CompletionInner;
+pub(crate) use self::{completion::CompletionInner, job::begin_work};
 use super::Scheduling;
 use crate::{
     callback::Callback,
@@ -100,12 +100,7 @@ pub(crate) fn init_interaction_listener() -> Result<()> {
             intent::ACTION_INTERACTION
         );
     }
-    if !robius_android_env::register_job_handler(job::PENDING_WORK_JOB_ID, job::on_job) {
-        log_warn!(
-            "something else already handles job {:#x}",
-            job::PENDING_WORK_JOB_ID
-        );
-    }
+    job::register_handlers();
     dispatch::submit(|| {
         // In fallback mode, a tap may have started the activity before we were listening.
         let checked = with_java(ContextKind::Activity, |env, activity, class| {

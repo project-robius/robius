@@ -53,7 +53,7 @@ use std::{
     sync::{Mutex, MutexGuard, PoisonError},
 };
 
-pub use completion::Completion;
+pub use completion::{begin_work, Completion};
 pub use conversation::{Conversation, Message, Person};
 pub use error::{Error, Result};
 pub use identity::{get_launch, register_app, unregister_app, AppIdentity, Launch};

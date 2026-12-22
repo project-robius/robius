@@ -44,7 +44,7 @@ use objc2_user_notifications::{
     UNUserNotificationCenter, UNUserNotificationCenterDelegate,
 };
 
-pub(crate) use completion::CompletionInner;
+pub(crate) use completion::{begin_work, CompletionInner};
 pub(crate) use extension::{run_service_extension, PushedInner};
 #[cfg(target_os = "macos")]
 pub(crate) use launch::is_launch_pending;

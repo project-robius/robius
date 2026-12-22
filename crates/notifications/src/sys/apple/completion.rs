@@ -1,5 +1,6 @@
 //! What an Apple `Completion` holds until the app is done: UN's completion handler, on iOS some
-//! background time or the pending-work task, and the unfinished notice.
+//! background time or the pending-work task, and the unfinished notice. The app's own work only
+//! has the background time and the notice.
 
 use std::sync::{Arc, Mutex};
 #[cfg(target_os = "ios")]
@@ -41,6 +42,13 @@ const NOTICE_PUSH_BACK_INTERVAL: Duration = Duration::from_secs(5);
 /// The most an expiration handler waits on UN, since iOS gives the handler only a second or so.
 #[cfg(target_os = "ios")]
 const EXPIRY_WAIT_BUDGET: Duration = Duration::from_millis(500);
+
+/// Asks iOS for background time to finish the app's own work, which macOS apps don't need.
+pub(crate) fn begin_work() -> CompletionInner {
+    let inner = CompletionInner::default();
+    autoreleasepool(|_| inner.begin_background_task());
+    inner
+}
 
 /// What a `Completion` holds here; dropping it releases the hold.
 #[derive(Default)]
@@ -88,6 +96,11 @@ impl CompletionInner {
     // Desktop apps aren't suspended, so there's no time to ask for.
     #[cfg(not(target_os = "ios"))]
     fn begin_background_task(&self) {}
+
+    #[cfg(not(target_os = "ios"))]
+    pub(crate) fn has_expired(&self) -> bool {
+        false
+    }
 
     // Desktop apps keep running, so the notice never shows.
     #[cfg(not(target_os = "ios"))]
@@ -204,14 +217,19 @@ impl CompletionInner {
         inner
     }
 
-    /// Asks iOS for time to finish, since it suspends the app as soon as UN's handler runs.
+    pub(crate) fn has_expired(&self) -> bool {
+        lock(&self.state).is_expired
+    }
+
+    /// Asks iOS for time to finish, since it suspends the app as soon as UN's handler runs, or a
+    /// few seconds after the user leaves it.
     fn begin_background_task(&self) {
         let Some(app) = super::get_shared_application() else {
             return;
         };
         let state = Arc::clone(&self.state);
         let on_expiry = RcBlock::new(move || expire(&state));
-        // UN may call the delegate off the main thread, and Apple documents
+        // UN may call the delegate off the main thread, and so may the app, and Apple documents
         // `beginBackgroundTaskWithName:expirationHandler:` and `endBackgroundTask:` as safe to
         // call from a non-main thread. They're all that `app` gets here, since the rest of it is
         // main-thread-only.

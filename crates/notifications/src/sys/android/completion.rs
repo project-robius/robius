@@ -27,6 +27,8 @@ pub(super) enum Hold {
     KeepAlive(Box<dyn KeepAliveHandle>),
     /// The pending-work job this process runs.
     Job(Box<dyn JobHandle>),
+    /// A share in the job for the app's own work, which ends with the last one.
+    AppWork,
     /// Our runtime receiver's broadcast: a fallback-mode button's, or the scheduling alarm's.
     Broadcast(GlobalRef),
 }
@@ -47,6 +49,8 @@ impl CompletionInner {
         match &hold {
             Hold::KeepAlive(keep_alive) => keep_alive.on_expiring(on_expiring),
             Hold::Job(job) => job.on_stopping(on_expiring),
+            // The job they share tells each of them.
+            Hold::AppWork => {}
             Hold::None | Hold::Broadcast(_) => {}
         }
         Self {
@@ -93,6 +97,10 @@ impl CompletionInner {
 
     pub(super) fn expiry(&self) -> Arc<Expiry> {
         self.expiry.clone()
+    }
+
+    pub(crate) fn has_expired(&self) -> bool {
+        lock(&self.expiry.0).has_expired
     }
 
     /// On the OS thread: builds `notice` now, so the OS taking the time back only has to queue it.
@@ -150,6 +158,7 @@ impl Drop for CompletionInner {
         lock(&self.expiry.0).notice = None;
         match self.hold.take() {
             Some(Hold::Job(job)) => job::finish(job),
+            Some(Hold::AppWork) => job::end_app_work(&self.expiry),
             // Finishes the broadcast, and frees the expiry callback Java didn't run.
             Some(Hold::Broadcast(broadcast)) => {
                 let finished = with_java(ContextKind::Application, |env, _, class| {

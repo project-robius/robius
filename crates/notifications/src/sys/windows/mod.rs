@@ -190,11 +190,20 @@ pub(crate) fn run_after_os_effects(then: Box<dyn FnOnce() + Send>) {
     then();
 }
 
+/// Nothing suspends a desktop app, so there's no time to ask for.
+pub(crate) fn begin_work() -> CompletionInner {
+    CompletionInner::default()
+}
+
 /// Windows doesn't hold an app's process for an interaction, so there's nothing to release.
 #[derive(Default)]
 pub(crate) struct CompletionInner {}
 
 impl CompletionInner {
+    pub(crate) fn has_expired(&self) -> bool {
+        false
+    }
+
     pub(crate) fn set_unfinished_notice(&self, _notice: NotificationOptions) {}
 
     pub(crate) fn clear_unfinished_notice(&self) {}

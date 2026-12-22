@@ -153,12 +153,22 @@ pub(crate) fn run_after_os_effects(then: Box<dyn FnOnce() + Send>) {
     then();
 }
 
+/// Asks the OS for time to finish the app's own work; safe from any thread.
+pub(crate) fn begin_work() -> CompletionInner {
+    CompletionInner::default()
+}
+
 /// What a `Completion` holds here; dropping it releases the hold. It's `Send + Sync`, since the
 /// OS thread prepares its notice while the app still holds the `Completion`.
 #[derive(Default)]
 pub(crate) struct CompletionInner {}
 
 impl CompletionInner {
+    /// Whether the OS took the time back before this dropped.
+    pub(crate) fn has_expired(&self) -> bool {
+        false
+    }
+
     /// On the OS thread: prepares `notice`, to show if this hold expires before it drops.
     pub(crate) fn set_unfinished_notice(&self, _notice: NotificationOptions) {}
 

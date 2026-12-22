@@ -354,8 +354,9 @@ public final class Notifications {
         context.startActivity(intent);
     }
 
-    public static void setPendingWork(Context context, int jobId, boolean hasPendingWork) {
-        PendingWork.set(context, jobId, hasPendingWork);
+    public static void setJob(Context context, int jobId, boolean isScheduled,
+            boolean resumesApp) {
+        Jobs.set(context, jobId, isScheduled, resumesApp);
     }
 
     /* Wakes the scheduler at `time`, in ms since the epoch, even from Doze. */
