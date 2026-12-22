@@ -484,6 +484,15 @@ window and end once nothing is left to do:
   `register_app` returned `Launch::Exit`), so the work came too late. It's
   cheap and safe on any thread. On Android and iOS it keeps nothing running,
   since there the OS's time for the work does (a `Completion`, a push's hold).
+- `begin_work()` asks the OS for time to finish work of the app's own, like
+  sending the message that the user wrote just before leaving the app. Call it
+  as the app goes to the background, or once such work comes up there, and drop
+  the `Completion` it returns when that's done. An unfinished notice on it tells
+  the user what wasn't, and `Completion::has_expired` says whether the OS took
+  the time back. iOS gives an app about 30 seconds, where it otherwise gets
+  about 5, and Android a minute or more (with Makepad, see Android
+  integration). Desktop apps keep running anyway, so there it only keeps a
+  background launch from ending.
 - `set_has_pending_work(true)` tells the OS the app has notification work it
   couldn't finish (e.g. a reply without a network). Android runs a job for it
   that survives reboots (with Makepad, see Android integration), iOS a
@@ -761,9 +770,9 @@ all non-exported. The UI toolkit names the classes that fill them at runtime
 since Makepad doesn't initialize `ndk-context`. Other toolkits don't. Without
 the receiver or the router, the crate falls back to the app's launcher
 activity: taps, replies and foreground buttons open the app, and background
-buttons only reach a running process. Without the job service,
-`set_has_pending_work` can't start the app again, so no `ResumeWork` comes:
-check for unfinished work when the app starts.
+buttons only reach a running process. Without the job service, `begin_work`
+keeps nothing running, and `set_has_pending_work` can't start the app again, so
+no `ResumeWork` comes: check for unfinished work when the app starts.
 
 Asking for permission needs the app's current `Activity`, and so does the
 fallback's check for a tap that started the app. Makepad provides it. An app
@@ -843,7 +852,8 @@ enabled, so Android 13 and newer never show the prompt.
 - In fallback mode, taps, quick replies and conversation shortcuts reach a
   running activity only if it calls `setIntent()` in `onNewIntent` (Makepad's
   does).
-- The job id `0x524E5057` belongs to this crate; don't use it for other jobs.
+- The job ids `0x524E5057` and `0x524E4157` belong to this crate; don't use
+  them for other jobs.
 - Posts are paced under Android's 5-per-second limit, and at its 50-per-app cap
   the least recently posted notification makes room. When more than about 30
   scheduled ones fall due at once (each new group's summary counts, and slow
