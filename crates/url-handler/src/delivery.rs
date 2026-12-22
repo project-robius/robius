@@ -10,18 +10,18 @@ type WakeHandler = Arc<dyn Fn() + Send + Sync>;
 struct Delivery {
     handler: Option<Handler>,
     wake_handler: Option<WakeHandler>,
-    /// URLs that came before the handler, or while `set_handler` hands it the earlier ones, in
+    /// URLs that came before the handler, or while `set_handler` passes it the earlier ones, in
     /// the order they came.
     waiting: VecDeque<OpenedUrl>,
-    /// Set while `set_handler` hands the waiting URLs over, so a new one waits its turn.
-    is_handing_over: bool,
+    /// Set while `set_handler` passes on the waiting URLs, so a new one waits its turn.
+    is_passing_waiting: bool,
 }
 
 static DELIVERY: Mutex<Delivery> = Mutex::new(Delivery {
     handler: None,
     wake_handler: None,
     waiting: VecDeque::new(),
-    is_handing_over: false,
+    is_passing_waiting: false,
 });
 
 /// Sets the handler that gets each URL the OS opens in the app, replacing any earlier one.
@@ -38,15 +38,15 @@ pub fn set_handler(handler: impl Fn(OpenedUrl) + Send + Sync + 'static) {
     let handler: Handler = Arc::new(handler);
     let mut delivery = lock(&DELIVERY);
     delivery.handler = Some(handler.clone());
-    if delivery.is_handing_over {
-        // The other call hands the waiting URLs over, now to this handler.
+    if delivery.is_passing_waiting {
+        // The other call passes on the waiting URLs, now to this handler.
         return;
     }
-    delivery.is_handing_over = true;
+    delivery.is_passing_waiting = true;
     loop {
         let waiting = mem::take(&mut delivery.waiting);
         if waiting.is_empty() {
-            delivery.is_handing_over = false;
+            delivery.is_passing_waiting = false;
             return;
         }
         let handler = delivery.handler.clone().unwrap_or_else(|| handler.clone());
@@ -75,11 +75,11 @@ pub fn set_wake_handler(wake_handler: impl Fn() + Send + Sync + 'static) {
     }
 }
 
-/// Hands `url` to the app's handler, or keeps it until there is one.
+/// Passes `url` to the app's handler, or keeps it until there is one.
 pub(crate) fn deliver(url: OpenedUrl) {
     let mut delivery = lock(&DELIVERY);
     let handler = match &delivery.handler {
-        Some(handler) if !delivery.is_handing_over => handler.clone(),
+        Some(handler) if !delivery.is_passing_waiting => handler.clone(),
         Some(_) => {
             delivery.waiting.push_back(url);
             return;

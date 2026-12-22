@@ -564,9 +564,9 @@ if robius_notifications::register_app(identity)? == Launch::Exit {
   Windows, it takes over clicks then too). The hand-off itself is quick,
   unless the running process is frozen (in a debugger, or while a crash dump
   is written), which `register_app` then waits out, logging after 5 s on Linux
-  that it waits. The hand-off doesn't carry the launch's arguments, so for a
-  launch with URLs (deep links), call `robius-url-handler`'s `register` first,
-  which hands them over.
+  that it waits. `register_app` doesn't pass on the launch's arguments, so for
+  a launch with URLs (deep links), call `robius-url-handler`'s `register`
+  first, which does.
 - On Windows the crate also takes the app's icon from the executable. An MSIX
   package's manifest names the app and its icon instead; pass its
   `ToastActivatorCLSID` to `set_activator_clsid` (see App packaging

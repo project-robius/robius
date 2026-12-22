@@ -50,19 +50,19 @@ use crate::{args, catch_panic, delivery, hash_fnv1a, AppUrls, Error, Launch, Ope
 
 /// How long a launch waits for the running instance to take its URLs, or to exit.
 const ELECTION_WAIT: Duration = Duration::from_secs(30);
-/// A pause between hand-offs that didn't go through.
+/// A pause between requests that didn't go through.
 const RETRY_DELAY: Duration = Duration::from_millis(100);
-/// How long a launch waits for the running instance to answer one hand-off.
+/// How long a launch waits for the running instance to answer one request.
 const ANSWER_WAIT_MS: u32 = 5_000;
 /// Marks our `WM_COPYDATA` messages, among others a window may get.
-const HAND_OFF_TAG: usize = 0x5255_524C;
+const REQUEST_TAG: usize = 0x5255_524C;
 /// The running instance's answer to URLs it took.
 const TAKEN: isize = 1;
-/// A hand-off is this line, then a `url=` line for each URL. A process ignores lines it doesn't
+/// A request is this line, then a `url=` line for each URL. A process ignores lines it doesn't
 /// know, so later versions can add their own.
-const HAND_OFF_HEADER: &str = "robius-url-handler hand-off\n";
+const REQUEST_HEADER: &str = "robius-url-handler request\n";
 const URL_KEY: &str = "url=";
-const MAX_HAND_OFF_LEN: usize = 256 * 1024;
+const MAX_REQUEST_LEN: usize = 256 * 1024;
 
 /// Set once the app exits, which refuses later launches' URLs.
 static IS_EXITING: AtomicBool = AtomicBool::new(false);
@@ -126,13 +126,13 @@ pub(crate) fn register(urls: &AppUrls) -> Result<Launch> {
             take_over_later(names, mutex, primary.process_id);
             return Ok(Launch::Normal);
         }
-        match hand_off(&primary, &to_open) {
+        match pass_to_running_instance(&primary, &to_open) {
             Ok(true) => return Ok(Launch::Exit),
             // It refused, as it's exiting.
             Ok(false) => {}
             Err(error) => {
                 if !has_logged_failure {
-                    log_warn!("couldn't hand this launch's URLs to the running instance: {error}");
+                    log_warn!("couldn't pass this launch's URLs to the running instance: {error}");
                     has_logged_failure = true;
                 }
             }
@@ -202,27 +202,27 @@ fn find_primary(names: &Names) -> Option<Primary> {
     (process_id != 0 && !is_ours).then_some(Primary { window, process_id })
 }
 
-/// Hands `urls` to the running instance, and returns whether it took them.
-fn hand_off(primary: &Primary, urls: &[String]) -> Result<bool> {
+/// Passes `urls` to the running instance, and returns whether it took them.
+fn pass_to_running_instance(primary: &Primary, urls: &[String]) -> Result<bool> {
     // The shell let this launch come forward, and this lets the running instance do so instead.
     // It fails harmlessly for a launch that may not.
     // SAFETY: takes a process id.
     let _ = unsafe { AllowSetForegroundWindow(primary.process_id) };
-    let mut hand_off = HAND_OFF_HEADER.to_owned();
+    let mut request = REQUEST_HEADER.to_owned();
     for url in urls {
-        hand_off.push_str(URL_KEY);
-        hand_off.push_str(url);
-        hand_off.push('\n');
+        request.push_str(URL_KEY);
+        request.push_str(url);
+        request.push('\n');
     }
-    if hand_off.len() > MAX_HAND_OFF_LEN {
+    if request.len() > MAX_REQUEST_LEN {
         return Err(Error::Platform(
-            "this launch's URLs are too long to hand over".to_owned(),
+            "this launch's URLs are too long to pass to the running instance".to_owned(),
         ));
     }
     let data = COPYDATASTRUCT {
-        dwData: HAND_OFF_TAG,
-        cbData: hand_off.len() as u32,
-        lpData: hand_off.as_ptr().cast_mut().cast(),
+        dwData: REQUEST_TAG,
+        cbData: request.len() as u32,
+        lpData: request.as_ptr().cast_mut().cast(),
     };
     let mut answer = 0usize;
     // SAFETY: `data` and the bytes it points to live until the call returns, and the receiving
@@ -345,7 +345,7 @@ fn create_window(class: &HSTRING) -> Result<HWND> {
             windows::core::Error::from(error.to_hresult())
         )));
     }
-    // A launch without admin rights hands its URLs to an instance that has them, which Windows
+    // A launch without admin rights passes its URLs to an instance that has them, which Windows
     // would otherwise refuse.
     // SAFETY: our own window.
     let _ = unsafe { ChangeWindowMessageFilterEx(window, WM_COPYDATA, MSGFLT_ALLOW, None) };
@@ -375,7 +375,7 @@ unsafe extern "system" fn window_proc(
         WM_COPYDATA => {
             // Nothing may unwind into the OS, which calls this.
             // SAFETY: Windows passes the data, valid during this call.
-            let answer = catch_panic(|| unsafe { take_hand_off(lparam) }).unwrap_or(0);
+            let answer = catch_panic(|| unsafe { take_request(lparam) }).unwrap_or(0);
             LRESULT(answer)
         }
         WM_CLOSE => {
@@ -398,20 +398,20 @@ unsafe extern "system" fn window_proc(
 ///
 /// # Safety
 /// `lparam` must be a `WM_COPYDATA` message's, during its handling.
-unsafe fn take_hand_off(lparam: LPARAM) -> isize {
+unsafe fn take_request(lparam: LPARAM) -> isize {
     // SAFETY: the caller passes the message's data.
     let Some(data) = (unsafe { (lparam.0 as *const COPYDATASTRUCT).as_ref() }) else {
         return 0;
     };
     let len = data.cbData as usize;
-    if data.dwData != HAND_OFF_TAG || len > MAX_HAND_OFF_LEN || data.lpData.is_null() {
+    if data.dwData != REQUEST_TAG || len > MAX_REQUEST_LEN || data.lpData.is_null() {
         return 0;
     }
     // SAFETY: Windows copied `cbData` bytes there for this call.
     let bytes = unsafe { slice::from_raw_parts(data.lpData.cast::<u8>(), len) };
     let Some(fields) = str::from_utf8(bytes)
         .ok()
-        .and_then(|hand_off| hand_off.strip_prefix(HAND_OFF_HEADER))
+        .and_then(|request| request.strip_prefix(REQUEST_HEADER))
     else {
         return 0;
     };

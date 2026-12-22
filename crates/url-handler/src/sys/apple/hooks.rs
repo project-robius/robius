@@ -1,4 +1,4 @@
-//! Our delegate methods, added to the app's delegate classes at runtime. The OS hands URLs only
+//! Our delegate methods, added to the app's delegate classes at runtime. The OS passes URLs only
 //! to the app's (or scene's) delegate, and a toolkit's own delegate (Makepad's, say) doesn't pass
 //! them on. Where a class already has one of these methods, ours replaces it and calls it too,
 //! and where the delegate forwarded such calls to another object (as SwiftUI's does), ours
@@ -139,7 +139,7 @@ pub(super) unsafe fn find_next(this: *mut AnyObject, cmd: Sel) -> Option<Next> {
     let target: Option<Retained<AnyObject>> =
         unsafe { msg_send![this, forwardingTargetForSelector: cmd] };
     let target = target?;
-    // Not back to a delegate with our methods, which would hand the call on again.
+    // Not back to a delegate with our methods, which would pass the call on again.
     let is_elsewhere = !ptr::eq(&*target, this)
         && responds_to(&target, cmd)
         && !is_kind_of(&target, hooked_class.0);

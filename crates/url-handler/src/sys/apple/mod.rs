@@ -1,4 +1,4 @@
-//! iOS and macOS, where the OS hands URLs to the running app itself: as Apple events on macOS,
+//! iOS and macOS, where the OS passes URLs to the running app itself: as Apple events on macOS,
 //! and to the app or scene delegate on iOS. Universal links come to the delegate on both.
 
 mod hooks;
@@ -30,8 +30,8 @@ pub(crate) fn opens_this_app(scheme: &str) -> Result<bool> {
 /// The OS keeps a single instance itself.
 pub(crate) fn on_app_exit() {}
 
-/// Hands the app `url`, if there is one and it isn't a file, which the app's own delegate opens as
-/// a document. Returns whether it did.
+/// Passes `url` to the app, if there is one and it isn't a file, which the app's own delegate
+/// opens as a document. Returns whether it did.
 fn deliver_url(url: Option<&NSURL>) -> bool {
     let Some(url) = url.filter(|url| !url.isFileURL()) else {
         return false;
@@ -43,7 +43,7 @@ fn deliver_url(url: Option<&NSURL>) -> bool {
     true
 }
 
-/// Hands the app the URL of `activity` if it's a universal link (or Handoff from a browser on
+/// Passes the URL of `activity` to the app if it's a universal link (or Handoff from a browser on
 /// one of the app's associated domains). Returns whether it was.
 fn deliver_user_activity(activity: Option<&NSUserActivity>) -> bool {
     let Some(activity) = activity else {

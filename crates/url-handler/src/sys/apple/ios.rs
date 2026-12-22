@@ -1,4 +1,4 @@
-//! iOS: UIKit hands a URL that opens the app to the app delegate, or with scenes (iOS 13 and
+//! iOS: UIKit passes a URL that opens the app to the app delegate, or with scenes (iOS 13 and
 //! later) to the scene delegate, both when it launches the app for it and while it runs.
 //! Universal links come there too, as user activities.
 
@@ -121,7 +121,7 @@ fn observe_launch() {
 }
 
 /// Hooks each scene's delegate as it connects, for one the Info.plist doesn't name, e.g. one the
-/// app delegate configures in code. The scene that connects first may have handed its URL over
+/// app delegate configures in code. The scene that connects first may have passed its URL on
 /// by then, so prefer naming the class in the Info.plist.
 fn observe_scenes() {
     static OBSERVE: Once = Once::new();
@@ -474,7 +474,7 @@ unsafe extern "C-unwind" fn scene_continue_user_activity(
     unsafe { pass_on_two(this, cmd, scene, activity) };
 }
 
-/// Hands a call that takes two objects on, after ours.
+/// Passes on a call that takes two objects, after ours.
 ///
 /// # Safety
 /// The arguments must be the call's, for a method taking two objects.
@@ -494,7 +494,7 @@ unsafe fn pass_on_two(
     unsafe { send(receiver, cmd, first, second) };
 }
 
-/// Hands the app the URL of each UIOpenURLContext in `contexts`, a set.
+/// Passes the app the URL of each UIOpenURLContext in `contexts`, a set.
 fn deliver_url_contexts(contexts: Option<&AnyObject>) {
     for context in get_set_items(contexts) {
         // SAFETY: `URL` takes nothing and returns the context's NSURL.

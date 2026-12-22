@@ -1,7 +1,7 @@
 //! Prints each URL that opens this example (Windows and Linux).
 //!
 //! Register the `robius-example` scheme for the built example, then run it once and leave it
-//! running. Each later `hello_world robius-example:hi` hands its URL to that first instance and
+//! running. Each later `hello_world robius-example:hi` passes its URL to that first instance and
 //! exits, as opening a `robius-example:` link in a browser does.
 //!
 //! On Apple platforms and Android, URLs only reach an app bundle or package whose Info.plist or

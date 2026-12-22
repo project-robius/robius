@@ -63,7 +63,7 @@ pub struct AppUrls {
 impl AppUrls {
     /// The URLs of the app with this `id`.
     ///
-    /// The id names the app where a later launch hands its URLs to the running instance (Windows
+    /// The id names the app where a later launch passes its URLs to the running instance (Windows
     /// and Linux), e.g. `org.example.App`. Use the same id as for other `robius` crates, e.g.
     /// `robius-notifications`' `AppIdentity`. It's at most 128 characters, with no whitespace,
     /// control characters or any of `<>:"/\|?*`, and doesn't end with a dot.
@@ -78,9 +78,9 @@ impl AppUrls {
     /// `myapp:open?item=1` or `myapp://open`.
     ///
     /// On Windows and Linux, the OS passes a URL it opens in the app as a command-line argument,
-    /// so an argument with one of these schemes is a URL to open. Elsewhere the OS hands URLs
-    /// over itself, and this list isn't needed, though it doesn't hurt. Either way, the app has
-    /// to be registered for its schemes (see the README's App packaging requirements).
+    /// so an argument with one of these schemes is a URL to open. Elsewhere the OS passes URLs to
+    /// the running app itself, and this list isn't needed, though it doesn't hurt. Either way, the
+    /// app has to be registered for its schemes (see the README's App packaging requirements).
     pub fn add_scheme(mut self, scheme: impl Into<String>) -> Self {
         self.schemes.push(scheme.into().to_ascii_lowercase());
         self
@@ -166,10 +166,10 @@ static IS_REGISTERED: AtomicBool = AtomicBool::new(false);
 /// Call it once per process, as early as possible and before any window, on the thread that will
 /// make the windows (Makepad: in `AppMain::init_process`): on Apple platforms before launch
 /// finishes, or the URL that launched the app is lost, and on Windows and Linux before any other
-/// crate's single-instance hand-off (e.g. `robius-notifications`' `register_app`), since that
+/// crate's single-instance check (e.g. `robius-notifications`' `register_app`), since that
 /// one would take the launch without its URLs.
 ///
-/// On Windows and Linux, a launch with URLs among its arguments hands them to the instance that
+/// On Windows and Linux, a launch with URLs among its arguments passes them to the instance that
 /// already runs, and gets [`Launch::Exit`] once that one took them. Exit then, before showing
 /// anything. Other launches go on, and the first one takes later launches' URLs.
 ///

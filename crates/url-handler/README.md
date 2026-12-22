@@ -4,11 +4,12 @@
 [![Docs](https://docs.rs/robius-url-handler/badge.svg)](https://docs.rs/robius-url-handler/latest/robius_url_handler/)
 [![Project Robius Matrix Chat](https://img.shields.io/matrix/robius-general%3Amatrix.org?server_fqdn=matrix.org&style=flat&logo=matrix&label=Project%20Robius%20Matrix%20Chat&color=B7410E)](https://matrix.to/#/#robius:matrix.org)
 
-`robius-url-handler` hands your app the URLs (deep links) that the OS opens in it: links with
-your app's own URL schemes, like `myapp:open?item=1`, or the web links it's verified for
-(universal links, Android app links). They arrive both when they launch the app and while it
-runs, on Android, iOS, macOS, Windows and Linux. On Windows and Linux, where each such URL starts
-a new process, that process hands its URLs to the instance that already runs and exits.
+`robius-url-handler` passes in URLs (like deep links) that the OS/platform wants to open in your
+app. This includes links with your app's own custom URL schemes, like `myapp:open?item=1`, and the
+web links it's verified for (universal links, Android app links), both when the OS launches the
+app and also while it's already running. It works on Android, iOS, macOS, Windows and Linux. On
+Windows and Linux, where each such URL starts a new process, that process passes its URLs to the
+instance that's already running, and then exits.
 
 ```rust,no_run
 use robius_url_handler::{AppUrls, Launch};
@@ -25,14 +26,14 @@ robius_url_handler::set_wake_handler(|| println!("show the UI, which sets the ha
 
 // Once the UI exists. Earlier URLs come right away, later ones as they arrive.
 robius_url_handler::set_handler(|opened| {
-    // Hand it to the UI thread (Makepad: `Cx::post_action`) and bring the window forward
+    // Pass it to the UI thread (Makepad: `Cx::post_action`) and bring the window forward
     // with `opened.activation_token`.
     println!("open {}", opened.url);
 });
 # Ok::<(), robius_url_handler::Error>(())
 ```
 
-Call `on_app_exit()` as the app exits, so that later launches stop handing their URLs to it.
+Call `on_app_exit()` as the app exits, so that later launches stop passing their URLs to it.
 
 ## How URLs arrive
 
@@ -41,8 +42,8 @@ Call `on_app_exit()` as the app exits, so that later launches stop handing their
 | macOS | a "get URL" Apple event, right after launch | the same Apple event |
 | iOS | the app delegate's `application:openURL:options:`, or with scenes, the connection options of the scene delegate's `scene:willConnectToSession:options:` | the app delegate, or the scene delegate's `scene:openURLContexts:` |
 | Android | the `ACTION_VIEW` intent that starts the app's activity | the `ACTION_VIEW` intent its `onNewIntent` gets |
-| Windows | the launch's command-line arguments | a later launch's arguments, which it hands over |
-| Linux | the launch's command-line arguments (`%u` or `%U`) | a later launch's arguments, which it hands over |
+| Windows | the launch's command-line arguments | a later launch's arguments, which it passes to the running instance |
+| Linux | the launch's command-line arguments (`%u` or `%U`) | a later launch's arguments, which it passes to the running instance |
 
 Universal links come to the app delegate's (or scene delegate's) `continueUserActivity` methods
 on iOS and macOS. Android delivers verified app links as `ACTION_VIEW` intents, like any other.
@@ -53,10 +54,10 @@ on iOS and macOS. Android delivers verified app links as `ACTION_VIEW` intents, 
   it's set. Files that the OS opens in the app (documents) still go only to the app's own methods.
   The crate's Apple event handler replaces AppKit's, so `application:openURLs:` no longer gets
   URLs with your schemes, but still gets files.
-- **Android**: this needs a toolkit that hands its activity's intents over through
+- **Android**: this needs a toolkit that passes on its activity's intents through
   `robius-android-env`, as Makepad does. With other toolkits, the crate only gets the URL that the
   activity was started with.
-- **Windows** and **Linux**: a launch whose arguments include URLs with your schemes hands them to
+- **Windows** and **Linux**: a launch whose arguments include URLs with your schemes passes them to
   the running instance and gets `Launch::Exit`. The running instance takes them while it runs,
   until it calls `on_app_exit()`. If it doesn't take them within 30 s (e.g. it's frozen), the
   launch starts normally beside it and handles its URLs itself, and once the first one exits, it
@@ -68,10 +69,11 @@ on iOS and macOS. Android delivers verified app links as `ACTION_VIEW` intents, 
 
 ## Single instances
 
-Only launches with URLs hand anything over. Others start normally, so an app that wants one
-instance in all cases also needs a single instance of its own, e.g. `robius-notifications`'
-`set_single_instance(true)`. Call `register` before that, since it takes a launch over without its
-URLs. The two use different files and windows, so they work together or alone.
+Only launches with URLs pass anything to the running instance. Others start normally, so an app
+that wants one instance in all cases also needs a single instance of its own, e.g.
+`robius-notifications`' `set_single_instance(true)`. Call `register` before that, since it takes a
+launch over without its URLs. The two use different files and windows, so they work together or
+alone.
 
 ## Login redirects
 
@@ -149,5 +151,5 @@ MimeType=x-scheme-handler/myapp;
 
 `register` comes first, once, before any window, on the thread that will make the windows. The
 handlers run on the thread a URL arrives on, or on the thread that sets them, so keep them quick
-and hand the URL on to your UI's thread. `opens_this_app` may block for a moment, so call it off
+and pass the URL on to your UI's thread. `opens_this_app` may block for a moment, so call it off
 the UI thread.

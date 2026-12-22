@@ -1,7 +1,7 @@
 //! Android: a URL that opens the app comes as an `ACTION_VIEW` intent to the activity whose
 //! intent filter takes it, both when it starts the app and while the app runs. With Makepad, the
-//! app's activity hands each such intent to us; other toolkits hand none over, so there we only
-//! get the URL that the activity was started with.
+//! app's activity passes each such intent to us; other toolkits don't, so there we only get the
+//! URL that the activity was started with.
 
 use jni::{
     objects::{JObject, JString, JValue},
@@ -44,7 +44,7 @@ pub(crate) fn register(_: &AppUrls) -> Result<Launch> {
     Ok(Launch::Normal)
 }
 
-/// Hands the app the URL of a VIEW intent, on the main thread.
+/// Passes the URL of a VIEW intent to the app, on the main thread.
 fn take(raw: RawIntent) {
     let url = catch_panic(|| {
         // SAFETY: the toolkit's pointers are valid during this call.

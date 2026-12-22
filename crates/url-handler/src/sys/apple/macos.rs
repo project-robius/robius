@@ -40,7 +40,7 @@ const KEY_DIRECT_OBJECT: u32 = u32::from_be_bytes(*b"----");
 /// method on the app delegate, which Makepad, like many toolkits, only sets once the app object
 /// exists.
 ///
-/// AppKit hands the URL that launched the app over from the event loop, after `finishLaunching`,
+/// AppKit passes on the URL that launched the app from the event loop, after `finishLaunching`,
 /// so even a handler installed once that returned still gets it.
 pub(super) fn install() {
     install_event_handler();

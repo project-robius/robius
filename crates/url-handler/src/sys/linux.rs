@@ -34,7 +34,7 @@ use crate::{
 
 /// How long a launch waits for the running instance to take its URLs, or to exit.
 const ELECTION_WAIT: Duration = Duration::from_secs(30);
-/// A pause between hand-offs that didn't go through, and after a failed `accept`.
+/// A pause between requests that didn't go through, and after a failed `accept`.
 const RETRY_DELAY: Duration = Duration::from_millis(100);
 /// How long the running instance waits for a launch that connected to send its URLs.
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(5);
@@ -42,9 +42,9 @@ const REQUEST_TIMEOUT: Duration = Duration::from_secs(5);
 const ANSWER_WAIT_BEFORE_LOG: Duration = Duration::from_secs(5);
 const MAX_REQUEST_LEN: u64 = 256 * 1024;
 const MAX_TOKEN_LEN: usize = 1024;
-/// A hand-off is this line, then `key=value` lines. A process ignores keys it doesn't know, so
+/// A request is this line, then `key=value` lines. A process ignores keys it doesn't know, so
 /// later versions can add their own.
-const REQUEST_HEADER: &str = "robius-url-handler hand-off\n";
+const REQUEST_HEADER: &str = "robius-url-handler request\n";
 const ACTIVATION_TOKEN_KEY: &str = "activation-token=";
 const URL_KEY: &str = "url=";
 const TAKEN: u8 = b'y';
@@ -61,7 +61,7 @@ pub(crate) fn register(urls: &AppUrls) -> Result<Launch> {
     Ok(elect(&urls.id, &to_open))
 }
 
-/// Decides whether this process takes later launches' URLs, or hands its own to the process that
+/// Decides whether this process takes later launches' URLs, or passes its own to the process that
 /// does, which makes it `Launch::Exit`.
 fn elect(id: &str, to_open: &[String]) -> Launch {
     let Some(files) = InstanceFiles::find(id) else {
@@ -103,7 +103,7 @@ fn elect(id: &str, to_open: &[String]) -> Launch {
             break;
         }
         // The running one may not listen yet, refuse as it's exiting, or have just exited.
-        match hand_off(&files, to_open) {
+        match pass_to_running_instance(&files, to_open) {
             Ok(true) => return Launch::Exit,
             Ok(false) => {}
             Err(error) => last_error = Some(error),
@@ -152,14 +152,14 @@ fn serve(files: &InstanceFiles, lock_file: File) {
     };
     let accepting = thread::Builder::new()
         .name("robius-url-handler".to_owned())
-        .spawn(move || accept_hand_offs(&listener));
+        .spawn(move || accept_requests(&listener));
     match accepting {
         Ok(_) => *lock(&LOCK_FILE) = Some(lock_file),
         Err(error) => log_error!("can't take later launches' URLs: {error}"),
     }
 }
 
-fn accept_hand_offs(listener: &UnixListener) {
+fn accept_requests(listener: &UnixListener) {
     let mut is_failing = false;
     loop {
         match listener.accept() {
@@ -180,7 +180,7 @@ fn accept_hand_offs(listener: &UnixListener) {
     }
 }
 
-/// Reads a hand-off, and answers whether this process took its URLs.
+/// Reads a request, and answers whether this process took its URLs.
 fn answer(stream: &UnixStream) {
     let mut bytes = Vec::new();
     let read = stream
@@ -203,12 +203,12 @@ fn answer(stream: &UnixStream) {
         }
         TAKEN
     };
-    // A launch that's gone hands off again, or takes over once this process exits.
+    // A launch that doesn't get the answer asks again, or takes over once this process exits.
     let _ = send_all(stream, &[answer]);
 }
 
-/// Hands `urls` to the running instance, and returns whether it took them.
-fn hand_off(files: &InstanceFiles, urls: &[String]) -> io::Result<bool> {
+/// Passes `urls` to the running instance, and returns whether it took them.
+fn pass_to_running_instance(files: &InstanceFiles, urls: &[String]) -> io::Result<bool> {
     let stream = files.with_socket_path(UnixStream::connect)?;
     let request = Request {
         activation_token: get_activation_token(),
@@ -230,7 +230,7 @@ fn hand_off(files: &InstanceFiles, urls: &[String]) -> io::Result<bool> {
     });
     if has_timed_out {
         log_warn!(
-            "the running instance hasn't answered this launch's hand-off in 5 s, so it may be \
+            "the running instance hasn't answered this launch's request in 5 s, so it may be \
              frozen (e.g. in a debugger); waiting for it"
         );
         stream.set_read_timeout(None)?;
@@ -257,7 +257,7 @@ fn get_activation_token() -> Option<String> {
         })
 }
 
-/// What a later launch hands over.
+/// What a later launch passes to the running instance.
 struct Request {
     activation_token: Option<String>,
     urls: Vec<String>,
@@ -279,7 +279,7 @@ impl Request {
         request
     }
 
-    /// The hand-off in `bytes`, or `None` if they aren't one.
+    /// The request in `bytes`, or `None` if they aren't one.
     fn decode(bytes: &[u8]) -> Option<Self> {
         let fields = std::str::from_utf8(bytes)
             .ok()?
