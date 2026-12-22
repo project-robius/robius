@@ -4,6 +4,7 @@ package robius.notifications;
 
 import android.app.Notification;
 import android.content.Context;
+import android.os.SystemClock;
 
 import java.util.Arrays;
 
@@ -13,23 +14,26 @@ final class Post {
 
     /* App notifications are posted at id 0, under their own id as the tag. */
     static final int NOTIFICATION_ID = 0;
-    /* Our group summaries are posted at id 1, so no app id can be mistaken for one. */
+    /* The lowest id our group summaries are posted at, so no app id can be mistaken for one. */
     static final int SUMMARY_ID = 1;
     static final String SUMMARY_TAG_PREFIX = "robius.notifications.summary:";
-    /* Silent notifications without a group of their own go here; it never gets a summary. */
+    /*
+     * Where notifications without a group of their own go, so that they stack. Android only stacks
+     * some of those by itself, and never a conversation that's silent.
+     */
+    static final String DEFAULT_GROUP = "robius.notifications.default";
+    /* Silent ones that stay out of the default group go here; it never gets a summary. */
     static final String SILENT_GROUP = "robius.notifications.silent";
 
     final String tag;
     final int id;
     final Notification.Builder builder;
-    /* Null for a summary. */
     final Interactions interactions;
     /* {id, name, icon path} of the conversation whose shortcut goes out with it, or null. */
     final String[] conversation;
-    /* The group the app set, or null. */
+    /* The group the app set, else the default one, or null for one that stays out of that. */
     final String group;
     final boolean isPersistent;
-    final boolean isSummary;
     final String channelId;
     final boolean isSilent;
     final boolean alertsOnce;
@@ -42,8 +46,8 @@ final class Post {
     private long[] callbacks = NO_CALLBACKS;
 
     Post(String tag, int id, Notification.Builder builder, Interactions interactions,
-            String[] conversation, String group, boolean isPersistent, boolean isSummary,
-            String channelId, boolean isSilent, boolean alertsOnce, boolean replacesOnly) {
+            String[] conversation, String group, boolean isPersistent, String channelId,
+            boolean isSilent, boolean alertsOnce, boolean replacesOnly) {
         this.tag = tag;
         this.id = id;
         this.builder = builder;
@@ -51,22 +55,41 @@ final class Post {
         this.conversation = conversation;
         this.group = group;
         this.isPersistent = isPersistent;
-        this.isSummary = isSummary;
         this.channelId = channelId;
         this.isSilent = isSilent;
         this.alertsOnce = alertsOnce;
         this.replacesOnly = replacesOnly;
     }
 
-    /* The summary that stacks a group's notifications; it never alerts by itself. */
-    static Post summary(Context context, String group, String channelId) {
+    /*
+     * The summary that stacks a group's notifications, which never alerts by itself. Tapping the
+     * stack opens the app, as it does for one that Android makes. With `only` one notification in
+     * the group, a tap acts like one on that, since Android 8 and 9 can still show it as a stack.
+     * `timeoutAt` is in the time of `elapsedRealtime`, or -1.
+     */
+    static Notification buildSummary(Context context, String group, String channelId,
+            int visibility, long when, long timeoutAt, PostQueue.Record only) {
         Notification.Builder builder = new Notification.Builder(context, channelId)
                 .setGroup(group)
                 .setGroupSummary(true)
-                .setGroupAlertBehavior(Notification.GROUP_ALERT_CHILDREN);
+                .setGroupAlertBehavior(Notification.GROUP_ALERT_CHILDREN)
+                .setOnlyAlertOnce(true)
+                .setContentIntent(only != null
+                        ? only.contentIntent
+                        : InteractionIntents.openIntent(context))
+                .setAutoCancel(only != null && only.isAutoCancel)
+                .setVisibility(visibility)
+                .setWhen(when)
+                .setShowWhen(true);
         Images.setSmallIcon(context, builder);
-        return new Post(SUMMARY_TAG_PREFIX + group, SUMMARY_ID, builder, null, null, group, false,
-                true, channelId, false, true, false);
+        if (timeoutAt >= 0) {
+            builder.setTimeoutAfter(Math.max(1, timeoutAt - SystemClock.elapsedRealtime()));
+            builder.getExtras().putLong(InteractionIntents.EXTRA_TIMEOUT_AT, timeoutAt);
+        }
+        if (only != null) {
+            builder.getExtras().putLong(InteractionIntents.EXTRA_POST_NUMBER, only.postNumber);
+        }
+        return builder.build();
     }
 
     /* An untagged notification gets a key of its own, apart from the app id "null". */
@@ -95,9 +118,8 @@ final class Post {
         boolean newerAlertsAnyway = !newer.isSilent && !newer.alertsOnce;
         Post alerting = newerAlertsAnyway || (replacesOnly && !alertsAnyway) ? newer : this;
         Post merged = new Post(newer.tag, newer.id, newer.builder, newer.interactions,
-                newer.conversation, newer.group, newer.isPersistent, newer.isSummary,
-                newer.channelId, alerting.isSilent, alerting.alertsOnce,
-                replacesOnly && newer.replacesOnly);
+                newer.conversation, newer.group, newer.isPersistent, newer.channelId,
+                alerting.isSilent, alerting.alertsOnce, replacesOnly && newer.replacesOnly);
         // Both posts' shows get the merged post's answer, and only from it.
         merged.callbacks = Arrays.copyOf(callbacks, callbacks.length + newer.callbacks.length);
         System.arraycopy(newer.callbacks, 0, merged.callbacks, callbacks.length,
@@ -132,20 +154,16 @@ final class Post {
     Notification build(Context context) {
         builder.setChannelId(channelId);
         builder.setOnlyAlertOnce(alertsOnce);
-        if (!isSummary) {
-            if (isSilent) {
-                // AndroidX's `setSilent`: a grouped notification that leaves alerting to its
-                // summary, which ours never does.
-                builder.setGroupAlertBehavior(Notification.GROUP_ALERT_SUMMARY);
-                builder.setGroup(group != null ? group : SILENT_GROUP);
-            } else {
-                builder.setGroupAlertBehavior(Notification.GROUP_ALERT_ALL);
-                builder.setGroup(group);
-            }
+        if (isSilent) {
+            // AndroidX's `setSilent`: a grouped notification that leaves alerting to its summary,
+            // which ours never does.
+            builder.setGroupAlertBehavior(Notification.GROUP_ALERT_SUMMARY);
+            builder.setGroup(group != null ? group : SILENT_GROUP);
+        } else {
+            builder.setGroupAlertBehavior(Notification.GROUP_ALERT_ALL);
+            builder.setGroup(group);
         }
-        if (interactions != null) {
-            interactions.attach(context, builder, tag, isPersistent, group != null);
-        }
+        interactions.attach(context, builder, tag, isPersistent, group != null);
         return builder.build();
     }
 }

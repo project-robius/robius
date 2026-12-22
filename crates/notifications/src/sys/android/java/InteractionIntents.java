@@ -255,6 +255,16 @@ final class InteractionIntents {
         return PendingIntent.getActivity(context, requestCode(id, "activated"), launch, flags);
     }
 
+    /* The tap on a group's summary, which opens the app the way its launcher icon does, or null. */
+    static PendingIntent openIntent(Context context) {
+        Intent launch = launchIntent(context);
+        return launch == null ? null : PendingIntent.getActivity(
+                context,
+                requestCode("", "opened"),
+                launch,
+                PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE);
+    }
+
     /*
      * A button or quick reply; null when the app has nowhere to receive it. One that shows the
      * app's UI starts an activity, since Android 12+ won't let a receiver bring the app forward.

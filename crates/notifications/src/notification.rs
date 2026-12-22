@@ -95,6 +95,10 @@ impl Notification {
     }
 
     /// Stacks notifications with the same group id together, where supported.
+    ///
+    /// On Android, the ones without a group stack too, except persistent ones, ones with a
+    /// progress bar, and below Android 16, ones with a timeout. To keep one apart, give it a
+    /// group of its own.
     #[doc(alias = "thread")]
     #[must_use]
     pub fn set_group(mut self, group: impl Into<String>) -> Self {

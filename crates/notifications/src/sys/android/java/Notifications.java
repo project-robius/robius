@@ -241,8 +241,14 @@ public final class Notifications {
                 timeout, progressGeneration, metadataKeys, metadataValues, actionIds, actionTitles,
                 actionPlaceholders, actionKinds, actionFlags, actionSemantics);
 
-        return new Post(id, Post.NOTIFICATION_ID, builder, interactions, conversation, group,
-                isPersistent, false, channelId, (flags & FLAG_SILENT) != 0,
+        // A stack with a persistent notification in it can't be swiped away, or takes that along,
+        // and a stack hides progress bars. If the last ones in it time out while the app isn't
+        // running, its summary stays behind, unless that can time out too.
+        boolean isAlone = isPersistent || progressTotal >= 0
+                || (timeout > 0 && !PostQueue.CAN_SUMMARY_TIME_OUT);
+        String stack = group != null || isAlone ? group : Post.DEFAULT_GROUP;
+        return new Post(id, Post.NOTIFICATION_ID, builder, interactions, conversation, stack,
+                isPersistent, channelId, (flags & FLAG_SILENT) != 0,
                 (flags & FLAG_ALERTS_ONCE) != 0, (flags & FLAG_REPLACES_ONLY) != 0);
     }
 
