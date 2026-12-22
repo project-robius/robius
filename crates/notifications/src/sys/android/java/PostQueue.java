@@ -3,7 +3,9 @@
 package robius.notifications;
 
 import android.app.Notification;
+import android.app.NotificationChannel;
 import android.app.NotificationManager;
+import android.app.PendingIntent;
 import android.app.Person;
 import android.content.Context;
 import android.os.Build;
@@ -28,18 +30,43 @@ import java.util.concurrent.ConcurrentHashMap;
 
 /*
  * Hands notifications to NotificationManager on one thread, in the order the app made its calls,
- * spaced under Android's limit of 5 a second, and making room at its cap of 50 showing.
+ * spaced under Android's limit of 5 a second, and making room at its cap of 50 (or 25) showing.
  */
 final class PostQueue {
     /* NMS's rate limit is 5 per second: 200 ms apart, plus 50 ms for binder jitter. */
     private static final long NOTIFY_SPACING_MS = 250;
-    /* NMS's MAX_PACKAGE_NOTIFICATIONS, minus one for the summary the system groups ours under. */
-    private static final int MAX_RECORDS = 50 - 1;
+    /*
+     * NMS's MAX_PACKAGE_NOTIFICATIONS, which was lower on Android 10 and 11, minus one for the
+     * summary the system groups ours under.
+     */
+    private static final int MAX_RECORDS =
+            (Build.VERSION.SDK_INT == 29 || Build.VERSION.SDK_INT == 30 ? 25 : 50) - 1;
     /*
      * NMS applies posts and cancels on its own thread, in the order they were made, so for a while
      * its list can miss the latest ones. A post it holds for its assistant is listed already.
      */
     private static final long NMS_LAG_MS = 1_000;
+    /*
+     * How many notifications a group needs to get a summary. Snoozing a group's only notification
+     * snoozes its summary too, and on Android 11 to 14, that snoozes every later one in the group.
+     */
+    private static final int MIN_STACK_SIZE =
+            Build.VERSION.SDK_INT >= 30 && Build.VERSION.SDK_INT <= 34 ? 2 : 1;
+    /*
+     * Whether a summary can time out. Below Android 16, its timeout can outlive it, and would take
+     * away a later summary of the group, along with everything in it.
+     */
+    static final boolean CAN_SUMMARY_TIME_OUT = Build.VERSION.SDK_INT >= 36;
+    /*
+     * How old a summary can get before its group's next post renews it. Android 15 and newer can
+     * remove every notification 3 days after it was last posted, and with a summary its group.
+     */
+    private static final long SUMMARY_RENEWAL_MS = 60 * 60 * 1_000;
+    /*
+     * How much longer than its group's last timeout a summary can stay. It's an empty notification
+     * by then, but timeouts that move by less than this can share a summary.
+     */
+    private static final long SUMMARY_LINGER_MS = 1_000;
     /* Each notify's own number, since a status update keeps the post number. */
     private static final String EXTRA_NOTIFY_NUMBER = "robius.notifications.extra.NOTIFY_NUMBER";
 
@@ -351,16 +378,9 @@ final class PostQueue {
 
     private static void show(Post post) {
         NotificationManager manager = manager();
-        if (post.replacesOnly) {
-            // Fresh, since the user may have swiped it away.
-            readRecords(manager);
-        } else if (records == null) {
-            readRecords(manager);
-        }
-        // A summary whose group emptied while it waited would be an empty notification.
-        if (post.isSummary && !hasMembers(post.group)) {
-            return;
-        }
+        // Fresh, since Android doesn't always tell us what's gone, e.g. with a channel that the
+        // user turned off.
+        readRecords(manager);
         Record previous = records.get(post.key());
         if (previous == null && post.replacesOnly) {
             return;
@@ -374,42 +394,170 @@ final class PostQueue {
         // Only once it's built, so a post that fails to build takes nothing away.
         if (previous == null) {
             makeRoom(manager, post.group);
-            // Making room may have taken the group's last notification.
-            if (post.isSummary && !hasMembers(post.group)) {
-                return;
-            }
         }
-        // Only a replace-only post is sure to come right after a read of NMS's list.
         notifyNow(manager, post.tag, post.id, notification,
                 post.replacesOnly && isListed(post.key()));
         // It's out, whatever comes after.
         post.answer(null);
-        if (post.isSummary) {
-            summariesMayExist = true;
-            return;
-        }
+        queueSummary(post.group,
+                previous == null || !TextUtils.equals(previous.group, post.group));
         // Moving to another group can leave the old group's summary with nothing to stack, once
         // NMS has applied the move.
         if (previous != null && hasSummary(previous.group)
                 && !previous.group.equals(notification.getGroup())) {
             pruneLater();
         }
-        if (post.group == null) {
-            return;
-        }
-        // Queues the group's summary next, unless it's showing or queued already.
-        String summaryKey = Post.key(Post.SUMMARY_ID, Post.SUMMARY_TAG_PREFIX + post.group);
-        if (records.containsKey(summaryKey)) {
+    }
+
+    /*
+     * Queues a look at the group's summary, ahead of the rest. One that's missing only goes out for
+     * a notification that's new in the group: NMS doesn't tell us which of the others are snoozed,
+     * and a summary with nothing to stack is an empty notification.
+     */
+    private static void queueSummary(String group, boolean hasNew) {
+        if (!hasSummary(group)) {
             return;
         }
         synchronized (lock) {
-            if (!mergeable.containsKey(summaryKey)) {
-                PostEntry summary =
-                        new PostEntry(Post.summary(context, post.group, post.channelId));
-                entries.add(0, summary);
-                mergeable.put(summaryKey, summary);
+            for (int i = entries.size() - 1; i >= 0; i--) {
+                Entry entry = entries.get(i);
+                if (entry instanceof SummaryEntry && ((SummaryEntry) entry).group.equals(group)) {
+                    hasNew |= ((SummaryEntry) entry).hasNew;
+                    entries.remove(i);
+                }
+            }
+            entries.add(0, new SummaryEntry(group, hasNew));
+            wake();
+        }
+    }
+
+    /*
+     * Posts the group's summary, unless the one showing still fits. Android treats the whole stack
+     * like its summary, so that goes in the most important channel in the group (or a loud
+     * notification may get no status bar icon), is as visible on the lock screen as the most
+     * visible of them (or it hides them all), is as recent as the newest of them (or Android 8 and
+     * 9 sort them all lower), and times out when the last of them does, if it can.
+     */
+    private static void showSummary(String group, boolean hasNew) {
+        NotificationManager manager = manager();
+        readRecords(manager);
+        Record showing = null;
+        int count = 0;
+        Record only = null;
+        HashSet<String> channelIds = new HashSet<String>();
+        int visibility = Notification.VISIBILITY_SECRET;
+        long when = 0;
+        long timeoutAt = CAN_SUMMARY_TIME_OUT ? 0 : -1;
+        boolean isAnyUnlisted = false;
+        boolean isMerged = false;
+        for (Record record : records.values()) {
+            if (!group.equals(record.group)) {
+                continue;
+            }
+            if (record.isSummary) {
+                showing = record;
+                continue;
+            }
+            if (!listed.containsKey(record.key())) {
+                isAnyUnlisted = true;
+                continue;
+            }
+            isMerged |= record.isMerged;
+            count++;
+            only = count == 1 ? record : null;
+            channelIds.add(record.channelId);
+            visibility = Math.max(visibility, record.visibility);
+            when = Math.max(when, record.when);
+            timeoutAt = timeoutAt < 0 || record.timeoutAt < 0
+                    ? -1
+                    : Math.max(timeoutAt, record.timeoutAt);
+        }
+        // Either NMS lags behind, or it won't show it, e.g. in a channel that's turned off.
+        if (isAnyUnlisted) {
+            handler.postDelayed(() -> queueSummary(group, hasNew), NMS_LAG_MS);
+        }
+        if (showing != null && showing.isConverted) {
+            prune(manager);
+            showing = null;
+        }
+        // A group that Android merged with the app's other small ones stays there, or it would go
+        // back and forth. The default one takes its own back, since conversations don't get merged.
+        boolean staysMerged = isMerged && !group.equals(Post.DEFAULT_GROUP);
+        if (count == 0 || (showing == null
+                && (!hasNew || count < MIN_STACK_SIZE || staysMerged))) {
+            return;
+        }
+        // Among equals, it stays in the channel it's in.
+        String channelId = showing != null && channelIds.contains(showing.channelId)
+                ? showing.channelId
+                : channelIds.iterator().next();
+        if (channelIds.size() > 1) {
+            int importance = getImportance(manager, channelId);
+            for (String other : channelIds) {
+                int otherImportance = getImportance(manager, other);
+                if (otherImportance > importance) {
+                    channelId = other;
+                    importance = otherImportance;
+                }
             }
         }
+        long latestTimeoutAt = timeoutAt < 0 ? -1 : timeoutAt + SUMMARY_LINGER_MS;
+        long onlyNumber = only != null ? only.postNumber : 0;
+        if (showing != null && channelId.equals(showing.channelId)
+                && visibility == showing.visibility
+                && (onlyNumber != 0) == (showing.postNumber != 0)
+                && showing.timeoutAt >= timeoutAt && showing.timeoutAt <= latestTimeoutAt) {
+            long age = Math.abs(System.currentTimeMillis() - showing.postTime);
+            if (showing.when >= when && showing.postNumber == onlyNumber
+                    && age < SUMMARY_RENEWAL_MS) {
+                return;
+            }
+            // A newer time or tap can wait, so a burst of notifications takes no longer to go out.
+            if (postponeSummary(group, hasNew)) {
+                return;
+            }
+        }
+        Notification summary = Post.buildSummary(
+                context, group, channelId, visibility, when, latestTimeoutAt, only);
+        if (showing == null) {
+            makeRoom(manager, group);
+            // Making room may have taken the group's last notification.
+            if (!hasMembers(group)) {
+                return;
+            }
+        }
+        notifyNow(manager, Post.SUMMARY_TAG_PREFIX + group,
+                showing != null ? showing.id : newSummaryId(), summary, false);
+        summariesMayExist = true;
+    }
+
+    /*
+     * A new one each time on Android 16 and newer: those can take away a summary that's left with
+     * nothing to stack, and then hide whatever is posted at its id.
+     */
+    private static int newSummaryId() {
+        return Build.VERSION.SDK_INT >= 36
+                ? Post.SUMMARY_ID + (int) (System.currentTimeMillis() / 1_000 % 1_000_000_000)
+                : Post.SUMMARY_ID;
+    }
+
+    /* Queues another look at the group's summary behind what's waiting, unless nothing is. */
+    private static boolean postponeSummary(String group, boolean hasNew) {
+        synchronized (lock) {
+            for (Entry entry : entries) {
+                if (!(entry instanceof SummaryEntry)) {
+                    entries.add(new SummaryEntry(group, hasNew));
+                    return true;
+                }
+            }
+            return false;
+        }
+    }
+
+    /* `IMPORTANCE_NONE` for a channel that's gone. */
+    private static int getImportance(NotificationManager manager, String channelId) {
+        NotificationChannel channel = manager.getNotificationChannel(channelId);
+        return channel != null ? channel.getImportance() : NotificationManager.IMPORTANCE_NONE;
     }
 
     /* Prunes once NMS's own list has caught up with everything we and the user did until now. */
@@ -442,6 +590,7 @@ final class PostQueue {
         }
         notifyNow(manager, tag, Post.NOTIFICATION_ID, builder.build(),
                 isListed(Post.key(Post.NOTIFICATION_ID, tag)));
+        queueSummary(showing.getGroup(), false);
     }
 
     /* Adds the user's reply as their own message, unless it's already the newest one. */
@@ -521,22 +670,24 @@ final class PostQueue {
         notification.extras.putLong(EXTRA_NOTIFY_NUMBER, nextNotifyNumber++);
         manager.notify(tag, id, notification);
         lastNotifyAt = SystemClock.uptimeMillis();
-        Record record = new Record(tag, id, notification, System.currentTimeMillis());
-        if (records != null) {
-            records.put(record.key(), record);
-        }
+        Record record = new Record(tag, id, notification, null, System.currentTimeMillis());
+        Record previous = records != null ? records.put(record.key(), record) : null;
         Change change = new Change(record.key(), record, notification);
         change.isListed = isListed;
+        if (previous != null && !TextUtils.equals(previous.group, record.group)) {
+            change.leftGroup = previous.group;
+        }
         addChange(change);
     }
 
-    /* At the cap, takes away the least recently posted notification that isn't persistent. */
+    /*
+     * At the cap, takes away the least recently posted notification that isn't persistent. Comes
+     * right after a read, so what the user swiped away doesn't count.
+     */
     private static void makeRoom(NotificationManager manager, String joining) {
         if (records.size() < MAX_RECORDS) {
             return;
         }
-        // What the user swiped away is still in our count, so look before taking anything away.
-        readRecords(manager);
         boolean wasGrouped = false;
         while (records.size() >= MAX_RECORDS) {
             Record oldest = null;
@@ -559,7 +710,10 @@ final class PostQueue {
         }
     }
 
-    /* Cancels our group summaries that have nothing left to stack. */
+    /*
+     * Cancels our group summaries that have nothing left to stack, or can't stack anymore, and
+     * queues a look at the others, which may not fit what's left.
+     */
     private static void prune(NotificationManager manager) {
         prune(manager, null);
     }
@@ -573,7 +727,7 @@ final class PostQueue {
         if (!summariesMayExist) {
             return;
         }
-        StatusBarNotification[] active = readRecords(manager);
+        readRecords(manager);
         HashSet<String> liveGroups = new HashSet<String>();
         if (joining != null) {
             liveGroups.add(joining);
@@ -584,29 +738,24 @@ final class PostQueue {
             }
         }
         // NMS may not have applied a move out of a group yet, and cancelling that group's summary
-        // would cancel the moved notification with it.
-        if (active != null) {
-            for (StatusBarNotification sbn : active) {
-                Record shown = Record.of(sbn);
-                Record latest = records.get(shown.key());
-                if (!shown.isSummary && shown.group != null && latest != null
-                        && !shown.group.equals(latest.group)) {
-                    liveGroups.add(shown.group);
-                }
+        // would cancel the moved notification with it. Its list doesn't tell, since a post that it
+        // holds is in there already.
+        for (Change change : changes) {
+            if (change.leftGroup != null) {
+                liveGroups.add(change.leftGroup);
             }
         }
         boolean isAnyLeft = false;
         for (Record record : new ArrayList<Record>(records.values())) {
-            boolean isOurSummary = record.id == Post.SUMMARY_ID && record.tag != null
-                    && record.tag.startsWith(Post.SUMMARY_TAG_PREFIX);
-            if (!isOurSummary) {
+            if (!record.isOurSummary()) {
                 continue;
             }
-            if (liveGroups.contains(record.tag.substring(Post.SUMMARY_TAG_PREFIX.length()))) {
+            if (liveGroups.contains(record.group) && !record.isConverted) {
                 isAnyLeft = true;
+                queueSummary(record.group, false);
                 continue;
             }
-            manager.cancel(record.tag, Post.SUMMARY_ID);
+            manager.cancel(record.tag, record.id);
             records.remove(record.key());
             addChange(new Change(record.key(), null, null));
         }
@@ -668,18 +817,35 @@ final class PostQueue {
 
     private static void dropOldChanges() {
         long now = SystemClock.uptimeMillis();
-        while (!changes.isEmpty() && now - changes.peekFirst().at > NMS_LAG_MS) {
+        while (!changes.isEmpty() && now - changes.peekFirst().at >= NMS_LAG_MS) {
             changes.removeFirst();
         }
     }
 
     /* One notification of the app's, as NMS or our own posts describe it. */
-    private static final class Record {
+    static final class Record {
         final String tag;
         final int id;
         final String group;
+        final String channelId;
+        /* What a tap on it does, or null. */
+        final PendingIntent contentIntent;
+        final boolean isAutoCancel;
+        /* How much of it the lock screen may show: the higher, the more. */
+        final int visibility;
+        /* The time it shows, in wall-clock ms, which Android also sorts it by. */
+        final long when;
         final boolean isPersistent;
         final boolean isSummary;
+        /*
+         * Whether it's a summary of ours that Android 16 or newer turned into an ordinary
+         * notification, since it had nothing to stack. It stays one when it's posted again.
+         */
+        final boolean isConverted;
+        /* Whether Android 16 or newer moved it to a stack it made of the app's small groups. */
+        final boolean isMerged;
+        /* When it times out, in the time of `elapsedRealtime`, or -1 for never. */
+        final long timeoutAt;
         /* Wall-clock ms of the latest post. */
         final long postTime;
         /* The number the latest post's tap and delete intents carry, or 0 for none. */
@@ -687,26 +853,43 @@ final class PostQueue {
         /* The latest notify's own number, or 0 for none. */
         final long notifyNumber;
 
-        Record(String tag, int id, Notification notification, long postTime) {
+        /* `groupKey` is the one NMS has it in, or null for a post of ours. */
+        Record(String tag, int id, Notification notification, String groupKey, long postTime) {
             int flags = notification.flags;
             int persistentFlags =
                     Notification.FLAG_ONGOING_EVENT | Notification.FLAG_FOREGROUND_SERVICE;
             this.tag = tag;
             this.id = id;
             this.group = notification.getGroup();
+            this.channelId = notification.getChannelId();
+            this.contentIntent = notification.contentIntent;
+            this.isAutoCancel = (flags & Notification.FLAG_AUTO_CANCEL) != 0;
+            this.visibility = notification.visibility;
+            this.when = notification.when;
             this.isPersistent = (flags & persistentFlags) != 0;
-            this.isSummary = (flags & Notification.FLAG_GROUP_SUMMARY) != 0;
+            boolean isMarked = (flags & Notification.FLAG_GROUP_SUMMARY) != 0;
+            this.isConverted = isOurSummary() && !isMarked;
+            this.isSummary = isMarked || isConverted;
+            this.isMerged = group != null && groupKey != null
+                    && !groupKey.endsWith("|g:" + group);
+            this.timeoutAt = notification.extras.getLong(InteractionIntents.EXTRA_TIMEOUT_AT, -1);
             this.postTime = postTime;
             this.postNumber = notification.extras.getLong(InteractionIntents.EXTRA_POST_NUMBER, 0);
             this.notifyNumber = notification.extras.getLong(EXTRA_NOTIFY_NUMBER, 0);
         }
 
         static Record of(StatusBarNotification sbn) {
-            return new Record(sbn.getTag(), sbn.getId(), sbn.getNotification(), sbn.getPostTime());
+            return new Record(sbn.getTag(), sbn.getId(), sbn.getNotification(), sbn.getGroupKey(),
+                    sbn.getPostTime());
         }
 
         String key() {
             return Post.key(id, tag);
+        }
+
+        boolean isOurSummary() {
+            return id >= Post.SUMMARY_ID && tag != null
+                    && tag.startsWith(Post.SUMMARY_TAG_PREFIX);
         }
 
         /* One the app showed, rather than a summary, ours or the system's. */
@@ -730,6 +913,8 @@ final class PostQueue {
          * a re-show, still counts as showing for NMS_LAG_MS.
          */
         boolean isListed;
+        /* The group that this post took its notification out of, or null. */
+        String leftGroup;
 
         Change(String key, Record record, Notification notification) {
             this.key = key;
@@ -786,6 +971,27 @@ final class PostQueue {
             }
             // Out, or a replace-only post with nothing to replace.
             current.answer(null);
+        }
+    }
+
+    private static final class SummaryEntry extends Entry {
+        final String group;
+        /* Whether it's for a notification that's new in the group. */
+        final boolean hasNew;
+
+        SummaryEntry(String group, boolean hasNew) {
+            this.group = group;
+            this.hasNew = hasNew;
+        }
+
+        @Override
+        boolean mayNotify() {
+            return true;
+        }
+
+        @Override
+        void run() {
+            showSummary(group, hasNew);
         }
     }
 

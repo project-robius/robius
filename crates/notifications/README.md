@@ -339,8 +339,12 @@ Notification::new()
   app's notifications are still showing, counting the shows and cancels made
   before the call. On Android, a `cancel` or `cancel_all` made while the
   answer is pending can already count.
-- **Group summaries**: Android only stacks `set_group` notifications under a
-  summary, so the crate posts and removes one itself.
+- **Stacking** (`set_group`): notifications with the same group stack together.
+  On Android, the ones without a group stack too, except persistent ones, ones
+  with a progress bar, which a stack would hide, and below Android 16, ones with
+  a timeout. To keep one apart, give it a group of its own. Android needs a
+  summary for each stack, so the crate posts and removes one itself. Tapping a
+  stack opens the app, and isn't reported as an interaction.
 
 ## Handling interactions
 
@@ -854,11 +858,11 @@ enabled, so Android 13 and newer never show the prompt.
   does).
 - The job ids `0x524E5057` and `0x524E4157` belong to this crate; don't use
   them for other jobs.
-- Posts are paced under Android's 5-per-second limit, and at its 50-per-app cap
-  the least recently posted notification makes room. When more than about 30
-  scheduled ones fall due at once (each new group's summary counts, and slow
-  image decodes lower the number), the rest may show only when the device next
-  wakes.
+- Posts are paced under Android's 5-per-second limit, and at its cap of 50 per
+  app (25 on Android 10 and 11), the least recently posted notification makes
+  room. When more than about 30 scheduled ones fall due at once (each new
+  group's summary counts, and slow image decodes lower the number), the rest may
+  show only when the device next wakes.
 - An immediate show's `show_then` answers once its post went out, after its
   turn; a scheduled one answers once it's scheduled, so a failure when it falls
   due is logged instead (see Scheduling). Shows of an id that went out as one
