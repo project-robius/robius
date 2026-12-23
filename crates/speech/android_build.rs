@@ -55,6 +55,7 @@ pub fn build() {
     run(Command::new(java_bin("javac")).args(["-source", "8", "-target", "8", "-classpath"])
         .arg(platform.join("android.jar")).arg("-d").arg(&classes)
         .arg("java/dev/robius/speech/NativeSpeech.java")
+        .arg("java/dev/robius/speech/Microphone.java")
         .arg("java/dev/robius/speech/SpeechPermissionFragment.java"));
     let mut class_files: Vec<_> = fs::read_dir(classes.join("dev/robius/speech")).unwrap()
         .filter_map(Result::ok).map(|entry| entry.path())

@@ -1,13 +1,19 @@
-// macOS and iOS dictation, using SFSpeechRecognizer plus AVAudioEngine.
+// macOS and iOS dictation, using AVAudioEngine plus LongDictation.swift if the system
+// supports that, or else SFSpeechRecognizer.
 //
-// This side asks for both permissions, owns the microphone, and restarts the
-// recognizer between utterances. Rust only sees the events sent to the callback
+// This side asks for both permissions, owns the microphone, and restarts
+// SFSpeechRecognizer between utterances. Rust only sees the events sent to the callback
 // below. Note that session state lives on the main queue; only the audio tap runs
 // elsewhere, and it hands its buffers over through a synchronized capture sink.
 
 import Foundation
 import AVFoundation
 import Speech
+#if os(macOS)
+import AppKit
+#else
+import UIKit
+#endif
 
 @_silgen_name("robius_speech_event")
 private func nativeEvent(_ id: UInt64, _ kind: Int32, _ text: UnsafePointer<CChar>?, _ level: Float)
@@ -61,7 +67,7 @@ struct SpeechRetryPolicy {
 /// Its final result after `endAudio` can hold only the last segment, or nothing at all.
 struct SegmentTracker {
     /// Words sent as a partial but not yet committed.
-    private(set) var open = ""
+    var open = ""
     /// The last text committed, and the whole transcription at that point.
     private var committed = ""
     private var closedTranscription = ""
@@ -155,6 +161,38 @@ func looseRemainder(of text: String, after prefix: String) -> String? {
         expected = expected.dropFirst()
     }
     return rest.trimmingCharacters(in: .whitespacesAndNewlines)
+}
+
+/// Whether the system's dictionary for a language, if there is one, writes a word in lowercase.
+func isInDictionary(_ word: String, language: String, region: String?) -> Bool {
+    #if os(macOS)
+    let checker = NSSpellChecker.shared
+    let available = checker.availableLanguages
+    #else
+    let checker = UITextChecker()
+    let available = UITextChecker.availableLanguages
+    #endif
+    // These are named like "en_US" or just "en".
+    guard let dictionary = available.first(where: { $0 == "\(language)_\(region ?? "")" })
+        ?? available.first(where: { $0.split(separator: "_").first == language[...] })
+    else { return true }
+    // The dictionaries accept many names in lowercase, like "german", but correct "ggerman" to "German".
+    let typo = word.prefix(1) + word
+    let range = NSRange(typo.startIndex..., in: typo)
+    #if os(macOS)
+    let mistake = checker.checkSpelling(
+        of: word, startingAt: 0, language: dictionary, wrap: false, inSpellDocumentWithTag: 0, wordCount: nil)
+    guard mistake.length == 0 else { return false }
+    let corrections = checker.guesses(
+        forWordRange: range, in: String(typo), language: dictionary, inSpellDocumentWithTag: 0)
+    #else
+    let mistake = checker.rangeOfMisspelledWord(
+        in: word, range: NSRange(word.startIndex..., in: word), startingAt: 0, wrap: false, language: dictionary)
+    guard mistake.location == NSNotFound else { return false }
+    let corrections = checker.guesses(forWordRange: range, in: String(typo), language: dictionary)
+    #endif
+    let correction = corrections?.first { $0.lowercased() == word }
+    return correction?.first?.isUppercase != true
 }
 
 // The engine keeps recording while a recognizer finalizes an utterance. Only
@@ -264,6 +302,8 @@ final class NativeSpeech {
     var recognizer: SFSpeechRecognizer?
     var request: SFSpeechAudioBufferRecognitionRequest?
     var task: SFSpeechRecognitionTask?
+    /// Ends the `LongDictation`, while that's what is listening.
+    var endLongDictation: ((_ cancel: Bool) -> Void)?
     var stopping = false
     var finished = false
     var tapInstalled = false
@@ -284,6 +324,18 @@ final class NativeSpeech {
         self.id = id
         self.locale = locale.isEmpty ? nil : Locale(identifier: locale)
         self.preferOnDevice = preferOnDevice
+    }
+
+    /// Whether `word` is an ordinary word in the recognizer's language, e.g., "and", but not "monday" or "i'm".
+    func isWord(_ word: String) -> Bool {
+        guard let locale = recognizer?.locale, let language = locale.languageCode else { return true }
+        if language == "en" {
+            // The system's dictionaries accept "i" and "i'm", too.
+            if word.prefix(while: { $0.isLetter }).count == 1 { return word == "a" }
+            // These are also names, but rarely meant as such.
+            if word == "down" || word == "may" { return true }
+        }
+        return isInDictionary(word, language: language, region: locale.regionCode)
     }
 
     func send(_ kind: Int32, _ text: String = "", _ level: Float = 0) {
@@ -347,7 +399,12 @@ final class NativeSpeech {
         // Locale.current such as en_NL. Explicit locales retain Apple's built-in
         // fallback to the keyboard's dictation language if unsupported.
         let selectedRecognizer = locale.map { SFSpeechRecognizer(locale: $0) } ?? SFSpeechRecognizer()
-        guard let recognizer = selectedRecognizer, recognizer.isAvailable else {
+        var isAvailable = selectedRecognizer?.isAvailable == true
+        #if compiler(>=6.2)
+        // `LongDictation` only takes its language from this recognizer.
+        if #available(macOS 26.0, iOS 26.0, *) { isAvailable = true }
+        #endif
+        guard let recognizer = selectedRecognizer, isAvailable else {
             fail("Speech recognition is unavailable for the current language. Check the system speech settings and network connection.", errLanguage)
             return
         }
@@ -382,15 +439,65 @@ final class NativeSpeech {
             guard let self = self, !self.stopping, !self.finished else { return }
             self.fail("The microphone changed or disconnected. Start dictation again to use the new microphone.", errAudio)
         })
+        #if compiler(>=6.2)
+        if #available(macOS 26.0, iOS 26.0, *) {
+            beginLongDictation(locale: recognizer.locale, sampleRate: engine.inputNode.outputFormat(forBus: 0).sampleRate)
+            return
+        }
+        #endif
         beginUtterance()
     }
 
+    #if compiler(>=6.2)
+    /// Listens through pauses if the system can, or else utterance by utterance.
+    @available(macOS 26.0, iOS 26.0, *)
+    func beginLongDictation(locale: Locale, sampleRate: Double) {
+        generation &+= 1
+        let attempt = generation
+        // Until the dictation is ready, `capture` keeps what the microphone records.
+        capture.prepareRequest(attempt)
+        guard startMicrophone() else { return }
+        Task(priority: .userInitiated) { @MainActor in
+            let dictation = try? await LongDictation(locale: locale, sampleRate: sampleRate)
+            guard !finished, generation == attempt else {
+                dictation?.end(cancel: true)
+                return
+            }
+            if let dictation = dictation {
+                endLongDictation = dictation.end
+                capture.beginRequest(generation: attempt, dictation.append)
+                try? await dictation.transcribe { text in
+                    guard generation == attempt else { return }
+                    segments.open = text
+                    send(1, text)
+                }
+                guard !finished, generation == attempt else { return }
+            }
+            longDictationEnded()
+        }
+        // `capture` can only keep a few seconds, so don't wait for it much longer than usual.
+        DispatchQueue.main.asyncAfter(deadline: .now() + 3) { [weak self] in
+            guard let self = self, !self.finished, self.generation == attempt, self.endLongDictation == nil else { return }
+            self.longDictationEnded()
+        }
+    }
+
+    /// Either the user stopped it, or it failed and the other recognizer has to carry on.
+    func longDictationEnded() {
+        endLongDictation = nil
+        if stopping { finishStoppedUtterance(); return }
+        commitPartial()
+        capture.endRequest()
+        beginUtterance()
+    }
+    #endif
+
     func beginUtterance(finishing: Bool = false) {
-        guard !finished, (!stopping || finishing), let recognizer = recognizer, let engine = engine else { return }
+        guard !finished, (!stopping || finishing), let recognizer = recognizer, engine != nil else { return }
         guard recognizer.isAvailable else {
             // isAvailable also drops on a brief network loss for server-backed
             // locales, so this is retryable rather than a missing recognizer.
-            fail("The system speech recognition service became unavailable.")
+            fail("The system speech recognition service is unavailable. Check the system speech settings and network connection.")
             return
         }
         generation &+= 1
@@ -452,12 +559,18 @@ final class NativeSpeech {
         if finishing { endRequest(); scheduleStopTimeout(); return }
         // The existing tap now targets the new request, including PCM saved
         // during finalization/backoff. Keeping the engine running avoids gaps.
-        if tapInstalled { scheduleRollover(utterance); return }
+        if tapInstalled || startMicrophone() { scheduleRollover(utterance) }
+    }
+
+    /// Starts passing the microphone's audio to `capture`, or fails and returns false.
+    func startMicrophone() -> Bool {
+        guard let engine = engine else { return false }
+        let capture = self.capture
         let input = engine.inputNode
         let format = input.outputFormat(forBus: 0)
         guard format.sampleRate > 0 && format.channelCount > 0 else {
             fail("No working microphone is available.", errAudio)
-            return
+            return false
         }
         var meterFrames: AVAudioFrameCount = 0
         input.installTap(onBus: 0, bufferSize: 1024, format: format) { [weak self] buffer, _ in
@@ -491,9 +604,10 @@ final class NativeSpeech {
             engine.prepare()
             try engine.start()
             if !started { started = true; send(0) }
-            scheduleRollover(utterance)
+            return true
         } catch {
             fail("Could not start the microphone: \(error.localizedDescription)", errAudio)
+            return false
         }
     }
 
@@ -570,9 +684,10 @@ final class NativeSpeech {
         pendingRestart?.cancel()
         pendingRestart = nil
         endCapture(discardPending: false)
-        if task == nil {
+        if task == nil && endLongDictation == nil {
             finishStoppedUtterance()
         } else {
+            endLongDictation?(false)
             scheduleStopTimeout()
         }
     }
@@ -637,6 +752,8 @@ final class NativeSpeech {
         endCapture()
         task?.cancel()
         task = nil
+        endLongDictation?(true)
+        endLongDictation = nil
         engine = nil
         #if os(iOS)
         if let previous = previousAudioConfiguration {
@@ -673,4 +790,10 @@ public func startNativeSpeech(_ id: UInt64, _ locale: UnsafePointer<CChar>, _ pr
 @_cdecl("robius_speech_stop")
 public func stopNativeSpeech(_ id: UInt64, _ cancel: Bool) {
     DispatchQueue.main.async { sessions[id]?.stop(cancel: cancel) }
+}
+
+/// Only valid during a transcript's `robius_speech_event`, so this is already on the main queue.
+@_cdecl("robius_speech_is_word")
+public func isNativeSpeechWord(_ id: UInt64, _ word: UnsafePointer<CChar>) -> Bool {
+    sessions[id]?.isWord(String(cString: word)) ?? true
 }

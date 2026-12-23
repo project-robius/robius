@@ -7,7 +7,7 @@
 
 use std::sync::{Mutex, OnceLock};
 use jni::{JNIEnv, NativeMethod, objects::{GlobalRef, JClass, JObject, JString, JValue}, sys::{jfloat, jint, jlong}};
-use crate::{codes, error_kind_from_code, NativeSpeechEvent, NativeSpeechOptions, SpeechError, SpeechErrorKind};
+use crate::{codes, dictation::uncapitalize_after_pauses, error_kind_from_code, NativeSpeechEvent, NativeSpeechOptions, SpeechError, SpeechErrorKind};
 
 static BRIDGE: OnceLock<Mutex<Option<GlobalRef>>> = OnceLock::new();
 
@@ -63,7 +63,7 @@ fn bridge(env: &mut JNIEnv, activity: &JObject) -> jni::errors::Result<GlobalRef
     Ok(global)
 }
 
-extern "system" fn native_event(mut env: JNIEnv, _: JClass, id: jlong, kind: jint, text: JString, level: jfloat) {
+extern "system" fn native_event(mut env: JNIEnv, class: JClass, id: jlong, kind: jint, text: JString, level: jfloat) {
     // Java invokes this on the main thread. Decoding/callback failures must not
     // unwind through JNI, and app callbacks are isolated by crate::emit as well.
     let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
@@ -71,7 +71,13 @@ extern "system" fn native_event(mut env: JNIEnv, _: JClass, id: jlong, kind: jin
             else { env.get_string(&text).map(String::from).unwrap_or_default() };
         let event = match kind {
             codes::STARTED => NativeSpeechEvent::Started,
-            codes::PARTIAL | codes::FINAL => NativeSpeechEvent::Transcript { text, is_final: kind == codes::FINAL },
+            codes::PARTIAL | codes::FINAL => {
+                let text = uncapitalize_after_pauses(&text, |word| is_word(&mut env, &class, id, word).unwrap_or_else(|_| {
+                    let _ = env.exception_clear();
+                    true
+                }));
+                NativeSpeechEvent::Transcript { text, is_final: kind == codes::FINAL }
+            }
             codes::LEVEL => NativeSpeechEvent::AudioLevel(if level.is_finite() { level.clamp(0.0, 1.0) } else { 0.0 }),
             codes::STOPPED => NativeSpeechEvent::Stopped,
             codes::ERROR..=codes::ERROR_AUDIO => {
@@ -82,6 +88,11 @@ extern "system" fn native_event(mut env: JNIEnv, _: JClass, id: jlong, kind: jin
         crate::emit(id as u64, event);
     }));
     if env.exception_check().unwrap_or(false) { let _ = env.exception_clear(); }
+}
+
+fn is_word(env: &mut JNIEnv, class: &JClass, id: jlong, word: &str) -> jni::errors::Result<bool> {
+    let word = env.new_string(word)?;
+    env.call_static_method(class, "isWord", "(JLjava/lang/String;)Z", &[JValue::Long(id), JValue::Object(&word)])?.z()
 }
 
 pub(super) fn is_supported() -> bool {

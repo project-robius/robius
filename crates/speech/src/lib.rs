@@ -42,7 +42,8 @@ pub struct NativeSpeechOptions {
     /// A BCP-47 locale (e.g., `"en-US"`), or the OS's default speech language.
     pub locale: Option<String>,
     /// Prefer on-device recognition when the native service supports it.
-    /// Otherwise the system service may need a network connection.
+    /// Otherwise the system service may need a network connection,
+    /// and Android's doesn't add punctuation then.
     pub prefer_on_device: bool,
 }
 
@@ -114,6 +115,9 @@ pub enum NativeSpeechEvent {
     ///
     /// If `is_final` is `false`, the text is a partial transcript that may be updated/changed later.
     /// If `is_final` is `true`, the text is a final transcript that is fully "committed".
+    ///
+    /// An utterance often continues a sentence, so its first word is only capitalized
+    /// if it always is, like "I" or a name. [`Dictation`] capitalizes the start of each sentence.
     Transcript {
         text: String,
         is_final: bool,
@@ -175,7 +179,7 @@ pub struct NativeSpeechSession {
     id: u64,
 }
 
-/// The short, stable name of the recognizer this build uses, e.g., `"apple-sfspeech"`.
+/// The short, stable name of the recognizer this build uses, e.g., `"apple-speech"`.
 /// Handy for logs and bug reports.
 pub fn engine_name() -> &'static str {
     backend::ENGINE

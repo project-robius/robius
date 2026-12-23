@@ -25,6 +25,7 @@ public class Intent {
     public Intent putExtra(String key, String value) { return this; }
     public Intent putExtra(String key, boolean value) { return this; }
     public Intent putExtra(String key, int value) { return this; }
+    public Intent putExtra(String key, android.os.ParcelFileDescriptor value) { return this; }
 }
 """,
     "android/content/pm/PackageManager.java": """package android.content.pm;
@@ -281,8 +282,41 @@ public class Application {
     }
 }
 """,
+    # The last version where the recognizer records by itself, so the following only has to compile.
     "android/os/Build.java": """package android.os;
-public class Build { public static class VERSION { public static int SDK_INT = 33; } }
+public class Build { public static class VERSION { public static int SDK_INT = 32; } }
+""",
+    "android/media/AudioFormat.java": """package android.media;
+public class AudioFormat { public static final int CHANNEL_IN_MONO = 16, ENCODING_PCM_16BIT = 2; }
+""",
+    "android/media/MediaRecorder.java": """package android.media;
+public class MediaRecorder { public static class AudioSource { public static final int VOICE_RECOGNITION = 6; } }
+""",
+    "android/media/AudioRecord.java": """package android.media;
+public class AudioRecord {
+    public AudioRecord(int source, int rate, int channel, int encoding, int buffer) {}
+    public static int getMinBufferSize(int rate, int channel, int encoding) { return 0; }
+    public void startRecording() {}
+    public int read(byte[] buffer, int offset, int size) { return size; }
+    public void stop() {}
+    public void release() {}
+}
+""",
+    "android/os/ParcelFileDescriptor.java": """package android.os;
+public class ParcelFileDescriptor {
+    public static ParcelFileDescriptor[] createPipe() { return null; }
+    public java.io.FileDescriptor getFileDescriptor() { return null; }
+    public void close() throws java.io.IOException {}
+    public static class AutoCloseOutputStream extends java.io.FileOutputStream {
+        public AutoCloseOutputStream(ParcelFileDescriptor file) { super(file.getFileDescriptor()); }
+    }
+}
+""",
+    "android/os/Process.java": """package android.os;
+public class Process {
+    public static final int THREAD_PRIORITY_URGENT_AUDIO = -19;
+    public static void setThreadPriority(int priority) {}
+}
 """,
     "android/os/Bundle.java": """package android.os;
 public class Bundle {
@@ -730,7 +764,7 @@ def main():
             path = root / name
             path.parent.mkdir(parents=True, exist_ok=True)
             path.write_text(source)
-        for name in ("NativeSpeech.java", "SpeechPermissionFragment.java"):
+        for name in ("NativeSpeech.java", "Microphone.java", "SpeechPermissionFragment.java"):
             shutil.copyfile(crate / "java/dev/robius/speech" / name, root / "dev/robius/speech" / name)
         # Keep platform/host classes on the parent loader and embedded speech
         # classes on a child loader, matching the Android InMemoryDexClassLoader.

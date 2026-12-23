@@ -25,7 +25,7 @@ cat > "$tmp/Info.plist" <<'PLIST'
 PLIST
 
 xcrun --sdk macosx swiftc -swift-version 5 -O -parse-as-library -D ROBIUS_SPEECH_TESTS \
-    "$tests_dir/../NativeSpeech.swift" "$tests_dir/SpeechTests.swift" \
+    "$tests_dir/../NativeSpeech.swift" "$tests_dir/../LongDictation.swift" "$tests_dir/SpeechTests.swift" \
     -Xlinker -sectcreate -Xlinker __TEXT -Xlinker __info_plist -Xlinker "$tmp/Info.plist" \
     -o "$tmp/speech-tests"
 "$tmp/speech-tests"
