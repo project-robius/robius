@@ -8,7 +8,7 @@ use std::{
     ptr::NonNull,
     sync::{Arc, Mutex, OnceLock, Weak},
     thread,
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use block2::{DynBlock, RcBlock};
@@ -16,18 +16,16 @@ use dispatch2::{DispatchQoS, DispatchQueue, DispatchTime, GlobalQueueIdentifier}
 use objc2::{
     define_class, msg_send,
     rc::{autoreleasepool, Allocated, Retained},
-    runtime::AnyObject,
-    ClassType, DefinedClass, MainThreadMarker, Message,
+    runtime::{AnyObject, Bool},
+    sel, ClassType, DefinedClass, MainThreadMarker, Message,
 };
-#[cfg(target_os = "macos")]
-use objc2_foundation::NSArray;
 use objc2_foundation::{
-    ns_string, NSBundle, NSDictionary, NSJSONSerialization, NSJSONWritingOptions, NSMutableCopying,
-    NSNumber, NSObjectProtocol, NSString,
+    ns_string, NSArray, NSBundle, NSDictionary, NSJSONSerialization, NSJSONWritingOptions,
+    NSMutableCopying, NSNumber, NSObjectProtocol, NSProcessInfo, NSString,
 };
 use objc2_user_notifications::{
-    UNMutableNotificationContent, UNNotificationContent, UNNotificationRequest,
-    UNNotificationServiceExtension, UNUserNotificationCenter,
+    UNMutableNotificationContent, UNNotificationContent, UNNotificationInterruptionLevel,
+    UNNotificationRequest, UNNotificationServiceExtension, UNUserNotificationCenter,
 };
 
 use super::Listing;
@@ -51,6 +49,11 @@ const SUBSYSTEM: &str = "NSExtensionService_Subsystem";
 /// How long the app still has to answer once the OS says it's giving up, before the original
 /// shows. The OS shows the original itself soon after, but without a badge the app set.
 const EXPIRY_GRACE: Duration = Duration::from_secs(1);
+/// How long to wait for the OS to list a push that's then taken down. It never lists one that came
+/// while the app was open.
+const TAKE_DOWN_TIME_LIMIT: Duration = Duration::from_secs(5);
+/// How long to wait before checking again whether the OS lists it, which doubles each time.
+const TAKE_DOWN_FIRST_PAUSE: Duration = Duration::from_millis(10);
 /// The entitlement that lets an extension show nothing for a push on iOS.
 const FILTERING_ENTITLEMENT: &str = "com.apple.developer.usernotifications.filtering";
 
@@ -314,7 +317,8 @@ enum Reply {
     Content(Retained<UNNotificationContent>),
     /// What was pushed.
     Original,
-    /// Nothing, where the extension may do that (see `may_filter`), else the original.
+    /// Nothing, where the extension may do that (see `may_filter`), else the original in the
+    /// notification list for a moment.
     Hidden,
 }
 
@@ -420,7 +424,23 @@ impl ContentHandler {
                 content.setBadge(badge.as_deref());
                 Retained::into_super(content)
             }
-            Reply::Original | Reply::Hidden => {
+            // iOS insists on showing it, so it goes into the notification list without a banner or
+            // a sound, and is taken down again right away.
+            Reply::Hidden => {
+                // Before the answer, since the OS may suspend the extension right after it.
+                take_down_once_listed(RequestHolder(request.retain()));
+                let content = request.content().mutableCopy();
+                content.setSound(None);
+                // interruptionLevel only exists on iOS 15+.
+                if content.respondsToSelector(sel!(setInterruptionLevel:)) {
+                    content.setInterruptionLevel(UNNotificationInterruptionLevel::Passive);
+                }
+                if let Some(badge) = badge {
+                    content.setBadge(Some(&NSNumber::new_u32(badge)));
+                }
+                Retained::into_super(content)
+            }
+            Reply::Original => {
                 let original = request.content();
                 match badge {
                     Some(badge) => {
@@ -434,6 +454,51 @@ impl ContentHandler {
         };
         self.0.call((NonNull::from(&*content),));
     }
+}
+
+/// Takes down a push as soon as the OS lists it, and keeps the extension running until then.
+fn take_down_once_listed(request: RequestHolder) {
+    let block = RcBlock::new(move |is_expired: Bool| {
+        // With `true`, the OS only says that it's about to suspend the extension.
+        if is_expired.as_bool() {
+            return;
+        }
+        run_caught(|| {
+            let started = Instant::now();
+            let mut pause = TAKE_DOWN_FIRST_PAUSE;
+            while !autoreleasepool(|_| take_down_if_listed(request.get()))
+                && started.elapsed() < TAKE_DOWN_TIME_LIMIT
+            {
+                thread::sleep(pause);
+                pause *= 2;
+            }
+        });
+    });
+    // SAFETY: the OS runs the block on another thread, and what it holds is `Send` and `Sync`.
+    unsafe {
+        NSProcessInfo::processInfo().performExpiringActivityWithReason_usingBlock(
+            ns_string!("Taking down a push that shows nothing"),
+            &block,
+        );
+    }
+}
+
+/// Takes down a push, or returns false if the OS doesn't list it.
+fn take_down_if_listed(request: &UNNotificationRequest) -> bool {
+    let Ok(center) = super::get_notification_center() else {
+        return false;
+    };
+    let deadline = Some(Instant::now() + TAKE_DOWN_TIME_LIMIT);
+    let id = request.identifier();
+    let os_id = id.to_string();
+    let is_listed = super::get_delivered_requests_until(center, deadline)
+        .is_some_and(|requests| requests.iter().any(|ids| ids.os_id == os_id));
+    if is_listed {
+        center.removeDeliveredNotificationsWithIdentifiers(&NSArray::from_retained_slice(&[id]));
+        // The OS may suspend the extension once this returns.
+        super::wait_until_sent_by(center, deadline);
+    }
+    is_listed
 }
 
 #[derive(Clone)]
