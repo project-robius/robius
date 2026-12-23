@@ -68,6 +68,10 @@ final class PostQueue {
      * by then, but timeouts that move by less than this can share a summary.
      */
     private static final long SUMMARY_LINGER_MS = 1_000;
+    /* How late Android can be to end a timeout. */
+    private static final long TIMEOUT_LAG_MS = 60_000;
+    /* A timeout far enough away to never matter. */
+    private static final long FAR_TIMEOUT_MS = 365L * 24 * 60 * 60 * 1_000;
     /* Each notify's own number, since a status update keeps the post number. */
     private static final String EXTRA_NOTIFY_NUMBER = "robius.notifications.extra.NOTIFY_NUMBER";
     /* Set on a notification that went out while the screen was off, so without a banner. */
@@ -94,6 +98,11 @@ final class PostQueue {
     private static final ArrayDeque<Change> changes = new ArrayDeque<Change>();
     /* NMS's own list at the latest read, by key. */
     private static HashMap<String, Record> listed = new HashMap<String, Record>();
+    /*
+     * When the latest timeout with each key ends. Below Android 16, NMS then removes whatever has
+     * the key, even if the notification with the timeout is long gone.
+     */
+    private static final HashMap<String, Long> timeouts = new HashMap<String, Long>();
     /* The next notify's number, from a random start so an earlier run's can't match. */
     private static long nextNotifyNumber = new Random().nextLong();
     /* Whether one of our group summaries may be showing; false spares the prune its binder call. */
@@ -395,6 +404,10 @@ final class PostQueue {
             Shortcuts.publish(
                     context, post.conversation[0], post.conversation[1], post.conversation[2]);
         }
+        // The post's own timeout, if it has one, replaces this.
+        if (hasOldTimeout(post.key(), previous)) {
+            post.builder.setTimeoutAfter(FAR_TIMEOUT_MS);
+        }
         boolean isScreenOn = isScreenOn();
         Notification notification = post.build(context, post.alertsOnce && previous != null
                 && mustStaySilent(previous, isScreenOn));
@@ -417,6 +430,17 @@ final class PostQueue {
                 && !previous.group.equals(notification.getGroup())) {
             pruneLater();
         }
+    }
+
+    /* Whether an earlier timeout would still remove a new post with `key`, unless it's replaced. */
+    private static boolean hasOldTimeout(String key, Record previous) {
+        if (Build.VERSION.SDK_INT >= 36) {
+            return false;
+        }
+        long now = SystemClock.elapsedRealtime();
+        timeouts.values().removeIf(timeoutAt -> now - timeoutAt > TIMEOUT_LAG_MS);
+        // An earlier run of the app may have posted `previous`.
+        return timeouts.containsKey(key) || (previous != null && previous.timeoutAt >= 0);
     }
 
     /*
@@ -705,6 +729,9 @@ final class PostQueue {
             change.leftGroup = previous.group;
         }
         addChange(change);
+        if (Build.VERSION.SDK_INT < 36 && record.timeoutAt >= 0) {
+            timeouts.put(record.key(), record.timeoutAt);
+        }
     }
 
     /*
