@@ -301,7 +301,24 @@ fn add_request(center: &UNUserNotificationCenter, built: BuiltRequest) -> Result
     if let (Err(_), Some(copy)) = (&result, built.image_copy) {
         let _ = std::fs::remove_file(copy);
     }
+    // UN's answer doesn't always say that the app's notifications are turned off: iOS 26 and
+    // macOS 27 accept the request but don't show it, and iOS 27 fails it with an unnamed error.
+    if is_permission_denied(center) {
+        return Err(Error::PermissionDenied);
+    }
     result
+}
+
+/// Whether the user or the OS has turned the app's notifications off.
+fn is_permission_denied(center: &UNUserNotificationCenter) -> bool {
+    wait_for_answer(
+        |block| center.getNotificationSettingsWithCompletionHandler(block),
+        |settings: NonNull<UNNotificationSettings>| {
+            let settings = unsafe { settings.as_ref() };
+            settings.authorizationStatus() == UNAuthorizationStatus::Denied
+        },
+    )
+    .unwrap_or(false)
 }
 
 /// Upgrades a conversation notification to a communication notification, falling back to
