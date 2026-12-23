@@ -38,9 +38,6 @@ pub(crate) struct Post {
     pub(crate) fingerprint: u64,
     /// No sound and no banner.
     pub(crate) is_quiet: bool,
-    /// It shows already, and is only posted again to end up on top of an older one.
-    #[cfg_attr(not(target_vendor = "apple"), allow(dead_code))]
-    pub(crate) is_only_for_order: bool,
 }
 
 /// One thing a split show has the backend do.
@@ -182,18 +179,17 @@ pub(crate) fn plan_show(options: &NotificationOptions, listed: &[Listed]) -> Pla
             .iter()
             .position(|(_, status)| matches!(status, Status::Changed | Status::New));
         for (i, (child, (fingerprint, status))) in children.into_iter().zip(statuses).enumerate() {
-            let (is_quiet, is_only_for_order) = match status {
-                Status::New => (!may_alert || Some(i) != newest_new, false),
-                Status::Changed => (true, false),
+            let is_quiet = match status {
+                Status::New => !may_alert || Some(i) != newest_new,
+                Status::Changed => true,
                 // Posted again after an older one, so the newest message still ends up on top.
-                Status::Unchanged if first_posted.is_some_and(|first| first < i) => (true, true),
+                Status::Unchanged if first_posted.is_some_and(|first| first < i) => true,
                 Status::Unchanged | Status::Dismissed => continue,
             };
             posts.push(Post {
                 options: child,
                 fingerprint,
                 is_quiet,
-                is_only_for_order,
             });
         }
     }

@@ -68,7 +68,10 @@ impl PushedInner {
         match *self {}
     }
 
-    pub(crate) fn show(self, _options: crate::notification::NotificationOptions) -> Result<()> {
+    pub(crate) fn show(
+        self,
+        _notifications: Vec<crate::notification::NotificationOptions>,
+    ) -> Result<()> {
         match self {}
     }
 
@@ -81,6 +84,10 @@ impl PushedInner {
     }
 
     pub(crate) fn can_hide(&self) -> bool {
+        match *self {}
+    }
+
+    pub(crate) fn can_show_several(&self) -> bool {
         match *self {}
     }
 
