@@ -8,13 +8,16 @@
 //! including when it gets released.
 //! See <https://learn.microsoft.com/windows/apps/develop/input/enable-continuous-dictation>
 
-use crate::{emit, NativeSpeechEvent, NativeSpeechOptions, SpeechError, SpeechErrorKind};
+use crate::{dictation::uncapitalize, emit, NativeSpeechEvent, NativeSpeechOptions, SpeechError, SpeechErrorKind};
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, OnceLock, mpsc};
 use std::sync::atomic::{AtomicU8, Ordering};
 use std::time::{Duration, Instant};
 use windows::core::{Interface, IUnknown, PCWSTR, PWSTR, HRESULT};
-use windows::Win32::Globalization::LocaleNameToLCID;
+use windows::Win32::Foundation::S_FALSE;
+use windows::Win32::Globalization::{
+    LCIDToLocaleName, LocaleNameToLCID, ISpellChecker, ISpellCheckerFactory, SpellCheckerFactory,
+};
 use windows::Win32::Media::Speech::*;
 use windows::Win32::System::Com::{
     CoCreateInstance, CoInitializeEx, CoTaskMemFree, CoUninitialize,
@@ -161,6 +164,7 @@ fn run(
         return Ok(());
     }
     emit(id, NativeSpeechEvent::Started);
+    let dictionary = Dictionary::new(&recognition.recognizer);
     let mut stop_deadline = None;
     let mut partial = String::new();
     loop {
@@ -179,7 +183,7 @@ fn run(
             if control.state.load(Ordering::Acquire) == CANCELLED {
                 return Ok(());
             }
-            if handle_event(id, &event, &mut partial, control, stop_deadline.is_some())? {
+            if handle_event(id, &event, &mut partial, control, &dictionary, stop_deadline.is_some())? {
                 return Ok(());
             }
         }
@@ -196,10 +200,17 @@ fn run(
 }
 
 /// Returns true when SAPI has ended this stream.
-fn handle_event(id: u64, event: &Event, partial: &mut String, control: &Control, stopping: bool) -> Result<bool, SpeechError> {
+fn handle_event(
+    id: u64,
+    event: &Event,
+    partial: &mut String,
+    control: &Control,
+    dictionary: &Dictionary,
+    stopping: bool,
+) -> Result<bool, SpeechError> {
     match SPEVENTENUM(event.0._bitfield & 0xffff) {
         SPEI_HYPOTHESIS | SPEI_RECOGNITION => {
-            let text = event.text()?;
+            let text = uncapitalize(&event.text()?, |word| dictionary.contains(word));
             let is_final = event.0._bitfield & 0xffff == SPEI_RECOGNITION.0;
             if is_final {
                 partial.clear();
@@ -244,6 +255,39 @@ fn handle_event(id: u64, event: &Event, partial: &mut String, control: &Control,
 fn finish_partial(id: u64, partial: &mut String, control: &Control) {
     if !partial.is_empty() && control.state.load(Ordering::Acquire) != CANCELLED {
         emit(id, NativeSpeechEvent::Transcript { text: std::mem::take(partial), is_final: true });
+    }
+}
+
+/// The system's spell checker for the recognizer's language, if there is one.
+#[derive(Default)]
+struct Dictionary {
+    is_english: bool,
+    spell_checker: Option<ISpellChecker>,
+}
+
+impl Dictionary {
+    fn new(recognizer: &ISpRecognizer) -> Self {
+        let mut status = SPRECOGNIZERSTATUS::default();
+        let mut name = [0; 85]; // LOCALE_NAME_MAX_LENGTH
+        let spell_checker = unsafe {
+            let _ = recognizer.GetStatus(&mut status);
+            LCIDToLocaleName(status.aLangID[0].into(), Some(&mut name), 0);
+            CoCreateInstance::<_, ISpellCheckerFactory>(&SpellCheckerFactory, None, CLSCTX_INPROC_SERVER)
+                .and_then(|factory| factory.CreateSpellChecker(PCWSTR(name.as_ptr())))
+        };
+        let primary_language = status.aLangID[0] & 0x3ff;
+        Self { is_english: primary_language == 9, spell_checker: spell_checker.ok() }
+    }
+
+    /// Whether `word` is spelled right, e.g., "and", but not "monday" or "i'm".
+    fn contains(&self, word: &str) -> bool {
+        let is_single_letter = word.chars().take_while(|c| c.is_alphabetic()).count() == 1;
+        if self.is_english && is_single_letter && word != "a" { return false; }
+        let Some(spell_checker) = &self.spell_checker else { return true };
+        let word: Vec<u16> = word.encode_utf16().chain(Some(0)).collect();
+        let mut mistake = None;
+        unsafe { spell_checker.Check(PCWSTR(word.as_ptr())) }
+            .is_ok_and(|mistakes| unsafe { mistakes.Next(&mut mistake) } == S_FALSE)
     }
 }
 
@@ -393,9 +437,9 @@ mod tests {
         let mut event = Event(SPEVENT::default());
         worker(id, || {
             event.0._bitfield = SPEI_FALSE_RECOGNITION.0;
-            assert!(!handle_event(id, &event, &mut pending, &control, true)?);
+            assert!(!handle_event(id, &event, &mut pending, &control, &Dictionary::default(), true)?);
             event.0._bitfield = SPEI_END_SR_STREAM.0;
-            assert!(handle_event(id, &event, &mut pending, &control, true)?);
+            assert!(handle_event(id, &event, &mut pending, &control, &Dictionary::default(), true)?);
             Ok(())
         });
         assert_eq!(*events.lock().unwrap(), vec![
@@ -413,7 +457,7 @@ mod tests {
         let mut event = Event(SPEVENT::default());
         event.0._bitfield = SPEI_END_SR_STREAM.0;
         event.0.lParam.0 = 0x80004005u32 as i32 as isize; // E_FAIL, not an owned pointer.
-        worker(id, || handle_event(id, &event, &mut pending, &control, true).map(|_| ()));
+        worker(id, || handle_event(id, &event, &mut pending, &control, &Dictionary::default(), true).map(|_| ()));
         let events = events.lock().unwrap();
         assert!(matches!(events.as_slice(), [
             NativeSpeechEvent::Transcript { text, is_final: true }, NativeSpeechEvent::Error(_)
@@ -428,7 +472,7 @@ mod tests {
         let mut pending = "unrecognized words".to_owned();
         let mut event = Event(SPEVENT::default());
         event.0._bitfield = SPEI_FALSE_RECOGNITION.0;
-        assert!(!handle_event(id, &event, &mut pending, &control, false).unwrap());
+        assert!(!handle_event(id, &event, &mut pending, &control, &Dictionary::default(), false).unwrap());
         assert_eq!(*events.lock().unwrap(), vec![NativeSpeechEvent::Transcript { text: String::new(), is_final: true }]);
         assert!(pending.is_empty());
         control.state.store(CANCELLED, Ordering::Release);

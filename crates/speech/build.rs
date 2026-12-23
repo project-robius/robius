@@ -1,4 +1,4 @@
-use std::{env, path::PathBuf, process::Command};
+use std::{env, fs, path::PathBuf, process::Command};
 
 mod android_build;
 
@@ -37,7 +37,8 @@ fn apple_build(target_os: &str) {
         panic!("robius-speech could not build its Swift bridge: {reason}");
     };
 
-    println!("cargo:rerun-if-changed=swift/NativeSpeech.swift");
+    let sources = ["swift/NativeSpeech.swift", "swift/LongDictation.swift"];
+    for source in sources { println!("cargo:rerun-if-changed={source}"); }
     for key in ["MACOSX_DEPLOYMENT_TARGET", "IPHONEOS_DEPLOYMENT_TARGET", "IPHONESIMULATOR_DEPLOYMENT_TARGET", "DEVELOPER_DIR", "SDKROOT"] {
         println!("cargo:rerun-if-env-changed={key}");
     }
@@ -71,13 +72,27 @@ fn apple_build(target_os: &str) {
     }
     let sdk_path = String::from_utf8(sdk_result.stdout).unwrap();
     let sdk_path = sdk_path.trim();
+    let Ok(info) = Command::new("xcrun").args(["--sdk", sdk, "swiftc", "-target", &target, "-sdk", sdk_path, "-print-target-info"]).output() else {
+        missing_toolchain("the Swift compiler is not installed");
+    };
+    if !info.status.success() {
+        missing_toolchain("cannot query the Swift version and runtime search paths");
+    }
+    let info = String::from_utf8_lossy(&info.stdout);
+    // The same check as in the Swift files: only what it includes there uses Swift's concurrency library.
+    let version = info.split("Swift version ").nth(1).unwrap_or_default();
+    let mut version = version.split(|c: char| !c.is_ascii_digit()).map_while(|number| number.parse::<u32>().ok());
+    let uses_concurrency = (version.next(), version.next()) >= (Some(6), Some(2));
     let library = out.join("librobius_speech.a");
-    let result = Command::new("xcrun").args([
+    let mut swiftc = Command::new("xcrun");
+    swiftc.args([
         "--sdk", sdk, "swiftc", "-swift-version", "5", "-O", "-emit-library", "-static", "-parse-as-library",
-        "-module-name", "RobiusSpeech", "-target", &target, "-sdk", sdk_path,
-        "-module-cache-path",
-    ]).arg(out.join("swift-module-cache")).arg("swift/NativeSpeech.swift").arg("-o").arg(&library).output();
-    let Ok(result) = result else { missing_toolchain("the Swift compiler is not installed") };
+        "-module-name", "RobiusSpeech", "-target", &target, "-sdk", sdk_path, "-module-cache-path",
+    ]).arg(out.join("swift-module-cache")).args(sources).arg("-o").arg(&library);
+    if uses_concurrency {
+        swiftc.args(["-Xfrontend", "-disable-autolink-library", "-Xfrontend", "swift_Concurrency"]);
+    }
+    let Ok(result) = swiftc.output() else { missing_toolchain("the Swift compiler is not installed") };
     if !result.status.success() {
         bridge_failed(&format!("the Swift bridge did not compile:\n{}", String::from_utf8_lossy(&result.stderr).trim()));
     }
@@ -85,17 +100,21 @@ fn apple_build(target_os: &str) {
     println!("cargo:rustc-link-search=native={sdk_path}/usr/lib/swift");
     println!("cargo:rustc-link-search=native=/usr/lib/swift");
     println!("cargo:rustc-link-lib=static=robius_speech");
-    for framework in ["Speech", "AVFoundation", "Foundation"] {
+    if uses_concurrency {
+        // To support systems older than macOS 12 and iOS 15, Apple's linker expects the app to bring its
+        // own copy of Swift's concurrency library. We only use it on newer systems, which have it built
+        // in, so we link the system's one, using a copy of its stub without those special instructions.
+        let stub = format!("{sdk_path}/usr/lib/swift/libswift_Concurrency.tbd");
+        let Ok(stub) = fs::read_to_string(&stub) else { missing_toolchain(&format!("cannot read {stub}")) };
+        fs::write(out.join("librobius_speech_concurrency.tbd"), stub.replace("$ld$previous$", "$unused$")).unwrap();
+        println!("cargo:rustc-link-lib=dylib=robius_speech_concurrency");
+    }
+    let ui_framework = if target_os == "macos" { "AppKit" } else { "UIKit" };
+    for framework in ["Speech", "AVFoundation", "Foundation", ui_framework] {
         println!("cargo:rustc-link-lib=framework={framework}");
     }
     // Swift's compiler supplies compatibility libraries from its toolchain.
-    let Ok(info) = Command::new("xcrun").args(["--sdk", sdk, "swiftc", "-target", &target, "-sdk", sdk_path, "-print-target-info"]).output() else {
-        missing_toolchain("the Swift compiler is not installed");
-    };
-    if !info.status.success() {
-        missing_toolchain("cannot query the Swift runtime search paths");
-    }
-    for line in String::from_utf8_lossy(&info.stdout).lines() {
+    for line in info.lines() {
         let path = line.trim().trim_end_matches(',').trim_matches('"');
         if path.starts_with('/') && path.contains("/lib/swift") {
             println!("cargo:rustc-link-search=native={path}");

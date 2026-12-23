@@ -3,12 +3,12 @@
 `robius-speech` provides native streaming speech-to-text input and microphone capture for Rust apps.
 
 * This crate currently only allows access to speech recognition (speech-to-text) services, not text-to-speech.
-* This crate doesn't offer integration with third-party transcription services or model downloads.
+* This crate doesn't offer integration with third-party transcription services or models.
 
 | Platform | Native service | Requirements |
 | --- | --- | --- |
-| macOS | ✅ SFSpeechRecognizer and AVAudioEngine | macOS 11+, microphone and speech permission |
-| iOS | ✅ SFSpeechRecognizer and AVAudioEngine | iOS 13+, microphone and speech permission |
+| macOS | ✅ SpeechAnalyzer (macOS 26+) or SFSpeechRecognizer, and AVAudioEngine | macOS 11+, microphone and speech permission |
+| iOS | ✅ SpeechAnalyzer (iOS 26+) or SFSpeechRecognizer, and AVAudioEngine | iOS 13+, microphone and speech permission |
 | Android | ✅ SpeechRecognizer | API 26+, installed recognition service, microphone permission |
 | Windows | ✅ SAPI dictation and native audio input | Installed system speech language and microphone access |
 | Linux, Web | ❌ Unavailable | `is_supported()` returns false |
@@ -53,6 +53,10 @@ Within a session, partial transcripts replace the current "utterance",
 but final transcripts commit the full utterance, with recognition continuing across
 as many utterances as the user speaks. An "utterance" is just a chunk of words spoken by the user.
 
+On macOS 26+, iOS 26+, and Android 13+, a whole session is usually one utterance,
+with the punctuation and capital letters that the user's sentences need.
+Older recognizers start a new utterance after every short pause, even in the middle of a sentence.
+
 Calling `stop()` closes the microphone but still allows the final result to arrive,
 whereas `cancel()` (or just dropping the session) discards anything that's still pending.
 A session ends with exactly one terminal event, `Stopped` or `Error`,
@@ -91,6 +95,12 @@ Partials revise the current utterance in place and finals commit it, with a spac
 between the dictated words and whatever the user typed (but not before punctuation,
 or after an opening bracket, or between CJK characters).
 
+Recognizers capitalize the first word after a pause, even in the middle of a sentence.
+This crate undoes that, except for words that are always capitalized,
+and `Dictation` then capitalizes the start of each sentence.
+On Android, which has no dictionary of names, that exception only covers "I", weekdays,
+months, and words with other capital letters, like "NASA".
+
 Users also keep typing and clicking while they dictate, and that shouldn't lose or repeat
 a word. When you see the user about to change the field (a keystroke, a click that moves
 the caret), call `interrupt()` before their edit lands, and `settle()` with the field's new
@@ -114,11 +124,26 @@ Note that running a raw executable (e.g., `cargo run`) won't work with audio/spe
 you need an app bundle that has an embedded plist.
 The apple backend in this crate will detect that case and report an error.
 
+On macOS 26+ and iOS 26+, SpeechAnalyzer only works once the system has downloaded the user's language,
+which can be around 500 MB. If it's missing, this crate asks the system to download it in the background,
+but only over a network that isn't metered, and uses SFSpeechRecognizer until then.
+You need Xcode 26 or newer to build an app that uses SpeechAnalyzer.
+
 **Android.** Declare `android.permission.RECORD_AUDIO` and a `queries` intent for
 `android.speech.RecognitionService` in your manifest. The runtime permission
 request is handled for you, through a headless fragment whose result routes back
 to the crate rather than to your activity's `onRequestPermissionsResult`, so no
 permission plumbing of your own is needed. This works just like other robius crates.
+
+On Android 13+, this crate records the microphone itself and passes the audio to the system's
+recognizer, which then keeps listening after a pause. It leaves out most of each pause,
+because a recognizer that hears one capitalizes the next word, and then this crate can't tell names
+from other words. With a lot of background noise, though, it passes on everything.
+If a device's recognizer can't use that audio, it records the microphone by itself,
+like on older Android versions.
+
+Android only adds punctuation when it recognizes speech offline. It usually downloads the device's
+language for that by itself, and this crate uses online recognition until then.
 
 Recognition needs the app's current `Activity`. Makepad apps get it through
 `robius-use-makepad`. An app that uses `android-activity` 0.6.1 or newer (e.g.,

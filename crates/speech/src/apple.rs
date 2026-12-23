@@ -1,17 +1,18 @@
-//! macOS and iOS dictation, bridged to `SFSpeechRecognizer` and `AVAudioEngine`.
+//! macOS and iOS dictation, bridged to Apple's Speech framework and `AVAudioEngine`.
 //!
 //! The Swift side in `swift/NativeSpeech.swift` does the real work, including
 //! asking for both permissions; this module is just the C ABI between the two.
 
 use std::ffi::{c_char, CStr, CString};
-use crate::{codes, emit, error_kind_from_code, NativeSpeechEvent, NativeSpeechOptions, SpeechError};
+use crate::{codes, dictation::uncapitalize, emit, error_kind_from_code, NativeSpeechEvent, NativeSpeechOptions, SpeechError};
 
 extern "C" {
     fn robius_speech_start(id: u64, locale: *const c_char, prefer_on_device: bool);
     fn robius_speech_stop(id: u64, cancel: bool);
+    fn robius_speech_is_word(id: u64, word: *const c_char) -> bool;
 }
 
-pub(super) const ENGINE: &str = "apple-sfspeech";
+pub(super) const ENGINE: &str = "apple-speech";
 
 pub(super) fn is_supported() -> bool { true }
 
@@ -31,10 +32,15 @@ extern "C" fn robius_speech_event(id: u64, kind: i32, text: *const c_char, level
         if text.is_null() { String::new() }
         else { unsafe { CStr::from_ptr(text) }.to_string_lossy().into_owned() }
     };
+    let is_word = |word: &str| {
+        CString::new(word).is_ok_and(|word| unsafe { robius_speech_is_word(id, word.as_ptr()) })
+    };
     let event = match kind {
         codes::STARTED => NativeSpeechEvent::Started,
-        codes::PARTIAL => NativeSpeechEvent::Transcript { text: text(), is_final: false },
-        codes::FINAL => NativeSpeechEvent::Transcript { text: text(), is_final: true },
+        codes::PARTIAL | codes::FINAL => NativeSpeechEvent::Transcript {
+            text: uncapitalize(&text(), is_word),
+            is_final: kind == codes::FINAL,
+        },
         codes::LEVEL => NativeSpeechEvent::AudioLevel(if level.is_finite() { level.clamp(0.0, 1.0) } else { 0.0 }),
         codes::STOPPED => NativeSpeechEvent::Stopped,
         _ => NativeSpeechEvent::Error(SpeechError::new(error_kind_from_code(kind), text())),
