@@ -85,6 +85,7 @@ objc2-foundation = { workspace = true, features = [
     "NSNotification",
     "NSObject",
     "NSOperation",
+    "NSProcessInfo",
     "NSPropertyList",
     "NSSet",
     "NSString",

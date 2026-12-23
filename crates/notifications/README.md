@@ -647,10 +647,11 @@ fn main() {
   push becomes the newest message's notification. The app knows it by that id
   afterwards: `get_active_notification_ids`, `cancel`, `show`,
   `update_after_reply` and interactions treat it like the app's own.
-- `hide` shows nothing on macOS. On iOS it only does with the
+- `hide` shows nothing. iOS only lets an extension do that with the
   `com.apple.developer.usernotifications.filtering` entitlement, which Apple
-  grants on request, and the original shows without it. `can_hide` says which,
-  e.g. to leave a push to a running app that shows its own notification.
+  grants on request. Without it, the push goes into the notification list
+  without a banner or a sound, and is taken down again right away. `can_hide`
+  says whether it stays out of the list altogether.
 - `set_badge` sets the app's badge with the answer, unless the shown
   notification has a badge count of its own.
 - The extension needs no `register_app` or handlers, since interactions go to
@@ -759,7 +760,7 @@ is listed here:
 | `com.apple.developer.usernotifications.communication`, plus `INSendMessageIntent` in `NSUserActivityTypes` | the `apple-communication` feature (plain rendering without them) | Apple entitlements and Info.plist |
 | Running from a bundled `.app` | the whole crate on macOS (`Error::NoAppBundle` otherwise) | macOS packaging |
 | A notification service extension: an `.appex` whose Info.plist names the `com.apple.usernotifications.service` extension point and the `RobiusNotificationService` class | `run_service_extension` (see Pushed notifications) | Apple packaging |
-| `com.apple.developer.usernotifications.filtering` (granted by Apple) on the extension | `PushedNotification::hide` showing nothing on iOS (the original shows without it) | Apple entitlements |
+| `com.apple.developer.usernotifications.filtering` (granted by Apple) on the extension | `PushedNotification::hide` keeping a push out of the notification list altogether on iOS (without it, the push is there for a moment) | Apple entitlements |
 | An installed `.desktop` file | the app's name, icon and badge on Linux | Linux packaging |
 | The package manifest's `ToastActivatorCLSID`, passed to `set_activator_clsid` | `register_app` in an MSIX-packaged Windows app (`Error::InvalidAppIdentity` otherwise) | the app's `AppIdentity` |
 | Running the app with `--unregister-notifications` before uninstalling it | removing the app's registration, icon, picture copies and notifications on Windows | the app's uninstaller |
