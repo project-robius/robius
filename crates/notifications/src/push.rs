@@ -83,14 +83,16 @@ impl PushedNotification {
         self.inner.show_original();
     }
 
-    /// Shows nothing if [`can_hide`](Self::can_hide), else the original.
+    /// Shows nothing. If the OS insists on showing something (see [`can_hide`](Self::can_hide)),
+    /// the original goes into the notification list without a banner or a sound, and is taken down
+    /// again right away.
     pub fn hide(self) {
         self.inner.hide();
     }
 
-    /// Returns whether [`hide`](Self::hide) shows nothing: always on macOS, and on iOS with the
-    /// entitlement that lets the extension filter notifications
-    /// (`com.apple.developer.usernotifications.filtering`).
+    /// Returns whether [`hide`](Self::hide) keeps the push out of the notification list altogether:
+    /// always on macOS, and on iOS with the entitlement that lets the extension filter
+    /// notifications (`com.apple.developer.usernotifications.filtering`).
     pub fn can_hide(&self) -> bool {
         self.inner.can_hide()
     }
