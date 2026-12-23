@@ -12,6 +12,7 @@ import android.os.Build;
 import android.os.Handler;
 import android.os.HandlerThread;
 import android.os.Looper;
+import android.os.PowerManager;
 import android.os.SystemClock;
 import android.service.notification.StatusBarNotification;
 import android.text.TextUtils;
@@ -69,6 +70,10 @@ final class PostQueue {
     private static final long SUMMARY_LINGER_MS = 1_000;
     /* Each notify's own number, since a status update keeps the post number. */
     private static final String EXTRA_NOTIFY_NUMBER = "robius.notifications.extra.NOTIFY_NUMBER";
+    /* Set on a notification that went out while the screen was off, so without a banner. */
+    private static final String EXTRA_SCREEN_WAS_OFF = "robius.notifications.extra.SCREEN_WAS_OFF";
+    /* The longest a banner stays up, going by Android's accessibility settings. */
+    private static final long MAX_BANNER_MS = 120_000;
 
     private static final Object lock = new Object();
     /* Guarded by `lock`. */
@@ -390,7 +395,12 @@ final class PostQueue {
             Shortcuts.publish(
                     context, post.conversation[0], post.conversation[1], post.conversation[2]);
         }
-        Notification notification = post.build(context);
+        boolean isScreenOn = isScreenOn();
+        Notification notification = post.build(context, post.alertsOnce && previous != null
+                && mustStaySilent(previous, isScreenOn));
+        if (!isScreenOn) {
+            notification.extras.putBoolean(EXTRA_SCREEN_WAS_OFF, true);
+        }
         // Only once it's built, so a post that fails to build takes nothing away.
         if (previous == null) {
             makeRoom(manager, post.group);
@@ -407,6 +417,20 @@ final class PostQueue {
                 && !previous.group.equals(notification.getGroup())) {
             pruneLater();
         }
+    }
+
+    /*
+     * Whether a quiet update of `previous` has to be silent, since Android shows a banner even for
+     * a quiet one if the notification has had none so far, e.g., due to Do Not Disturb. It isn't
+     * always silent, as that would cut short a banner that's up, or the screen lighting up for it.
+     */
+    private static boolean mustStaySilent(Record previous, boolean isScreenOn) {
+        return previous.isSilent || (previous.wasScreenOff && isScreenOn)
+                || System.currentTimeMillis() - previous.postTime > MAX_BANNER_MS;
+    }
+
+    private static boolean isScreenOn() {
+        return context.getSystemService(PowerManager.class).isInteractive();
     }
 
     /*
@@ -583,13 +607,16 @@ final class PostQueue {
         }
         builder.setSubText(status);
         builder.setOnlyAlertOnce(true);
+        String key = Post.key(Post.NOTIFICATION_ID, tag);
+        if (mustStaySilent(records.get(key), isScreenOn())) {
+            Post.silence(builder, showing.getGroup());
+        }
         // NMS counts a timeout from each post, so this keeps it ending when the delete intent says.
         long timeoutAt = showing.extras.getLong(InteractionIntents.EXTRA_TIMEOUT_AT, -1);
         if (timeoutAt >= 0) {
             builder.setTimeoutAfter(Math.max(1, timeoutAt - SystemClock.elapsedRealtime()));
         }
-        notifyNow(manager, tag, Post.NOTIFICATION_ID, builder.build(),
-                isListed(Post.key(Post.NOTIFICATION_ID, tag)));
+        notifyNow(manager, tag, Post.NOTIFICATION_ID, builder.build(), isListed(key));
         queueSummary(showing.getGroup(), false);
     }
 
@@ -831,6 +858,9 @@ final class PostQueue {
         /* What a tap on it does, or null. */
         final PendingIntent contentIntent;
         final boolean isAutoCancel;
+        final boolean isSilent;
+        /* Whether the screen was off when it went out. */
+        final boolean wasScreenOff;
         /* How much of it the lock screen may show: the higher, the more. */
         final int visibility;
         /* The time it shows, in wall-clock ms, which Android also sorts it by. */
@@ -864,6 +894,9 @@ final class PostQueue {
             this.channelId = notification.getChannelId();
             this.contentIntent = notification.contentIntent;
             this.isAutoCancel = (flags & Notification.FLAG_AUTO_CANCEL) != 0;
+            this.isSilent =
+                    notification.getGroupAlertBehavior() == Notification.GROUP_ALERT_SUMMARY;
+            this.wasScreenOff = notification.extras.getBoolean(EXTRA_SCREEN_WAS_OFF);
             this.visibility = notification.visibility;
             this.when = notification.when;
             this.isPersistent = (flags & persistentFlags) != 0;

@@ -150,15 +150,24 @@ final class Post {
         }
     }
 
-    /* On the queue's thread, right before it's posted, which is when its PendingIntents are made. */
-    Notification build(Context context) {
+    /*
+     * AndroidX's `setSilent`: a grouped notification that leaves alerting to its summary, which
+     * ours never does.
+     */
+    static void silence(Notification.Builder builder, String group) {
+        builder.setGroupAlertBehavior(Notification.GROUP_ALERT_SUMMARY);
+        builder.setGroup(group != null ? group : SILENT_GROUP);
+    }
+
+    /*
+     * On the queue's thread, right before it's posted, which is when its PendingIntents are made.
+     * With `staysSilent`, it's silent even if the app didn't ask for that.
+     */
+    Notification build(Context context, boolean staysSilent) {
         builder.setChannelId(channelId);
         builder.setOnlyAlertOnce(alertsOnce);
-        if (isSilent) {
-            // AndroidX's `setSilent`: a grouped notification that leaves alerting to its summary,
-            // which ours never does.
-            builder.setGroupAlertBehavior(Notification.GROUP_ALERT_SUMMARY);
-            builder.setGroup(group != null ? group : SILENT_GROUP);
+        if (isSilent || staysSilent) {
+            silence(builder, group);
         } else {
             builder.setGroupAlertBehavior(Notification.GROUP_ALERT_ALL);
             builder.setGroup(group);
