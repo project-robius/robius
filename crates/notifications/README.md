@@ -812,6 +812,9 @@ enabled, so Android 13 and newer never show the prompt.
   edits that channel.
 - Conversations publish a long-lived launcher shortcut each, and a conversation
   the user customized posts in its own channel.
+- Someone without an avatar shows as the first letter of their name in a circle,
+  or as a silhouette if it has no letters. Android draws these itself, except in
+  one-to-one chats on Android 15 and newer, so there the crate does.
 - From Android 9 on, a message's image (`Message::set_image`) shows inline, or
   its text where the image can't (like on low-RAM devices), and a
   conversation's `set_image` goes on the newest message unless that has its

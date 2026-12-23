@@ -4,15 +4,25 @@ package robius.notifications;
 
 import android.app.Notification;
 import android.content.Context;
+import android.content.res.Configuration;
 import android.content.res.Resources;
 import android.graphics.Bitmap;
 import android.graphics.BitmapFactory;
+import android.graphics.Canvas;
+import android.graphics.Color;
+import android.graphics.ColorSpace;
+import android.graphics.Paint;
 import android.graphics.drawable.AdaptiveIconDrawable;
 import android.graphics.drawable.Icon;
 import android.util.Log;
 
-/* Image files decoded no bigger than they're shown, and the status bar icon. */
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
+
+/* Image files decoded no bigger than they're shown, drawn avatars, and the status bar icon. */
 final class Images {
+    /* The first letter or emoji of a name, with all that belongs to it. */
+    private static final Pattern INITIAL = Pattern.compile("(?=[\\p{L}\\p{So}])\\X");
     private static volatile Icon statusIcon;
     /* The fallback small icon's resource id, once resolved. */
     private static volatile int fallbackSmallIcon;
@@ -56,6 +66,47 @@ final class Images {
                 resources.getDimensionPixelSize(android.R.dimen.notification_large_icon_width),
                 resources.getDimensionPixelSize(android.R.dimen.notification_large_icon_height));
         return decode(path, size);
+    }
+
+    /*
+     * API 31+. The avatar that Android draws in a group for someone without one: the first letter
+     * of `name`, or a silhouette if it has none, on the accent color, in a shade of their own.
+     */
+    static Bitmap drawAvatar(Context context, String name) {
+        Resources resources = context.getResources();
+        int nightMode = resources.getConfiguration().uiMode & Configuration.UI_MODE_NIGHT_MASK;
+        int accent = context.getColor(nightMode == Configuration.UI_MODE_NIGHT_YES
+                ? android.R.color.system_accent1_200
+                : android.R.color.system_accent1_600);
+        // Android's own formula, so that a person looks the same here as in a group.
+        double luminance = Color.luminance(accent);
+        double shift = Math.abs(name.hashCode()) % 5 / 4.0 - 0.5
+                + Math.max(0.3 - luminance, 0) - Math.max(luminance - 0.7, 0);
+        ColorSpace lab = ColorSpace.get(ColorSpace.Named.CIE_LAB);
+        float[] shade = Color.valueOf(accent).convert(lab).getComponents();
+        shade[0] = Math.max(0, Math.min(100, shade[0] - (int) (shift * 60)));
+        int background = Color.valueOf(shade, lab).toArgb();
+
+        int size = resources.getDimensionPixelSize(android.R.dimen.notification_large_icon_width);
+        float center = size / 2f;
+        Bitmap avatar = Bitmap.createBitmap(size, size, Bitmap.Config.ARGB_8888);
+        Canvas canvas = new Canvas(avatar);
+        Paint paint = new Paint(Paint.ANTI_ALIAS_FLAG);
+        paint.setColor(background);
+        canvas.drawCircle(center, center, center, paint);
+        paint.setColor(Color.luminance(background) > 0.5 ? Color.BLACK : Color.WHITE);
+        Matcher initial = INITIAL.matcher(name);
+        if (initial.find()) {
+            paint.setTextAlign(Paint.Align.CENTER);
+            paint.setTextSize(center);
+            float baseline = center - (paint.ascent() + paint.descent()) / 2;
+            canvas.drawText(initial.group(), center, baseline, paint);
+        } else {
+            canvas.drawCircle(center, size * 0.37f, size * 0.14f, paint);
+            canvas.drawArc(size * 0.24f, size * 0.56f, size * 0.76f, size * 0.94f, 180, 180, true,
+                    paint);
+        }
+        return avatar;
     }
 
     static Icon icon(Bitmap bitmap) {
