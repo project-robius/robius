@@ -17,7 +17,6 @@ import android.content.IntentFilter;
 import android.content.LocusId;
 import android.content.res.Resources;
 import android.graphics.Bitmap;
-import android.graphics.drawable.Icon;
 import android.os.Build;
 import android.provider.Settings;
 import android.util.DisplayMetrics;
@@ -492,12 +491,16 @@ public final class Notifications {
                     String iconPath = senderIcons[i] != null
                             ? senderIcons[i]
                             : isGroup ? null : conversationIconPath;
-                    Icon icon = Images.icon(Images.decodeLargeIcon(context, iconPath));
+                    Bitmap avatar = Images.decodeLargeIcon(context, iconPath);
+                    // Android 15 and newer leave it empty in a one-to-one chat.
+                    if (avatar == null && !isGroup && Build.VERSION.SDK_INT >= 35) {
+                        avatar = Images.drawAvatar(context, senderNames[i]);
+                    }
                     Person.Builder person = new Person.Builder()
                             .setKey(senderIds[i])
                             .setName(senderNames[i]);
-                    if (icon != null) {
-                        person.setIcon(icon);
+                    if (avatar != null) {
+                        person.setIcon(Images.icon(avatar));
                     }
                     sender = person.build();
                     senders.put(senderIds[i], sender);
