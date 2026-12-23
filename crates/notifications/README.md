@@ -643,10 +643,14 @@ fn main() {
   `on_expiring` runs when the time is nearly up, and the original shows a
   second later unless the push is answered by then.
 - `show` shows a notification as `Notification::show` would: it takes the
-  place of the one showing with its id, and with `MessageLayout::Native` the
-  push becomes the newest message's notification. The app knows it by that id
+  place of the one showing with its id. The app knows it by that id
   afterwards: `get_active_notification_ids`, `cancel`, `show`,
   `update_after_reply` and interactions treat it like the app's own.
+- `show_all` shows several, the last one on top. While Apple can't reach a
+  device, it only keeps the newest push of each app, so this lets the next
+  push also show what the device missed. The push itself becomes the first new
+  notification, since the OS lists it by when it came, below whatever shows
+  after it. The same goes for new messages with `MessageLayout::Native`.
 - `hide` shows nothing. iOS only lets an extension do that with the
   `com.apple.developer.usernotifications.filtering` entitlement, which Apple
   grants on request. Without it, the push goes into the notification list
@@ -655,12 +659,12 @@ fn main() {
 - `set_badge` sets the app's badge with the answer, unless the shown
   notification has a badge count of its own.
 - The extension needs no `register_app` or handlers, since interactions go to
-  the app. Other calls work there too, like `show` for another notification,
-  and reach the OS before the push's answer.
+  the app. Other calls work there too, like `cancel`, and reach the OS before
+  the push's answer.
 - On macOS, the app can't see or remove anything the extension posts besides
-  the push's answer. So with `MessageLayout::Native`, only the newest message
-  shows there, next to those that show already, and the extension shouldn't
-  `show` other notifications.
+  the push's answer. So `show_all` only shows the last notification there,
+  which `can_show_several` says, and with `MessageLayout::Native`, only the
+  newest message shows, next to those that show already.
 - The extension can't tell a message whose notification the user dismissed
   from a new one, so with `MessageLayout::Native` it shows such a message
   again, quietly, as the app does after a restart. Leave out messages the user

@@ -34,7 +34,7 @@ use crate::{
     lazy_thread::run_caught,
     lock,
     notification::NotificationOptions,
-    split::{self, Step},
+    split::{self, Post, Step},
     Error, PushedNotification, Result,
 };
 
@@ -49,6 +49,9 @@ const SUBSYSTEM: &str = "NSExtensionService_Subsystem";
 /// How long the app still has to answer once the OS says it's giving up, before the original
 /// shows. The OS shows the original itself soon after, but without a badge the app set.
 const EXPIRY_GRACE: Duration = Duration::from_secs(1);
+/// Whether what the extension shows can be more than the push itself. On macOS, the app couldn't see
+/// or remove anything else.
+const CAN_SHOW_SEVERAL: bool = cfg!(not(target_os = "macos"));
 /// How long to wait for the OS to list a push that's then taken down. It never lists one that came
 /// while the app was open.
 const TAKE_DOWN_TIME_LIMIT: Duration = Duration::from_secs(5);
@@ -233,17 +236,15 @@ impl PushedInner {
         lock(&self.pushed.state).badge = count;
     }
 
-    pub(crate) fn show(self, options: NotificationOptions) -> Result<()> {
+    pub(crate) fn show(self, notifications: Vec<NotificationOptions>) -> Result<()> {
         let pushed = self.pushed;
         // On the OS thread, like any show, so it lands after the handler's earlier calls.
         dispatch::queue(move || {
-            let reply = autoreleasepool(|_| render(&pushed, &options)).unwrap_or_else(|error| {
-                log_error!(
-                    "couldn't show notification {} for a push, so showing the original: {error}",
-                    options.id
-                );
-                Reply::Original
-            });
+            let reply =
+                autoreleasepool(|_| render(&pushed, &notifications)).unwrap_or_else(|error| {
+                    log_error!("couldn't show a push, so showing the original: {error}");
+                    Reply::Original
+                });
             pushed.answer(reply);
         })
     }
@@ -258,6 +259,10 @@ impl PushedInner {
 
     pub(crate) fn can_hide(&self) -> bool {
         may_filter()
+    }
+
+    pub(crate) fn can_show_several(&self) -> bool {
+        CAN_SHOW_SEVERAL
     }
 
     pub(crate) fn on_expiring(&self, f: Box<dyn FnOnce() + Send>) {
@@ -550,75 +555,107 @@ fn may_filter() -> bool {
     })
 }
 
-/// On the OS thread: what the push shows for `options`, which takes the place of what UN shows
-/// with its id, as the app's own show would.
-fn render(pushed: &Pushed, options: &NotificationOptions) -> Result<Reply> {
+/// On the OS thread: shows `notifications` in order, as the app's own shows would, and returns what
+/// the push shows.
+///
+/// UN lists the push by when it came, so below everything posted since. So the push becomes the
+/// first notification they post, and the others are posted after it, which leaves the last on top.
+fn render(pushed: &Pushed, notifications: &[NotificationOptions]) -> Result<Reply> {
     let center = super::get_notification_center()?;
-    let listing = if options.has_generated_id {
-        Listing::default()
-    } else {
-        super::list_notifications_of(center, &options.id)?
-    };
     // The app's badge for it, else the push's own.
     let badge = lock(&pushed.state)
         .badge
         .map(NSNumber::new_u32)
         .or_else(|| pushed.request.get().content().badge());
-    if !options.splits_messages() {
-        if options.replace_only && listing.listed.is_empty() {
-            return Ok(Reply::Hidden);
+    let badge = badge.as_deref();
+    let mut content = None;
+    for (i, options) in notifications.iter().enumerate() {
+        if content.is_some() {
+            if let Err(error) = super::show_with(options, false) {
+                log_warn!(
+                    "couldn't show notification {} along with a push: {error}",
+                    options.id
+                );
+            }
+        } else if options.splits_messages() {
+            // Even if none of them has anything new, the push shows something, unless it may hide.
+            let must_show = i + 1 == notifications.len() && !may_filter();
+            content = render_messages(center, options, badge, must_show)?;
+        } else {
+            content = render_whole(center, options, badge)?;
         }
-        let is_showing = listing.listed.iter().any(|listed| listed.is_delivered);
-        let is_quiet = is_showing && options.alerts_once();
-        let content = build_content(center, options, is_quiet, None, badge.as_deref());
-        // It takes the place of what shows with its id, and of its message notifications.
-        if !options.has_generated_id {
-            super::remove_requests(
-                center,
-                iter::once(options.id.as_str()).chain(listing.os_ids.iter().map(String::as_str)),
-            );
-            split::remove_tracked(&options.id);
-            super::wait_until_sent(center);
-        }
-        return Ok(Reply::Content(content));
     }
-    render_newest_message(center, options, &listing, badge.as_deref())
+    Ok(content.map_or(Reply::Hidden, Reply::Content))
 }
 
-/// `render` for options whose messages split: the push becomes the newest message's
-/// notification, and the plan's other steps run as the app's own show would run them.
-fn render_newest_message(
+/// What the push shows for `options` whose messages don't split, which takes the place of what UN
+/// shows with its id, or `None` if there's nothing to replace and it only does that.
+fn render_whole(
     center: &UNUserNotificationCenter,
     options: &NotificationOptions,
-    listing: &Listing,
     badge: Option<&NSNumber>,
-) -> Result<Reply> {
-    let Some((newest, newest_fingerprint)) = split::build_newest_message_notification(options)
-    else {
-        return Ok(Reply::Original);
+) -> Result<Option<Retained<UNNotificationContent>>> {
+    let listing = if options.has_generated_id {
+        Listing::default()
+    } else {
+        super::list_notifications_of(center, &options.id)?
     };
-    let mut content = None;
+    if options.replace_only && listing.listed.is_empty() {
+        return Ok(None);
+    }
+    let is_showing = listing.listed.iter().any(|listed| listed.is_delivered);
+    let is_quiet = is_showing && options.alerts_once();
+    let content = build_content(center, options, is_quiet, None, badge);
+    // It takes the place of what shows with its id, and of its message notifications.
+    if !options.has_generated_id {
+        super::remove_requests(
+            center,
+            iter::once(options.id.as_str()).chain(listing.os_ids.iter().map(String::as_str)),
+        );
+        split::remove_tracked(&options.id);
+        super::wait_until_sent(center);
+    }
+    Ok(Some(content))
+}
+
+/// Shows `options` whose messages split as the app's own show would, except that the push becomes
+/// the first notification it posts, which this returns, or `None` if it posts nothing. If the push
+/// `must_show` something, it quietly takes the newest message's place then.
+fn render_messages(
+    center: &UNUserNotificationCenter,
+    options: &NotificationOptions,
+    badge: Option<&NSNumber>,
+    must_show: bool,
+) -> Result<Option<Retained<UNNotificationContent>>> {
+    let listing = super::list_notifications_of(center, &options.id)?;
+    let newest = split::build_newest_message_notification(options);
+    let is_newest = |post: &Post| {
+        newest
+            .as_ref()
+            .is_some_and(|(newest, _)| newest.id == post.options.id)
+    };
+    let mut first = None;
     let mut removed_any = false;
     let result = split::plan_show(options, &listing.listed).run(|step| match step {
         Step::Remove(id) => {
-            super::remove_notification(center, id, listing);
+            super::remove_notification(center, id, &listing);
             removed_any = true;
             Ok(())
         }
-        // Built now, and handed to UN once every other step ran.
-        Step::Post(post) if post.options.id == newest.id => {
-            content = Some(build_content(
+        // The push is all that shows, so it's the newest message's.
+        Step::Post(post) if !CAN_SHOW_SEVERAL && !is_newest(post) => Ok(()),
+        // Built now, and passed to UN once every other step ran.
+        Step::Post(post) if first.is_none() => {
+            let content = build_content(
                 center,
                 &post.options,
                 post.is_quiet,
                 Some(post.fingerprint),
                 badge,
-            ));
+            );
+            first = Some((post.options.id.clone(), content));
             Ok(())
         }
-        // The push keeps the time it came, so one that's posted again would end up on top of it.
-        // On macOS, the app can't see or remove anything but the push, so nothing else is posted.
-        Step::Post(post) if post.is_only_for_order || cfg!(target_os = "macos") => Ok(()),
         Step::Post(post) => {
             let request = super::build_request(
                 center,
@@ -628,7 +665,7 @@ fn render_newest_message(
                 false,
             )?;
             super::add_request(center, request)?;
-            removed_any |= super::remove_extension_shown(center, &post.options.id, listing);
+            removed_any |= super::remove_extension_shown(center, &post.options.id, &listing);
             Ok(())
         }
     });
@@ -638,25 +675,22 @@ fn render_newest_message(
             options.id
         );
     }
-    let content = match content {
-        Some(content) => content,
-        // Nothing of the notification's is left to replace, or the newest message's notification
-        // shows already (or the user dismissed it), so it stays as it is if it may.
-        _ if (options.replace_only && listing.listed.is_empty()) || may_filter() => {
-            if removed_any {
-                super::wait_until_sent(center);
-            }
-            return Ok(Reply::Hidden);
-        }
-        // Otherwise the push quietly takes its place.
-        None => build_content(center, &newest, true, Some(newest_fingerprint), badge),
-    };
-    super::remove_requests(
-        center,
-        iter::once(newest.id.as_str()).chain(listing.get_os_ids(&newest.id)),
-    );
-    super::wait_until_sent(center);
-    Ok(Reply::Content(content))
+    // Nothing is left to replace if it only does that.
+    if first.is_none() && must_show && !(options.replace_only && listing.listed.is_empty()) {
+        first = newest.map(|(newest, fingerprint)| {
+            let content = build_content(center, &newest, true, Some(fingerprint), badge);
+            (newest.id, content)
+        });
+    }
+    let content = first.map(|(id, content)| {
+        super::remove_notification(center, &id, &listing);
+        removed_any = true;
+        content
+    });
+    if removed_any {
+        super::wait_until_sent(center);
+    }
+    Ok(content)
 }
 
 /// The content for `options` as the push shows it: like the app's own, with the id the app knows

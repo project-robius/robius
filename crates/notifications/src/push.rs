@@ -48,15 +48,34 @@ impl PushedNotification {
 
     /// Shows `notification` instead of what was pushed, as [`Notification::show`] would show it:
     /// it takes the place of the notification showing with its id, so the app can update or
-    /// cancel it by that id later, and with `MessageLayout::Native` this push becomes the newest
-    /// message's notification. A scheduled time is ignored, and an image that can't be used is
+    /// cancel it by that id later. With `MessageLayout::Native`, this push becomes the notification
+    /// of the first new message. A scheduled time is ignored, and an image that can't be used is
     /// left out.
     ///
     /// An invalid `notification` returns its error, and the original shows. `Ok` means it was
-    /// handed on; if the OS can't show it, the original shows.
+    /// passed on; if the OS can't show it, the original shows.
     pub fn show(self, notification: &Notification) -> Result<()> {
-        let options = show::prepare_pushed(notification.options.clone())?;
-        self.inner.show(options)
+        self.show_all([notification])
+    }
+
+    /// Like [`show`](Self::show), but shows several notifications for this push, in this order, so
+    /// the last one ends up on top. That can include what the device got no push for: while Apple
+    /// can't reach a device, it only keeps the newest push of each app.
+    ///
+    /// Only the last one shows unless [`can_show_several`](Self::can_show_several), and with none,
+    /// it's like [`hide`](Self::hide).
+    pub fn show_all<'a>(
+        self,
+        notifications: impl IntoIterator<Item = &'a Notification>,
+    ) -> Result<()> {
+        let mut notifications = notifications
+            .into_iter()
+            .map(|notification| show::prepare_pushed(notification.options.clone()))
+            .collect::<Result<Vec<_>>>()?;
+        if !self.can_show_several() {
+            notifications.drain(..notifications.len().saturating_sub(1));
+        }
+        self.inner.show(notifications)
     }
 
     /// Shows what was pushed, unchanged.
@@ -76,6 +95,12 @@ impl PushedNotification {
     /// notifications (`com.apple.developer.usernotifications.filtering`).
     pub fn can_hide(&self) -> bool {
         self.inner.can_hide()
+    }
+
+    /// Returns whether [`show_all`](Self::show_all) shows more than the last notification: always
+    /// on iOS, but never on macOS, where the app can't see or remove the others.
+    pub fn can_show_several(&self) -> bool {
+        self.inner.can_show_several()
     }
 
     /// Runs `f` once if the OS is about to give up on this push (about 30 s after it came) before
