@@ -715,6 +715,17 @@ fn get_shared_application() -> Option<Retained<objc2_ui_kit::UIApplication>> {
     unsafe { msg_send![objc2_ui_kit::UIApplication::class(), sharedApplication] }
 }
 
+/// Whether the app is in the background, as far as this thread can tell.
+fn is_in_background() -> bool {
+    #[cfg(target_os = "ios")]
+    if objc2::MainThreadMarker::new().is_some() {
+        return get_shared_application().is_some_and(|app| {
+            app.applicationState() == objc2_ui_kit::UIApplicationState::Background
+        });
+    }
+    false
+}
+
 /// The content for `options`. A quiet one makes no sound and doesn't light up the screen.
 fn build_content(
     center: &UNUserNotificationCenter,
