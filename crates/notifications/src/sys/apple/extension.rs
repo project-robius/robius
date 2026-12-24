@@ -20,7 +20,7 @@ use objc2::{
     sel, ClassType, DefinedClass, MainThreadMarker, Message,
 };
 use objc2_foundation::{
-    ns_string, NSArray, NSBundle, NSDictionary, NSJSONSerialization, NSJSONWritingOptions,
+    ns_string, NSArray, NSBundle, NSDictionary, NSError, NSJSONSerialization, NSJSONWritingOptions,
     NSMutableCopying, NSNumber, NSObjectProtocol, NSProcessInfo, NSString,
 };
 use objc2_user_notifications::{
@@ -57,6 +57,8 @@ const CAN_SHOW_SEVERAL: bool = cfg!(not(target_os = "macos"));
 const TAKE_DOWN_TIME_LIMIT: Duration = Duration::from_secs(5);
 /// How long to wait before checking again whether the OS lists it, which doubles each time.
 const TAKE_DOWN_FIRST_PAUSE: Duration = Duration::from_millis(10);
+/// How long to wait for the OS to set the badge before what shows brings it instead.
+const BADGE_TIME_LIMIT: Duration = Duration::from_millis(500);
 /// The entitlement that lets an extension show nothing for a push on iOS.
 const FILTERING_ENTITLEMENT: &str = "com.apple.developer.usernotifications.filtering";
 
@@ -457,8 +459,42 @@ impl ContentHandler {
                 }
             }
         };
-        self.0.call((NonNull::from(&*content),));
+        self.0
+            .call((NonNull::from(&*set_badge_separately(content)),));
     }
+}
+
+/// Sets the badge that `content` brings right away, and returns `content` without it.
+///
+/// iOS sets a notification's badge once more when it's done presenting it. By then, a later push
+/// may have changed the badge, or even taken the notification down.
+fn set_badge_separately(
+    content: Retained<UNNotificationContent>,
+) -> Retained<UNNotificationContent> {
+    let Some(badge) = content.badge() else {
+        return content;
+    };
+    // On macOS, the extension's notification center isn't the app's.
+    let is_set = !cfg!(target_os = "macos")
+        && super::get_notification_center().is_ok_and(|center| {
+            // setBadgeCount: only exists on iOS 16+.
+            center.respondsToSelector(sel!(setBadgeCount:withCompletionHandler:))
+                && super::wait_for_answer_until(
+                    Some(Instant::now() + BADGE_TIME_LIMIT),
+                    |block| {
+                        let count = badge.integerValue();
+                        center.setBadgeCount_withCompletionHandler(count, Some(block));
+                    },
+                    |error: *mut NSError| error.is_null(),
+                )
+                .unwrap_or(false)
+        });
+    if !is_set {
+        return content;
+    }
+    let content = content.mutableCopy();
+    content.setBadge(None);
+    Retained::into_super(content)
 }
 
 /// Takes down a push as soon as the OS lists it, and keeps the extension running until then.
