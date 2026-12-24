@@ -106,6 +106,9 @@ impl PushedNotification {
     /// Runs `f` once if the OS is about to give up on this push (about 30 s after it came) before
     /// it was answered, on the thread the OS calls in on. Answer the push right away then: the
     /// original shows a second later. Once the OS is giving up, `f` runs at once.
+    ///
+    /// Otherwise, `f` is dropped right before the OS gets the answer, after everything else that
+    /// [`show_all`](Self::show_all) shows. So what it holds can tell when this push is done.
     pub fn on_expiring(&self, f: impl FnOnce() + Send + 'static) {
         self.inner.on_expiring(Box::new(f));
     }

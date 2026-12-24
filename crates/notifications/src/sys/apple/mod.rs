@@ -153,6 +153,7 @@ fn show_with(options: &NotificationOptions, is_image_required: bool) -> Result<(
         };
         if options.splits_messages() {
             let mut removed_any = false;
+            let mut posted_any = false;
             let result = split::plan_show(options, &listing.listed).run(|step| match step {
                 Step::Remove(id) => {
                     remove_notification(center, id, &listing);
@@ -168,10 +169,15 @@ fn show_with(options: &NotificationOptions, is_image_required: bool) -> Result<(
                         is_image_required,
                     )?;
                     add_request(center, request)?;
+                    posted_any = true;
                     removed_any |= remove_extension_shown(center, &post.options.id, &listing);
                     Ok(())
                 }
             });
+            // Posting many messages takes seconds, in which an extension may have shown one too.
+            if posted_any {
+                removed_any |= remove_extension_duplicates(center, &options.id);
+            }
             if removed_any {
                 wait_until_sent(center);
             }
@@ -859,13 +865,16 @@ fn is_crate_notification(request: &UNNotificationRequest) -> bool {
 /// The id the app knows `request` by: the one stored with an extension's notification, else the
 /// request's own.
 fn get_notification_id(request: &UNNotificationRequest) -> String {
-    request
-        .content()
+    get_stored_id(&request.content()).unwrap_or_else(|| request.identifier().to_string())
+}
+
+/// The id that [`set_notification_id`] stored in `content`, if it did.
+fn get_stored_id(content: &UNNotificationContent) -> Option<String> {
+    content
         .userInfo()
         .objectForKey(ns_string!(ID_KEY))
         .and_then(|id| Some(id.downcast::<NSString>().ok()?.to_string()))
         .filter(|id| !id.is_empty())
-        .unwrap_or_else(|| request.identifier().to_string())
 }
 
 /// Stores `id` in `content`'s userInfo as the id the app knows it by.
@@ -1218,6 +1227,26 @@ fn remove_extension_shown(center: &UNUserNotificationCenter, id: &str, listing: 
         return false;
     }
     remove_requests(center, os_ids);
+    true
+}
+
+/// Removes what an extension showed for messages of notification `id` that the app shows as well,
+/// returning whether there was any.
+fn remove_extension_duplicates(center: &UNUserNotificationCenter, id: &str) -> bool {
+    let Ok(listing) = list_notifications_of(center, id) else {
+        return false;
+    };
+    let duplicates: Vec<&str> = listing
+        .listed
+        .iter()
+        .zip(&listing.os_ids)
+        .filter(|(listed, os_id)| listed.id != **os_id && listing.os_ids.contains(&listed.id))
+        .map(|(_, os_id)| os_id.as_str())
+        .collect();
+    if duplicates.is_empty() {
+        return false;
+    }
+    remove_requests(center, duplicates);
     true
 }
 
