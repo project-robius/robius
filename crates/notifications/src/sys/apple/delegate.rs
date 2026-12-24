@@ -171,9 +171,10 @@ define_class!(
             .unwrap_or((false, None));
             // A passive one (low urgency, or a quiet update) only goes to the list, like it does
             // in the background from iOS 15 and macOS 12 on.
-            let options = if let Some(is_ours) =
-                pushed.filter(|_| !crate::push::presents_pushed_while_active())
-            {
+            // While the app goes to the background, iOS still asks for a moment.
+            let options = if let Some(is_ours) = pushed.filter(|_| {
+                !crate::push::presents_pushed_while_active() && !super::is_in_background()
+            }) {
                 // An extension's rendering may have taken the place of one the app showed, so it
                 // stays in the list, quietly. Before iOS 14 and macOS 11 only a banner lists it,
                 // so it keeps a silent one, as a passive one does.
