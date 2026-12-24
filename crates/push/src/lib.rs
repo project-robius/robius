@@ -138,6 +138,11 @@ pub enum PushEvent {
     Unregistered { instance: String, hold: Hold },
     /// A push arrived.
     Message(PushMessage),
+    /// The provider threw away messages that were waiting for `instance` while the device was
+    /// offline, so ask the app server what they were about. Only Google Play services tells, e.g.
+    /// after more than 100 messages. `hold` keeps the process running meanwhile, as for `NewEndpoint`.
+    #[non_exhaustive]
+    MessagesDropped { instance: String, hold: Hold },
 }
 
 /// A push message. Keeps the process running until it's dropped.
@@ -174,6 +179,11 @@ impl PushMessage {
     /// (on some thread; right away if that already happened).
     pub fn on_expiring(&self, f: impl FnOnce() + Send + 'static) {
         self.hold.on_expiring(f);
+    }
+
+    /// Drops the message, but keeps the process running until the returned hold drops too.
+    pub fn into_hold(self) -> Hold {
+        self.hold
     }
 }
 

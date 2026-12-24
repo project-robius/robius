@@ -59,7 +59,10 @@ robius_push::register("@alice:example.org", RegisterOptions::new().description("
   change at any time, so send every new one to the app server.
 - A **message** is a push that arrived, as `PushEvent::Message`. The OS gives
   the app limited time for it (see below), which the `PushMessage` holds until
-  it drops.
+  it drops. Providers keep messages for a device that's offline, but not
+  forever, and only Google Play services tells that it dropped some, as
+  `PushEvent::MessagesDropped`: after more than 100 of them, or a month
+  offline. Ask the app server then what they were about.
 
 Register every instance on every start: providers may have changed the
 endpoint meanwhile, and refreshing tells them the app still uses it.
@@ -201,13 +204,15 @@ process keeps running until a message drops, within the time the OS allows:
 `PushMessage::on_expiring` runs a callback when that time is about to run out,
 so the app can save its progress and drop the message.
 
-`PushEvent::NewEndpoint` and `PushEvent::Unregistered` come with a `Hold`,
-which keeps the process running the same way and has its own `on_expiring`: on
-Android, a distributor or Google Play services may start the app's process for
-one of them. Keep it until the app server knows of the change. That time can be
-short, so `register` gives the endpoint again on the app's next start. Events
-that came with no time from the OS, like an endpoint the app asked for while
-running, have a hold that keeps nothing.
+`PushEvent::NewEndpoint`, `PushEvent::Unregistered`, and
+`PushEvent::MessagesDropped` come with a `Hold`, which keeps the process running
+the same way and has its own `on_expiring`: on Android, a distributor or Google
+Play services may start the app's process for one of them. Keep it until the app
+server knows of the change, or the app has what the dropped messages were about.
+That time can be short, so `register` gives the endpoint again on the app's next
+start. Events that came with no time from the OS, like an endpoint the app asked
+for while running, have a hold that keeps nothing. `PushMessage::into_hold`
+turns a message into one, once the app has read it.
 
 ## Encryption
 

@@ -249,14 +249,17 @@ fn on_gms_message(received: Received, intent: &GlobalRef, keep_alive: &SharedKee
     if let Err(error) = class::gms_acknowledge(intent) {
         log_warn!("couldn't acknowledge Google Play services' message: {error}");
     }
-    // Data messages have no type, or "gcm"; the rest tell of messages FCM dropped, for example.
-    if received
-        .message_type
-        .as_deref()
-        .is_some_and(|message_type| message_type != "gcm")
-    {
-        log_info!("Google Play services sent a non-data message, so there's no push to deliver");
-        return;
+    match received.message_type.as_deref() {
+        // Data messages have no type, or "gcm".
+        None | Some("gcm") => {}
+        Some("deleted_messages") => {
+            on_gms_messages_dropped(received, keep_alive);
+            return;
+        }
+        Some(message_type) => {
+            log_info!("ignoring Google Play services' message of type {message_type}");
+            return;
+        }
     }
     let (Some(token), Some(message)) = (received.token, received.message) else {
         return;
@@ -280,6 +283,34 @@ fn on_gms_message(received: Received, intent: &GlobalRef, keep_alive: &SharedKee
     )));
     if let Err(error) = class::gms_mark_handled(intent) {
         log_warn!("couldn't tell Google Play services that the message was handled: {error}");
+    }
+}
+
+/// FCM threw away the messages that were waiting for this device, e.g. since they were more than 100.
+fn on_gms_messages_dropped(received: Received, keep_alive: &SharedKeepAlive) {
+    let instances: Vec<String> = {
+        let mut backend = lock(&BACKEND);
+        let Some(state) = load_or_log(&mut backend.state) else {
+            return;
+        };
+        match &received.token {
+            Some(token) => find_instance(state, token, SavedProviderKind::Fcm)
+                .into_iter()
+                .collect(),
+            // It doesn't say whose they were, so any instance may have lost some.
+            None => state
+                .instances
+                .iter()
+                .filter(|(_, entry)| entry.provider.kind == SavedProviderKind::Fcm)
+                .map(|(instance, _)| instance.clone())
+                .collect(),
+        }
+    };
+    for instance in instances {
+        emit(PushEvent::MessagesDropped {
+            instance,
+            hold: build_hold(keep_alive),
+        });
     }
 }
 
