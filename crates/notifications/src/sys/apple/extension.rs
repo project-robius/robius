@@ -569,8 +569,10 @@ fn render(pushed: &Pushed, notifications: &[NotificationOptions]) -> Result<Repl
         .or_else(|| pushed.request.get().content().badge());
     let badge = badge.as_deref();
     let mut content = None;
+    let mut has_shown_others = false;
     for (i, options) in notifications.iter().enumerate() {
         if content.is_some() {
+            has_shown_others = true;
             if let Err(error) = super::show_with(options, false) {
                 log_warn!(
                     "couldn't show notification {} along with a push: {error}",
@@ -583,6 +585,14 @@ fn render(pushed: &Pushed, notifications: &[NotificationOptions]) -> Result<Repl
             content = render_messages(center, options, badge, must_show)?;
         } else {
             content = render_whole(center, options, badge)?;
+        }
+    }
+    // Showing the others can take seconds. If the app started meanwhile, it may have shown the
+    // push's own notification itself.
+    if has_shown_others {
+        if let Some(id) = content.as_deref().and_then(super::get_stored_id) {
+            super::remove_requests(center, [id]);
+            super::wait_until_sent(center);
         }
     }
     Ok(content.map_or(Reply::Hidden, Reply::Content))
