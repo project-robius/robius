@@ -10,7 +10,7 @@ use jni::{
     JNIEnv,
 };
 
-use crate::{back_from, Error, Frame, Info, Result, Source};
+use crate::{back_from, Error, Frame, Metadata, Result, Source};
 
 // These are constants of `MediaMetadataRetriever`.
 const METADATA_KEY_DURATION: i32 = 9;
@@ -26,7 +26,7 @@ pub(crate) struct Reader {
 }
 
 impl Reader {
-    pub(crate) fn open(source: Source<'_>) -> Result<(Self, Info)> {
+    pub(crate) fn open(source: Source<'_>) -> Result<(Self, Metadata)> {
         // Java gets an open file instead of a path, as `setDataSource` takes a path with a colon for a URL.
         let file = match source {
             Source::Path(path) => Some(File::open(path)?),
@@ -45,15 +45,15 @@ impl Reader {
             let retriever = env.new_object("android/media/MediaMetadataRetriever", "()V", &[])?;
             set_data_source(env, &retriever, &file)?;
             let reader = Self { retriever: env.new_global_ref(retriever)? };
-            let info = reader.info(env, &file)?;
+            let metadata = reader.metadata(env, &file)?;
             env.call_method(&parcel, "close", "()V", &[])?;
-            Ok(info.map(|info| (reader, info)))
+            Ok(metadata.map(|metadata| (reader, metadata)))
         })?
         .ok_or_else(|| Error::Unreadable("it has no tracks".into()))
     }
 
     /// Gets the file's length and size, or nothing if it has no tracks.
-    fn info(&self, env: &mut JNIEnv<'_>, file: &JObject<'_>) -> JniResult<Option<Info>> {
+    fn metadata(&self, env: &mut JNIEnv<'_>, file: &JObject<'_>) -> JniResult<Option<Metadata>> {
         if self.number(env, METADATA_KEY_NUM_TRACKS)? == 0 {
             return Ok(None);
         }
@@ -69,7 +69,7 @@ impl Reader {
         if self.number(env, METADATA_KEY_VIDEO_ROTATION)? % 180 != 0 {
             size = (size.1, size.0);
         }
-        Ok(Some(Info {
+        Ok(Some(Metadata {
             duration: (millis > 0).then(|| Duration::from_millis(millis.into())),
             video_size: (size.0 > 0 && size.1 > 0).then_some(size),
         }))

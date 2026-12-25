@@ -1475,7 +1475,7 @@ dependencies = [
 ]
 
 [[package]]
-name = "robius-media-info"
+name = "robius-media-metadata"
 version = "0.3.1"
 dependencies = [
  "cfg-if",

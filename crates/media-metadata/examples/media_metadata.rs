@@ -1,11 +1,11 @@
 //! Prints the length and size of a video or audio file, and saves a preview of a video as a PPM image.
 //!
-//! Usage: `cargo run --example media_info -- <file> [preview.ppm]`
+//! Usage: `cargo run --example media_metadata -- <file> [preview.ppm]`
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut args = std::env::args_os().skip(1);
     let path = args.next().ok_or("pass the path of a video or audio file")?;
-    let file = robius_media_info::MediaFile::open(path)?;
+    let file = robius_media_metadata::MediaFile::open(path)?;
     println!("length: {:?}", file.duration());
     println!("size:   {:?}", file.video_size());
     if let (Some(_), Some(preview_path)) = (file.video_size(), args.next()) {

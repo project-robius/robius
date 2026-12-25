@@ -26,7 +26,7 @@ use windows::{
     },
 };
 
-use crate::{back_from, pixels, Error, Frame, Info, Result, Source};
+use crate::{back_from, pixels, Error, Frame, Metadata, Result, Source};
 
 const FILE: u32 = MF_SOURCE_READER_MEDIASOURCE.0 as u32;
 const VIDEO: u32 = MF_SOURCE_READER_FIRST_VIDEO_STREAM.0 as u32;
@@ -40,7 +40,7 @@ pub(crate) struct Reader {
 }
 
 impl Reader {
-    pub(crate) fn open(source: Source<'_>) -> Result<(Self, Info)> {
+    pub(crate) fn open(source: Source<'_>) -> Result<(Self, Metadata)> {
         let mf = MediaFoundation::get().ok_or(Error::Unsupported)?;
         let open: Box<dyn Fn() -> _ + Send> = match source {
             Source::Path(path) => {
@@ -58,11 +58,11 @@ impl Reader {
         let duration = duration.and_then(|duration| u64::try_from(&duration)).unwrap_or(0);
         // This is an error if the file has no video.
         let video_size = unsafe { reader.GetNativeMediaType(VIDEO, 0) }.ok().and_then(|video| shown_size(&video));
-        let info = Info {
+        let metadata = Metadata {
             duration: (duration > 0).then(|| Duration::from_micros(duration / 10)),
             video_size,
         };
-        Ok((Self { mf, open, video_size }, info))
+        Ok((Self { mf, open, video_size }, metadata))
     }
 
     pub(crate) fn frame_at(&self, time: Duration, size: (u32, u32)) -> Result<Frame> {

@@ -1,11 +1,11 @@
 [package]
-name = "robius-media-info"
+name = "robius-media-metadata"
 version.workspace = true
 edition.workspace = true
 rust-version = "1.77.0"
 authors.workspace = true
 description = "Rust abstractions for getting the length, size, and preview picture of a video or audio file across multiple platforms"
-documentation = "https://docs.rs/robius-media-info"
+documentation = "https://docs.rs/robius-media-metadata"
 homepage.workspace = true
 keywords = ["robius", "video", "thumbnail", "duration", "media"]
 categories.workspace = true

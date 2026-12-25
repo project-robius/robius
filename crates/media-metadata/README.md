@@ -1,4 +1,4 @@
-# robius-media-info
+# robius-media-metadata
 
 Get the length, size, and a preview picture of a video, or the length of an audio file,
 using the platform's own media APIs, without depending on any particular UI toolkit.
@@ -7,7 +7,7 @@ This is meant for apps that send or list media files, e.g., a chat app whose mes
 It doesn't play media.
 
 ```rust,no_run
-use robius_media_info::MediaFile;
+use robius_media_metadata::MediaFile;
 
 let video = MediaFile::open("holiday.mp4")?;
 println!("{:?} long, {:?} pixels", video.duration(), video.video_size());
@@ -15,7 +15,7 @@ println!("{:?} long, {:?} pixels", video.duration(), video.video_size());
 // A picture that's at most 800x600.
 let preview = video.preview((800, 600))?;
 println!("{}x{}: {} bytes of RGBA", preview.width, preview.height, preview.rgba.len());
-# Ok::<(), robius_media_info::Error>(())
+# Ok::<(), robius_media_metadata::Error>(())
 ```
 
 * The size and the pictures are what a player shows: upright, without hidden borders, and with square pixels.

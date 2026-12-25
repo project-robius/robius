@@ -10,7 +10,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use crate::Info;
+use crate::Metadata;
 
 /// Headers are far smaller than this, even those of a video that's many hours long.
 const MAX_HEADERS_LEN: u64 = 16 << 20;
@@ -19,11 +19,11 @@ const MAX_HEADERS_LEN: u64 = 16 << 20;
 const MAX_FRAGMENTS_TIME: Duration = Duration::from_secs(3);
 
 /// Returns what a file's headers say about it, which is nothing if it has another format.
-pub(crate) fn read(path: &Path) -> Result<Info> {
+pub(crate) fn read(path: &Path) -> Result<Metadata> {
     let mut file = File::open(path)?;
     let mut start = [0; 4];
     file.read_exact(&mut start)?;
-    let info = if number(&start) == EBML {
+    let metadata = if number(&start) == EBML {
         let mut headers = Vec::new();
         file.rewind()?;
         file.take(MAX_HEADERS_LEN).read_to_end(&mut headers)?;
@@ -31,16 +31,16 @@ pub(crate) fn read(path: &Path) -> Result<Info> {
     } else {
         read_mp4(file)?
     };
-    Ok(info.unwrap_or_default())
+    Ok(metadata.unwrap_or_default())
 }
 
 /// Reads an MP4 or MOV file's headers. Such a file consists of nested boxes, and the headers are in the `moov` box.
 ///
 /// Browsers and some screen recorders make fragmented files, in which that box says little or nothing about the length,
 /// as they write it first. Each part of the recording that follows has its own `moof` box.
-fn read_mp4(mut file: File) -> Result<Option<Info>> {
+fn read_mp4(mut file: File) -> Result<Option<Metadata>> {
     let started = Instant::now();
-    let (mut info, mut tracks) = (None, Vec::new());
+    let (mut metadata, mut tracks) = (None, Vec::new());
     let (mut position, mut start) = (0u64, [0; 16]);
     while file.seek(SeekFrom::Start(position)).is_ok() && file.read_exact(&mut start).is_ok() {
         let Some((kind, header_len, len)) = box_header(&start) else { break };
@@ -51,9 +51,9 @@ fn read_mp4(mut file: File) -> Result<Option<Info>> {
             if kind == b"moof" {
                 add_fragment(&content, &mut tracks);
             } else {
-                (info, tracks) = (parse_moov(&content), fragmented_tracks(&content));
+                (metadata, tracks) = (parse_moov(&content), fragmented_tracks(&content));
                 if tracks.is_empty() {
-                    return Ok(info);
+                    return Ok(metadata);
                 }
             }
         }
@@ -63,16 +63,16 @@ fn read_mp4(mut file: File) -> Result<Option<Info>> {
         }
         position = position.saturating_add(len);
     }
-    if let Some(info) = &mut info {
+    if let Some(metadata) = &mut metadata {
         // A recording of a live stream might not start at 0.
         let start = tracks.iter().filter_map(|track| Some(track.start? / track.time_scale)).fold(f64::INFINITY, f64::min);
         let end = tracks.iter().map(|track| track.end / track.time_scale).fold(0.0, f64::max);
-        info.duration = duration(end - start);
+        metadata.duration = duration(end - start);
     }
-    Ok(info)
+    Ok(metadata)
 }
 
-fn parse_moov(moov: &[u8]) -> Option<Info> {
+fn parse_moov(moov: &[u8]) -> Option<Metadata> {
     let (time_scale, length) = time_scale_and_length(find(boxes(moov), b"mvhd")?)?;
     let video_size = boxes(moov).filter(|(kind, _)| kind == b"trak").find_map(|(_, track)| {
         let handler = find(boxes(find(boxes(track), b"mdia")?), b"hdlr")?;
@@ -87,7 +87,7 @@ fn parse_moov(moov: &[u8]) -> Option<Info> {
         let is_sideways = end[0] == 0 && end[1] != 0;
         Some(if is_sideways { (height, width) } else { (width, height) })
     });
-    Some(info(length.map(|length| length / time_scale), video_size))
+    Some(metadata(length.map(|length| length / time_scale), video_size))
 }
 
 /// Returns how many units of time an `mvhd` or `mdhd` box has per second, and the length that it tells, if it's known.
@@ -200,7 +200,7 @@ const PIXEL_HEIGHT: u64 = 0xBA;
 const DISPLAY_WIDTH: u64 = 0x54B0;
 const DISPLAY_HEIGHT: u64 = 0x54BA;
 
-fn parse_matroska(headers: &[u8]) -> Option<Info> {
+fn parse_matroska(headers: &[u8]) -> Option<Metadata> {
     let segment = find(elements(headers), SEGMENT)?;
     let times = find(elements(segment), INFO)?;
     let duration = find(elements(times), DURATION).and_then(|duration| match duration.len() {
@@ -220,7 +220,7 @@ fn parse_matroska(headers: &[u8]) -> Option<Info> {
         let shown = value(DISPLAY_WIDTH).zip(value(DISPLAY_HEIGHT)).filter(|&(width, height)| width > 0 && height > 0);
         Some((shown.map_or(width, |shown| height.saturating_mul(shown.0) / shown.1), height))
     });
-    Some(info(seconds, video_size))
+    Some(metadata(seconds, video_size))
 }
 
 /// Splits data into elements, and returns their ids and contents.
@@ -256,8 +256,8 @@ fn number(bytes: &[u8]) -> u64 {
     bytes.iter().fold(0, |number, &byte| number << 8 | u64::from(byte))
 }
 
-fn info(seconds: Option<f64>, video_size: Option<(u64, u64)>) -> Info {
-    Info {
+fn metadata(seconds: Option<f64>, video_size: Option<(u64, u64)>) -> Metadata {
+    Metadata {
         duration: seconds.and_then(duration),
         video_size: video_size
             .and_then(|(width, height)| Some((u32::try_from(width).ok()?, u32::try_from(height).ok()?)))

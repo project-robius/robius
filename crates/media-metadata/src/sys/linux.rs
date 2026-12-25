@@ -10,7 +10,7 @@ use std::{
     time::Duration,
 };
 
-use crate::{back_from, pixels, Error, Frame, Info, Result, Source};
+use crate::{back_from, pixels, Error, Frame, Metadata, Result, Source};
 
 /// Plays a file as fast as possible, and passes its pictures to a sink that we take them from.
 /// They're in RGBA, and with square pixels. Without a limit, the sink would collect the whole video.
@@ -41,7 +41,7 @@ struct Video {
 unsafe impl Send for Reader {}
 
 impl Reader {
-    pub(crate) fn open(source: Source<'_>) -> Result<(Self, Info)> {
+    pub(crate) fn open(source: Source<'_>) -> Result<(Self, Metadata)> {
         let gst = Gst::get().ok_or(Error::Unsupported)?;
         let invalid = || Error::Unreadable("its location isn't valid".into());
         let location = match source {
@@ -89,7 +89,7 @@ impl Reader {
         }
         let duration = duration.or_else(|| reader.duration());
         let video_size = reader.video.as_ref().and_then(|video| Some(video.turned(gst.size(&video.first_picture)?)));
-        Ok((reader, Info { duration, video_size }))
+        Ok((reader, Metadata { duration, video_size }))
     }
 
     pub(crate) fn frame_at(&self, time: Duration, size: (u32, u32)) -> Result<Frame> {

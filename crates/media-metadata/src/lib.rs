@@ -12,14 +12,14 @@ pub use error::{Error, Result};
 
 /// A video or audio file, opened to get its length, size, and pictures.
 pub struct MediaFile {
-    info: Info,
+    metadata: Metadata,
     /// What gets the pictures, or why there's nothing that can.
     reader: Result<sys::Reader>,
 }
 
 /// What we know about a file from the start.
 #[derive(Default)]
-pub(crate) struct Info {
+pub(crate) struct Metadata {
     duration: Option<Duration>,
     video_size: Option<(u32, u32)>,
 }
@@ -52,26 +52,26 @@ impl MediaFile {
     }
 
     fn open_source(source: Source<'_>) -> Result<Self> {
-        let (reader, mut info) = match sys::Reader::open(source) {
-            Ok((reader, info)) => (Ok(reader), info),
-            Err(error) => (Err(error), Info::default()),
+        let (reader, mut metadata) = match sys::Reader::open(source) {
+            Ok((reader, metadata)) => (Ok(reader), metadata),
+            Err(error) => (Err(error), Metadata::default()),
         };
         // The platform might not know this kind of file, or have no codec for what's in it.
         // It can also be wrong about the length, especially that of a fragmented MP4 file.
         if let Source::Path(path) = source {
             let headers = headers::read(path).unwrap_or_default();
-            info.duration = headers.duration.or(info.duration);
-            info.video_size = info.video_size.or(headers.video_size);
+            metadata.duration = headers.duration.or(metadata.duration);
+            metadata.video_size = metadata.video_size.or(headers.video_size);
         }
         match reader {
-            Err(error) if info.duration.is_none() && info.video_size.is_none() => Err(error),
-            reader => Ok(Self { info, reader }),
+            Err(error) if metadata.duration.is_none() && metadata.video_size.is_none() => Err(error),
+            reader => Ok(Self { metadata, reader }),
         }
     }
 
     /// How long the file plays, or `None` if that's unknown.
     pub fn duration(&self) -> Option<Duration> {
-        self.info.duration
+        self.metadata.duration
     }
 
     /// The width and height of the video in pixels, or `None` if the file has no video.
@@ -79,7 +79,7 @@ impl MediaFile {
     /// This is the size at which the video is shown: e.g., a phone's portrait video is taller than it's wide,
     /// though such a file usually stores its pictures on their side.
     pub fn video_size(&self) -> Option<(u32, u32)> {
-        self.info.video_size
+        self.metadata.video_size
     }
 
     /// Gets the picture that the video shows at the given time, or one close to it if the platform can't get that one.
@@ -88,8 +88,8 @@ impl MediaFile {
     /// and keeps its aspect ratio. This returns an [`Error::NoVideo`] if the file has no video,
     /// and another error if the platform can't decode it, in which case the length and size are often known anyway.
     pub fn frame_at(&self, time: Duration, max_size: (u32, u32)) -> Result<Frame> {
-        let video_size = self.info.video_size.ok_or(Error::NoVideo)?;
-        let time = self.info.duration.map_or(time, |duration| time.min(duration));
+        let video_size = self.metadata.video_size.ok_or(Error::NoVideo)?;
+        let time = self.metadata.duration.map_or(time, |duration| time.min(duration));
         match &self.reader {
             Ok(reader) => reader.frame_at(time, fit_size(video_size, max_size)),
             Err(Error::Unreadable(reason)) => Err(Error::Unreadable(reason.clone())),

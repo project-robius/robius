@@ -1,12 +1,12 @@
 use std::time::Duration;
 
-use crate::{Error, Frame, Info, Result, Source};
+use crate::{Error, Frame, Metadata, Result, Source};
 
 /// No file can be opened here, so there's never one of these.
 pub(crate) enum Reader {}
 
 impl Reader {
-    pub(crate) fn open(_source: Source<'_>) -> Result<(Self, Info)> {
+    pub(crate) fn open(_source: Source<'_>) -> Result<(Self, Metadata)> {
         Err(Error::Unsupported)
     }
 

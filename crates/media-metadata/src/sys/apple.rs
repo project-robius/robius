@@ -19,7 +19,7 @@ use objc2_core_graphics::{
 use objc2_core_media::{kCMTimePositiveInfinity, kCMTimeZero, CMTime};
 use objc2_foundation::{ns_string, NSDictionary, NSError, NSNumber, NSString, NSURL};
 
-use crate::{Error, Frame, Info, Result, Source};
+use crate::{Error, Frame, Metadata, Result, Source};
 
 pub(crate) struct Reader {
     asset: Retained<AVURLAsset>,
@@ -28,7 +28,7 @@ pub(crate) struct Reader {
 }
 
 impl Reader {
-    pub(crate) fn open(source: Source<'_>) -> Result<(Self, Info)> {
+    pub(crate) fn open(source: Source<'_>) -> Result<(Self, Metadata)> {
         autoreleasepool(|_| {
             let url = match source {
                 Source::Path(path) => NSURL::from_file_path(path),
@@ -55,11 +55,11 @@ impl Reader {
                 .and_then(|video| tracks.iter().find(|track| &*unsafe { track.mediaType() } == video));
             // This is NaN if AVFoundation doesn't know.
             let seconds = unsafe { asset.duration().seconds() };
-            let info = Info {
+            let metadata = Metadata {
                 duration: Duration::try_from_secs_f64(seconds).ok().filter(|duration| !duration.is_zero()),
                 video_size: video.as_deref().and_then(shown_size),
             };
-            Ok((Self { asset, shown: video.as_deref().and_then(shown_times) }, info))
+            Ok((Self { asset, shown: video.as_deref().and_then(shown_times) }, metadata))
         })
     }
 
