@@ -1,0 +1,60 @@
+[package]
+name = "robius-media-info"
+version.workspace = true
+edition.workspace = true
+rust-version = "1.77.0"
+authors.workspace = true
+description = "Rust abstractions for getting the length, size, and preview picture of a video or audio file across multiple platforms"
+documentation = "https://docs.rs/robius-media-info"
+homepage.workspace = true
+keywords = ["robius", "video", "thumbnail", "duration", "media"]
+categories.workspace = true
+license.workspace = true
+repository.workspace = true
+readme = "README.md"
+
+
+[dependencies]
+cfg-if.workspace = true
+
+[target.'cfg(target_os = "android")'.dependencies]
+jni.workspace = true
+robius-android-env.workspace = true
+
+[target.'cfg(target_os = "windows")'.dependencies]
+windows = { workspace = true, features = [
+    "Win32_Foundation",
+    "Win32_Media_MediaFoundation",
+    "Win32_System_Com",
+    "Win32_System_LibraryLoader",
+] }
+
+[target.'cfg(any(target_os = "ios", target_os = "macos"))'.dependencies]
+objc2.workspace = true
+objc2-av-foundation = { workspace = true, features = [
+    "AVAsset",
+    "AVAssetImageGenerator",
+    "AVAssetTrack",
+    "AVAssetTrackSegment",
+    "AVMediaFormat",
+    "objc2-core-foundation",
+    "objc2-core-graphics",
+    "objc2-core-media",
+] }
+objc2-core-foundation = { workspace = true, features = ["CFCGTypes"] }
+objc2-core-graphics = { workspace = true, features = [
+    "CGBitmapContext",
+    "CGColorSpace",
+    "CGContext",
+    "CGImage",
+] }
+objc2-core-media = { workspace = true, features = ["CMTime", "CMTimeRange", "objc2"] }
+objc2-foundation = { workspace = true, features = [
+    "NSArray",
+    "NSDictionary",
+    "NSEnumerator",
+    "NSError",
+    "NSString",
+    "NSURL",
+    "NSValue",
+] }
