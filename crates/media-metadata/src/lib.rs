@@ -117,22 +117,32 @@ impl MediaFile {
     /// Gets a picture that can stand for the video, e.g., in a list of files or until the video plays.
     ///
     /// This is the video's first picture. But if there's hardly anything to see in that one, like in the black
-    /// that many videos fade in from, it's the picture with the most contrast among the first one
-    /// and the ones after 1, 3, and 10 seconds.
+    /// that many videos fade in from, it's the first picture with a good contrast among the ones
+    /// after 1, 3, and 10 seconds, or the one with the most contrast if none of them has that.
     /// It's scaled down to fit in `max_size`, like in [`frame_at`](Self::frame_at).
     pub fn preview(&self, max_size: (u32, u32)) -> Result<Frame> {
         /// Below a quarter of the full contrast, a picture looks nearly like one color.
         const MIN_CONTRAST: u8 = 64;
+        /// From here on, a later picture is good enough. One from the middle of a fade-in has less contrast.
+        const GOOD_CONTRAST: u8 = 160;
 
-        let first = self.frame_at(Duration::ZERO, max_size)?;
-        if first.contrast() >= MIN_CONTRAST {
-            return Ok(first);
+        let mut preview = self.frame_at(Duration::ZERO, max_size)?;
+        let mut contrast = preview.contrast();
+        if contrast >= MIN_CONTRAST {
+            return Ok(preview);
         }
-        // Later ones could take long: if a video has few key frames, the platform decodes minutes of it for them.
-        Ok([1, 3, 10]
-            .into_iter()
-            .filter_map(|seconds| self.frame_at(Duration::from_secs(seconds), max_size).ok())
-            .fold(first, |best, frame| if frame.contrast() > best.contrast() { frame } else { best }))
+        // Later ones can take long: the platform decodes everything since the last key frame for them.
+        for seconds in [1, 3, 10] {
+            let Ok(later) = self.frame_at(Duration::from_secs(seconds), max_size) else { continue };
+            let later_contrast = later.contrast();
+            if later_contrast > contrast {
+                (preview, contrast) = (later, later_contrast);
+            }
+            if contrast >= GOOD_CONTRAST {
+                break;
+            }
+        }
+        Ok(preview)
     }
 }
 
