@@ -32,6 +32,9 @@ There's also a [status table](#platform-status-table-for-each-crate) that shows 
   * Its feedback types are named like their counterparts in the platform SDKs (e.g., `LongPress`, `Success`), and each platform plays its native haptic for each one, or else its closest one, a short pattern of vibrations on Linux phones, or nothing where its own apps play nothing.
 * [`robius-location`](crates/location/): gets the device's geolocation from the OS, and handles the permission prompts for you.
   * Differentiates between an OS's cached location and a fresh (just-retrieved) location.
+* [`robius-media-metadata`](crates/media-metadata/): gets the length, size, and a preview picture of a video, or the length of an audio file, e.g., to send them along with the file.
+  * This uses `AVAssetImageGenerator` on macOS and iOS, `MediaMetadataRetriever` on Android, Media Foundation on Windows, and GStreamer or FFmpeg on Linux.
+  * Media Foundation, GStreamer, and FFmpeg are loaded at runtime, so your app builds and starts without them.
 * [`robius-notifications`](crates/notifications/): shows system notifications and handles user interactions with them: clicks/taps, button presses, quick replies, etc.
   * This uses `NotificationManager` on Android, `UNUserNotificationCenter` on iOS and macOS, WinRT toasts with a COM activator on Windows, and the `org.freedesktop.Notifications` D-Bus service on Linux.
   * Interactions still arrive even if the OS has to start your app to deliver them, e.g. a quick reply that gets sent after the app was closed.
@@ -66,6 +69,7 @@ Symbol legend: ✅ fully supported · ⚠️ partial, or has issues · 🚧 unde
 | [`robius-file-picker`](crates/file-picker/) | ✅ `NSOpenPanel`, `NSSavePanel` (via [`rfd`]) | ✅ `UIDocumentPickerViewController`, `PHPickerViewController` | ✅ `ACTION_OPEN_DOCUMENT`, `ACTION_CREATE_DOCUMENT`, system Photo Picker, `MediaStore.Downloads` | ✅ `IFileDialog` (via [`rfd`]) | ✅ XDG portal `FileChooser` (via [`rfd`]) |
 | [`robius-haptics`](crates/haptics/) | ✅ `NSHapticFeedbackManager` (Force Touch trackpads) | ✅ `UIImpactFeedbackGenerator`, `UISelectionFeedbackGenerator`, `UINotificationFeedbackGenerator`, and Core Haptics (`CHHapticEngine`), or the system's vibration before iOS 13 and on older iPhones, for vibrations | ✅ `View.performHapticFeedback`, and `Vibrator` for vibrations and weaker feedback | ✅ `InputHapticsManager` (Windows 11 24H2+, with its 2026 updates) for haptic touchpads, mice, and pens; nothing for touchscreens | ✅ feedbackd (D-Bus) on Linux phones, or hfd-service (D-Bus) on Ubuntu Touch, without vibrations; no haptics API for desktop apps |
 | [`robius-location`](crates/location/) | ✅ `CLLocationManager` (CoreLocation) | ✅ `CLLocationManager` (CoreLocation) | ✅ `LocationManager` | ✅ `Geolocator` (`Windows.Devices.Geolocation`, WinRT) | ✅ XDG Location portal, with a `GeoClue` fallback |
+| [`robius-media-metadata`](crates/media-metadata/) | ✅ `AVAssetImageGenerator` (AVFoundation) | ✅ `AVAssetImageGenerator` (AVFoundation) | ✅ `MediaMetadataRetriever` | ✅ `IMFSourceReader` (Media Foundation) | ✅ GStreamer's `playbin`, or FFmpeg's `libavfilter` |
 | [`robius-notifications`](crates/notifications/) | ✅ `UNUserNotificationCenter` (UserNotifications) | ✅ `UNUserNotificationCenter` (UserNotifications) | ✅ `NotificationManager` + notification channels | ✅ WinRT toasts (`ToastNotificationManager`) + a COM activator | ✅ `org.freedesktop.Notifications` (D-Bus) |
 | [`robius-open`](crates/open/) | ✅ `NSWorkspace.openURL` | ✅ `UIApplication.openURL` | ✅ `Intent` (`ACTION_VIEW`) | ✅ `Launcher.LaunchUriAsync` (WinRT) | ✅ `xdg-open` |
 | [`robius-push`](crates/push/) | ✅ APNs (`NSApplication.registerForRemoteNotifications`) | ✅ APNs (`UIApplication.registerForRemoteNotifications`), with silent pushes in the background | ✅ UnifiedPush distributors (AND_3.1.0), and Google Play services' Web Push through its Messenger IPC | 🚧 WNS (`PushNotificationChannelManager`), for apps with package identity | 🚧 UnifiedPush distributors over D-Bus (DBUS_0.3.0), with D-Bus activation |
@@ -91,6 +95,7 @@ On Android, most crates support API Level 26 and up (Android 8.0), but we're alw
 | `robius-file-picker` | 1.88 | 26 |
 | `robius-haptics` | 1.77 | None (30 for weaker feedback) |
 | `robius-location` | 1.77 | 26 |
+| `robius-media-metadata` | 1.77 | None (24 for videos with non-square pixels) |
 | `robius-notifications` | 1.77 | 26 |
 | `robius-open` | 1.72 | None |
 | `robius-push` | 1.77 | 26 |

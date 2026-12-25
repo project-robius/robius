@@ -67,9 +67,12 @@ dispatch2 = { version = "0.3.1", default-features = false, features = ["std"] }
 objc2 = "0.6.4"
 objc2-app-kit                  = { version = "0.3.2", default-features = false, features = ["std"] }
 objc2-authentication-services  = { version = "0.3.2", default-features = false, features = ["std"] }
+objc2-av-foundation            = { version = "0.3.2", default-features = false, features = ["std"] }
 objc2-background-tasks         = { version = "0.3.2", default-features = false, features = ["std"] }
 objc2-core-foundation          = { version = "0.3.2", default-features = false, features = ["std"] }
+objc2-core-graphics            = { version = "0.3.2", default-features = false, features = ["std"] }
 objc2-core-location            = { version = "0.3.2", default-features = false, features = ["std"] }
+objc2-core-media               = { version = "0.3.2", default-features = false, features = ["std"] }
 objc2-foundation               = { version = "0.3.2", default-features = false, features = ["std"] }
 objc2-intents                  = { version = "0.3.2", default-features = false, features = ["std"] }
 objc2-io-kit                   = { version = "0.3.2", default-features = false, features = ["std"] }
