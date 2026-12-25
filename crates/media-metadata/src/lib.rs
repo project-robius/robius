@@ -24,6 +24,16 @@ pub(crate) struct Metadata {
     video_size: Option<(u32, u32)>,
 }
 
+/// How to bring a video's pictures upright: mirror them if the first part says so, so that left and right swap places,
+/// and then turn them clockwise by 90° so many times.
+pub(crate) type Orientation = (bool, u32);
+
+/// Returns the width and height that a picture has after it's brought upright, or needs to have before that.
+#[allow(dead_code)] // Most platforms do this on their own.
+pub(crate) fn turned<T>((width, height): (T, T), (_, quarter_turns): Orientation) -> (T, T) {
+    if quarter_turns % 2 == 1 { (height, width) } else { (width, height) }
+}
+
 /// What to open: a file, or whatever a platform URI leads to.
 #[derive(Clone, Copy)]
 #[allow(dead_code)] // Unsupported platforms don't open URIs.
@@ -50,6 +60,10 @@ impl MediaFile {
     ///
     /// The other platforms take `file://` URIs.
     pub fn open_uri(uri: &str) -> Result<Self> {
+        #[cfg(unix)]
+        if let Some(path) = path_of(uri) {
+            return Self::open(path);
+        }
         Self::open_source(Source::Uri(uri))
     }
 
@@ -61,7 +75,7 @@ impl MediaFile {
         // The platform might not know this kind of file, or have no codec for what's in it.
         // It can also be wrong about the length, especially that of a fragmented MP4 file.
         if let Source::Path(path) = source {
-            let headers = headers::read(path).unwrap_or_default();
+            let (headers, _) = headers::read(path).unwrap_or_default();
             metadata.duration = headers.duration.or(metadata.duration);
             metadata.video_size = metadata.video_size.or(headers.video_size);
         }
@@ -158,6 +172,20 @@ fn is_playlist(file: File) -> Result<bool> {
     let start = start.trim_start_matches(|character: char| character.is_whitespace() || character == '\u{feff}');
     // These are HLS, DASH and other XML, FFmpeg's own kind, and SDP.
     Ok(["#EXTM3U", "<", "ffconcat", "v=0"].iter().any(|prefix| start.starts_with(prefix)))
+}
+
+/// Returns the path that a `file://` URI leads to.
+#[cfg(unix)]
+fn path_of(uri: &str) -> Option<std::path::PathBuf> {
+    // In front of the path, there may be a host, which is this device.
+    let uri = uri.strip_prefix("file://")?.split(['?', '#']).next()?;
+    let mut parts = uri[uri.find('/')?..].split('%');
+    let mut path = parts.next()?.as_bytes().to_vec();
+    for part in parts {
+        path.push(u8::from_str_radix(part.get(..2)?, 16).ok()?);
+        path.extend_from_slice(&part.as_bytes()[2..]);
+    }
+    Some(<std::ffi::OsString as std::os::unix::ffi::OsStringExt>::from_vec(path).into())
 }
 
 /// Returns a time, and then others that are further and further before it, until 0.

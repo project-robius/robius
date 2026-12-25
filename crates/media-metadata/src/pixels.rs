@@ -1,6 +1,8 @@
 //! Scales and turns pictures on the platforms whose own tools don't do that well enough.
 
 use crate::Frame;
+#[cfg(target_os = "linux")]
+use crate::Orientation;
 
 /// Scales a picture down to the given size, and makes it opaque.
 ///
@@ -47,17 +49,22 @@ fn coverage(length: u32, new_length: u32) -> Vec<Vec<(usize, f32)>> {
         .collect()
 }
 
-/// Mirrors a picture, so that left and right swap places.
+/// Mirrors and turns a picture.
 #[cfg(target_os = "linux")]
-pub(crate) fn mirror(frame: &Frame) -> Frame {
+pub(crate) fn bring_upright(frame: Frame, (is_mirrored, quarter_turns): Orientation) -> Frame {
+    let frame = if is_mirrored { mirror(&frame) } else { frame };
+    (0..quarter_turns).fold(frame, |frame, _| turn_clockwise(&frame))
+}
+
+#[cfg(target_os = "linux")]
+fn mirror(frame: &Frame) -> Frame {
     let rows = frame.rgba.chunks_exact(frame.width as usize * 4);
     let rgba = rows.flat_map(|row| row.rchunks_exact(4).flatten().copied()).collect();
     Frame { rgba, ..*frame }
 }
 
-/// Turns a picture clockwise by 90°.
 #[cfg(target_os = "linux")]
-pub(crate) fn turn_clockwise(frame: &Frame) -> Frame {
+fn turn_clockwise(frame: &Frame) -> Frame {
     let (width, height) = (frame.width as usize, frame.height as usize);
     let pixels = (0..width).flat_map(|x| (0..height).rev().map(move |y| (y * width + x) * 4));
     let rgba = pixels.flat_map(|at| frame.rgba[at..at + 4].iter().copied()).collect();

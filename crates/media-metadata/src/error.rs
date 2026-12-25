@@ -8,7 +8,7 @@ pub type Result<T> = std::result::Result<T, Error>;
 #[non_exhaustive]
 pub enum Error {
     /// This platform isn't supported, or this device lacks what the crate uses there:
-    /// e.g., GStreamer on Linux, or Media Foundation on a Windows N edition.
+    /// e.g., both GStreamer and FFmpeg on Linux, or Media Foundation on a Windows N edition.
     Unsupported,
     /// Couldn't acquire the Android environment.
     ///

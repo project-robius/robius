@@ -10,7 +10,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use crate::Metadata;
+use crate::{turned, Metadata, Orientation};
 
 /// Headers are far smaller than this, even those of a video that's many hours long.
 const MAX_HEADERS_LEN: u64 = 16 << 20;
@@ -18,12 +18,12 @@ const MAX_HEADERS_LEN: u64 = 16 << 20;
 /// A long recording can have thousands of fragments, and it takes too long to find them all on a slow disk.
 const MAX_FRAGMENTS_TIME: Duration = Duration::from_secs(3);
 
-/// Returns what a file's headers say about it, which is nothing if it has another format.
-pub(crate) fn read(path: &Path) -> Result<Metadata> {
+/// Returns what a file's headers say about it and its pictures, which is nothing if it has another format.
+pub(crate) fn read(path: &Path) -> Result<(Metadata, Orientation)> {
     let mut file = File::open(path)?;
     let mut start = [0; 4];
     file.read_exact(&mut start)?;
-    let metadata = if number(&start) == EBML {
+    let parsed = if number(&start) == EBML {
         let mut headers = Vec::new();
         file.rewind()?;
         file.take(MAX_HEADERS_LEN).read_to_end(&mut headers)?;
@@ -31,16 +31,16 @@ pub(crate) fn read(path: &Path) -> Result<Metadata> {
     } else {
         read_mp4(file)?
     };
-    Ok(metadata.unwrap_or_default())
+    Ok(parsed.unwrap_or_default())
 }
 
 /// Reads an MP4 or MOV file's headers. Such a file consists of nested boxes, and the headers are in the `moov` box.
 ///
 /// Browsers and some screen recorders make fragmented files, in which that box says little or nothing about the length,
 /// as they write it first. Each part of the recording that follows has its own `moof` box.
-fn read_mp4(mut file: File) -> Result<Option<Metadata>> {
+fn read_mp4(mut file: File) -> Result<Option<(Metadata, Orientation)>> {
     let started = Instant::now();
-    let (mut metadata, mut tracks) = (None, Vec::new());
+    let (mut parsed, mut tracks) = (None, Vec::new());
     let (mut position, mut start) = (0u64, [0; 16]);
     while file.seek(SeekFrom::Start(position)).is_ok() && file.read_exact(&mut start).is_ok() {
         let Some((kind, header_len, len)) = box_header(&start) else { break };
@@ -51,9 +51,9 @@ fn read_mp4(mut file: File) -> Result<Option<Metadata>> {
             if kind == b"moof" {
                 add_fragment(&content, &mut tracks);
             } else {
-                (metadata, tracks) = (parse_moov(&content), fragmented_tracks(&content));
+                (parsed, tracks) = (parse_moov(&content), fragmented_tracks(&content));
                 if tracks.is_empty() {
-                    return Ok(metadata);
+                    return Ok(parsed);
                 }
             }
         }
@@ -63,18 +63,18 @@ fn read_mp4(mut file: File) -> Result<Option<Metadata>> {
         }
         position = position.saturating_add(len);
     }
-    if let Some(metadata) = &mut metadata {
+    if let Some((metadata, _)) = &mut parsed {
         // A recording of a live stream might not start at 0.
         let start = tracks.iter().filter_map(|track| Some(track.start? / track.time_scale)).fold(f64::INFINITY, f64::min);
         let end = tracks.iter().map(|track| track.end / track.time_scale).fold(0.0, f64::max);
         metadata.duration = duration(end - start);
     }
-    Ok(metadata)
+    Ok(parsed)
 }
 
-fn parse_moov(moov: &[u8]) -> Option<Metadata> {
+fn parse_moov(moov: &[u8]) -> Option<(Metadata, Orientation)> {
     let (time_scale, length) = time_scale_and_length(find(boxes(moov), b"mvhd")?)?;
-    let video_size = boxes(moov).filter(|(kind, _)| kind == b"trak").find_map(|(_, track)| {
+    let video = boxes(moov).filter(|(kind, _)| kind == b"trak").find_map(|(_, track)| {
         let handler = find(boxes(find(boxes(track), b"mdia")?), b"hdlr")?;
         if handler.get(8..12)? != b"vide" {
             return None;
@@ -83,11 +83,23 @@ fn parse_moov(moov: &[u8]) -> Option<Metadata> {
         // which have 16 bits for a fraction.
         let tkhd = find(boxes(track), b"tkhd")?;
         let end: Vec<_> = tkhd.get(tkhd.len().checked_sub(44)?..)?.chunks_exact(4).map(number).collect();
-        let (width, height) = (end[9] >> 16, end[10] >> 16);
-        let is_sideways = end[0] == 0 && end[1] != 0;
-        Some(if is_sideways { (height, width) } else { (width, height) })
+        Some(((end[9] >> 16, end[10] >> 16), orientation(&end)))
     });
-    Some(metadata(length.map(|length| length / time_scale), video_size))
+    Some(metadata(length.map(|length| length / time_scale), video))
+}
+
+/// Returns what a matrix does to the pictures. Its first two rows are (a, b, 0) and (c, d, 0),
+/// and move what's at (x, y) to (ax + cy, bx + dy).
+fn orientation(matrix: &[u64]) -> Orientation {
+    let [a, b, c, d] = [0, 1, 3, 4].map(|index| i64::from(matrix[index] as i32));
+    let is_mirrored = a * d < b * c;
+    let quarter_turns = match if is_mirrored { (-a, -b) } else { (a, b) } {
+        (0, 1..) => 1,
+        (..=-1, _) => 2,
+        (0, ..=-1) => 3,
+        _ => 0,
+    };
+    (is_mirrored, quarter_turns)
 }
 
 /// Returns how many units of time an `mvhd` or `mdhd` box has per second, and the length that it tells, if it's known.
@@ -199,28 +211,31 @@ const PIXEL_WIDTH: u64 = 0xB0;
 const PIXEL_HEIGHT: u64 = 0xBA;
 const DISPLAY_WIDTH: u64 = 0x54B0;
 const DISPLAY_HEIGHT: u64 = 0x54BA;
+const PROJECTION: u64 = 0x7670;
+const PROJECTION_POSE_ROLL: u64 = 0x7675;
 
-fn parse_matroska(headers: &[u8]) -> Option<Metadata> {
+fn parse_matroska(headers: &[u8]) -> Option<(Metadata, Orientation)> {
     let segment = find(elements(headers), SEGMENT)?;
     let times = find(elements(segment), INFO)?;
-    let duration = find(elements(times), DURATION).and_then(|duration| match duration.len() {
-        4 => Some(f32::from_be_bytes(duration.try_into().ok()?).into()),
-        _ => Some(f64::from_be_bytes(duration.try_into().ok()?)),
-    });
+    let duration = find(elements(times), DURATION).and_then(float);
     // The duration is in units of so many nanoseconds.
     let scale = find(elements(times), TIMESTAMP_SCALE).map_or(1_000_000, number);
     let seconds = duration.map(|duration| duration * scale as f64 / 1e9);
 
     let tracks = find(elements(segment), TRACKS)?;
-    let video_size = elements(tracks).find_map(|(_, track)| {
+    let video = elements(tracks).find_map(|(_, track)| {
         let video = find(elements(track), VIDEO)?;
         let value = |id| find(elements(video), id).map(number);
         let (width, height) = (value(PIXEL_WIDTH)?, value(PIXEL_HEIGHT)?);
         // If the pixels aren't square, these have the right aspect ratio, whatever their unit is.
         let shown = value(DISPLAY_WIDTH).zip(value(DISPLAY_HEIGHT)).filter(|&(width, height)| width > 0 && height > 0);
-        Some((shown.map_or(width, |shown| height.saturating_mul(shown.0) / shown.1), height))
+        let width = shown.map_or(width, |shown| height.saturating_mul(shown.0) / shown.1);
+        // This turns the pictures counterclockwise, and is in degrees.
+        let roll = find(elements(video), PROJECTION).and_then(|projection| find(elements(projection), PROJECTION_POSE_ROLL));
+        let quarter_turns = roll.and_then(float).map_or(0.0, |roll| (-roll / 90.0).round().rem_euclid(4.0));
+        Some(((width, height), (false, quarter_turns as u32)))
     });
-    Some(metadata(seconds, video_size))
+    Some(metadata(seconds, video))
 }
 
 /// Splits data into elements, and returns their ids and contents.
@@ -256,13 +271,20 @@ fn number(bytes: &[u8]) -> u64 {
     bytes.iter().fold(0, |number, &byte| number << 8 | u64::from(byte))
 }
 
-fn metadata(seconds: Option<f64>, video_size: Option<(u64, u64)>) -> Metadata {
-    Metadata {
-        duration: seconds.and_then(duration),
-        video_size: video_size
-            .and_then(|(width, height)| Some((u32::try_from(width).ok()?, u32::try_from(height).ok()?)))
-            .filter(|&(width, height)| width > 0 && height > 0),
+fn float(bytes: &[u8]) -> Option<f64> {
+    match bytes.len() {
+        4 => Some(f32::from_be_bytes(bytes.try_into().ok()?).into()),
+        _ => Some(f64::from_be_bytes(bytes.try_into().ok()?)),
     }
+}
+
+/// Puts together what we found: a video has the size of its stored pictures, and an orientation.
+fn metadata(seconds: Option<f64>, video: Option<((u64, u64), Orientation)>) -> (Metadata, Orientation) {
+    let (size, orientation) = video.unwrap_or_default();
+    let (width, height) = turned(size, orientation);
+    let video_size = u32::try_from(width).ok().zip(u32::try_from(height).ok());
+    let video_size = video_size.filter(|&(width, height)| width > 0 && height > 0);
+    (Metadata { duration: seconds.and_then(duration), video_size }, orientation)
 }
 
 fn duration(seconds: f64) -> Option<Duration> {
