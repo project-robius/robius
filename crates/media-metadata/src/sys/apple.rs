@@ -10,7 +10,8 @@ use objc2::{
     AnyThread,
 };
 use objc2_av_foundation::{
-    AVAssetImageGenerator, AVAssetTrack, AVMediaTypeVideo, AVURLAsset, AVURLAssetPreferPreciseDurationAndTimingKey,
+    AVAssetImageGenerator, AVAssetReferenceRestrictions, AVAssetTrack, AVMediaTypeVideo, AVURLAsset,
+    AVURLAssetPreferPreciseDurationAndTimingKey, AVURLAssetReferenceRestrictionsKey,
 };
 use objc2_core_foundation::{CGPoint, CGRect, CGSize};
 use objc2_core_graphics::{
@@ -35,11 +36,13 @@ impl Reader {
                 Source::Uri(uri) => NSURL::URLWithString(&NSString::from_str(uri)),
             };
             let url = url.ok_or_else(|| Error::Unreadable("its location isn't valid".into()))?;
-            // Without this, the length of an MP3 file can be a guess that's far off.
+            // Without the first option, the length of an MP3 file can be a guess that's far off.
+            // Without the second one, a file can refer to any other file on this device, and show its pictures.
             let precise = NSNumber::new_bool(true);
+            let restrictions = NSNumber::new_usize(AVAssetReferenceRestrictions::ForbidAll.0);
             let options = NSDictionary::from_slices(
-                &[unsafe { AVURLAssetPreferPreciseDurationAndTimingKey }],
-                &[precise.as_ref()],
+                &unsafe { [AVURLAssetPreferPreciseDurationAndTimingKey, AVURLAssetReferenceRestrictionsKey] },
+                &[precise.as_ref(), restrictions.as_ref()],
             );
             let asset = unsafe { AVURLAsset::URLAssetWithURL_options(&url, Some(&options)) };
             // This waits until AVFoundation has read what's in the file.

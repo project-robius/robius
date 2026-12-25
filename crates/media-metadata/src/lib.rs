@@ -6,7 +6,7 @@ mod headers;
 mod pixels;
 mod sys;
 
-use std::{path::Path, time::Duration};
+use std::{fs::File, io::Read, path::Path, time::Duration};
 
 pub use error::{Error, Result};
 
@@ -40,7 +40,9 @@ impl MediaFile {
     pub fn open(path: impl AsRef<Path>) -> Result<Self> {
         let path = path.as_ref();
         // The platforms' own errors rarely say that a file is missing.
-        std::fs::File::open(path)?;
+        if is_playlist(File::open(path)?)? {
+            return Err(Error::Unreadable("it's a playlist".into()));
+        }
         Self::open_source(Source::Path(path))
     }
 
@@ -144,6 +146,18 @@ impl Frame {
         }
         ranges.iter().map(|(min, max)| max.saturating_sub(*min)).max().unwrap_or(0)
     }
+}
+
+/// Returns whether a file is a playlist, whatever its name says.
+///
+/// Some platforms would open what's in there: other files, or even addresses on the internet.
+fn is_playlist(file: File) -> Result<bool> {
+    let mut start = Vec::new();
+    file.take(1024).read_to_end(&mut start)?;
+    let start = String::from_utf8_lossy(&start);
+    let start = start.trim_start_matches(|character: char| character.is_whitespace() || character == '\u{feff}');
+    // These are HLS, DASH and other XML, FFmpeg's own kind, and SDP.
+    Ok(["#EXTM3U", "<", "ffconcat", "v=0"].iter().any(|prefix| start.starts_with(prefix)))
 }
 
 /// Returns a time, and then others that are further and further before it, until 0.

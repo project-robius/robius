@@ -21,6 +21,7 @@ println!("{}x{}: {} bytes of RGBA", preview.width, preview.height, preview.rgba.
 * The size and the pictures are what a player shows: upright, without hidden borders, and with square pixels.
 * `preview()` gets the first picture, or a later one if the video starts out black, for example. Use `frame_at()` for the picture at a certain time.
 * On Android, `open_uri()` takes the `content://` URI of a file that the user picked, so your app doesn't need to copy that file first.
+* Playlists don't count as media files, and this crate doesn't follow references to other files. So a file that someone sent you can't make your app open your own files, or connect to a server.
 
 Any thread can call these functions, and a `MediaFile` can move to another thread.
 Most files take a fraction of a second, but some take longer, so don't call these functions on the thread that runs your UI.
