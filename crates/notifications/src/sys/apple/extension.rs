@@ -607,7 +607,15 @@ fn render(pushed: &Pushed, notifications: &[NotificationOptions]) -> Result<Repl
     let mut content = None;
     let mut has_shown_others = false;
     for (i, options) in notifications.iter().enumerate() {
-        if content.is_some() {
+        let is_last = i + 1 == notifications.len();
+        if !CAN_SHOW_SEVERAL && !is_last {
+            if let Err(error) = take_down_left_out_messages(center, options) {
+                log_warn!(
+                    "couldn't take down old messages of notification {}: {error}",
+                    options.id
+                );
+            }
+        } else if content.is_some() {
             has_shown_others = true;
             if let Err(error) = super::show_with(options, false) {
                 log_warn!(
@@ -617,7 +625,7 @@ fn render(pushed: &Pushed, notifications: &[NotificationOptions]) -> Result<Repl
             }
         } else if options.splits_messages() {
             // Even if none of them has anything new, the push shows something, unless it may hide.
-            let must_show = i + 1 == notifications.len() && !may_filter();
+            let must_show = is_last && !may_filter();
             content = render_messages(center, options, badge, must_show)?;
         } else {
             content = render_whole(center, options, badge)?;
@@ -632,6 +640,30 @@ fn render(pushed: &Pushed, notifications: &[NotificationOptions]) -> Result<Repl
         }
     }
     Ok(content.map_or(Reply::Hidden, Reply::Content))
+}
+
+/// Takes down the messages of `options` that still show, but that it no longer includes, and posts
+/// nothing.
+fn take_down_left_out_messages(
+    center: &UNUserNotificationCenter,
+    options: &NotificationOptions,
+) -> Result<()> {
+    if !options.splits_messages() {
+        return Ok(());
+    }
+    let listing = super::list_notifications_of(center, &options.id)?;
+    let mut removed_any = false;
+    let result = split::plan_show(options, &listing.listed).run(|step| {
+        if let Step::Remove(id) = step {
+            super::remove_notification(center, id, &listing);
+            removed_any = true;
+        }
+        Ok(())
+    });
+    if removed_any {
+        super::wait_until_sent(center);
+    }
+    result
 }
 
 /// What the push shows for `options` whose messages don't split, which takes the place of what UN
