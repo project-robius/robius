@@ -663,8 +663,9 @@ fn main() {
   the push's answer.
 - On macOS, the app can't see or remove anything the extension posts besides
   the push's answer. So `show_all` only shows the last notification there,
-  which `can_show_several` says, and with `MessageLayout::Native`, only the
-  newest message shows, next to those that show already.
+  which `can_show_several` says, and only takes down the messages that the
+  others no longer include. With `MessageLayout::Native`, only the newest
+  message shows, next to those that show already.
 - The extension can't tell a message whose notification the user dismissed
   from a new one, so with `MessageLayout::Native` it shows such a message
   again, quietly, as the app does after a restart. Leave out messages the user

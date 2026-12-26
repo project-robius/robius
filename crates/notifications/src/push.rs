@@ -62,19 +62,17 @@ impl PushedNotification {
     /// the last one ends up on top. That can include what the device got no push for: while Apple
     /// can't reach a device, it only keeps the newest push of each app.
     ///
-    /// Only the last one shows unless [`can_show_several`](Self::can_show_several), and with none,
-    /// it's like [`hide`](Self::hide).
+    /// Only the last one shows unless [`can_show_several`](Self::can_show_several). The others then
+    /// only take down the messages they no longer include. With none, it's like
+    /// [`hide`](Self::hide).
     pub fn show_all<'a>(
         self,
         notifications: impl IntoIterator<Item = &'a Notification>,
     ) -> Result<()> {
-        let mut notifications = notifications
+        let notifications = notifications
             .into_iter()
             .map(|notification| show::prepare_pushed(notification.options.clone()))
             .collect::<Result<Vec<_>>>()?;
-        if !self.can_show_several() {
-            notifications.drain(..notifications.len().saturating_sub(1));
-        }
         self.inner.show(notifications)
     }
 
