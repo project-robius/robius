@@ -1,0 +1,26 @@
+[package]
+name = "robius-device-info"
+version.workspace = true
+edition.workspace = true
+rust-version = "1.77.0"
+authors.workspace = true
+description = "Rust abstractions for getting the name of the device's model and its operating system across multiple platforms"
+documentation = "https://docs.rs/robius-device-info"
+homepage.workspace = true
+keywords = ["robius", "device", "model", "hardware", "system-info"]
+categories.workspace = true
+license.workspace = true
+repository.workspace = true
+readme = "README.md"
+
+## macOS, Windows, and Linux need nothing else: they only take a few system calls and files.
+[dependencies]
+cfg-if.workspace = true
+
+[target.'cfg(target_os = "android")'.dependencies]
+jni.workspace = true
+robius-android-env.workspace = true
+
+[target.'cfg(target_os = "ios")'.dependencies]
+objc2.workspace = true
+objc2-foundation = { workspace = true, features = ["NSProcessInfo", "NSString"] }
