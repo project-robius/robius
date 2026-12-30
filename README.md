@@ -44,6 +44,9 @@ There's also a [status table](#platform-status-table-for-each-crate) that shows 
 * [`robius-open`](crates/open/): opens a URI/URL in the default system app.
   * Works with `http://`, `tel:`, `mailto:`, `file://`, custom schemes, and more.
   * This uses `NSWorkspace` on macOS, `UIApplication` on iOS, `Intent` on Android, `xdg-open` on Linux, and WinRT's `Launcher` on Windows.
+* [`robius-proxy`](crates/proxy/): finds the proxy that the system's settings choose for a URL, so that your app's HTTP client can connect wherever a browser can.
+  * This uses CFNetwork on macOS and iOS, `ProxySelector` on Android, WinHTTP on Windows, and the XDG portal, KDE's settings, or `gsettings` on Linux.
+  * It works with HTTP and SOCKS proxies, exceptions, and scripts that choose the proxy (PAC files), which the OS runs.
 * [`robius-push`](crates/push/): gets a push endpoint from the platform's push service and delivers the messages sent to it, also when the OS starts your app in the background for them.
   * This uses UnifiedPush distributors and Google Play services (as Web Push, without the Firebase SDK) on Android, APNs on iOS and macOS, UnifiedPush over D-Bus on Linux, and WNS on Windows.
   * Web Push messages encrypted for the app (RFC 8291) arrive decrypted.
@@ -76,6 +79,7 @@ Symbol legend: ✅ fully supported · ⚠️ partial, or has issues · 🚧 unde
 | [`robius-media-metadata`](crates/media-metadata/) | ✅ `AVAssetImageGenerator` (AVFoundation) | ✅ `AVAssetImageGenerator` (AVFoundation) | ✅ `MediaMetadataRetriever` | ✅ `IMFSourceReader` (Media Foundation) | ✅ GStreamer's `playbin`, or FFmpeg's `libavfilter` |
 | [`robius-notifications`](crates/notifications/) | ✅ `UNUserNotificationCenter` (UserNotifications) | ✅ `UNUserNotificationCenter` (UserNotifications) | ✅ `NotificationManager` + notification channels | ✅ WinRT toasts (`ToastNotificationManager`) + a COM activator | ✅ `org.freedesktop.Notifications` (D-Bus) |
 | [`robius-open`](crates/open/) | ✅ `NSWorkspace.openURL` | ✅ `UIApplication.openURL` | ✅ `Intent` (`ACTION_VIEW`) | ✅ `Launcher.LaunchUriAsync` (WinRT) | ✅ `xdg-open` |
+| [`robius-proxy`](crates/proxy/) | ✅ `CFNetworkCopyProxiesForURL` (CFNetwork) | ✅ `CFNetworkCopyProxiesForURL` (CFNetwork) | ✅ `ProxySelector` | ✅ `WinHttpGetIEProxyConfigForCurrentUser` and `WinHttpGetProxyForUrl` (WinHTTP) | ✅ XDG portal `ProxyResolver`, KDE's `kioslaverc`, or `gsettings`, and GLib's `PACRunner` (D-Bus) for scripts |
 | [`robius-push`](crates/push/) | ✅ APNs (`NSApplication.registerForRemoteNotifications`) | ✅ APNs (`UIApplication.registerForRemoteNotifications`), with silent pushes in the background | ✅ UnifiedPush distributors (AND_3.1.0), and Google Play services' Web Push through its Messenger IPC | 🚧 WNS (`PushNotificationChannelManager`), for apps with package identity | 🚧 UnifiedPush distributors over D-Bus (DBUS_0.3.0), with D-Bus activation |
 | [`robius-share`](crates/share/) | ✅ `NSSharingServicePicker` | ✅ `UIActivityViewController` | ✅ `ACTION_SEND` / `ACTION_SEND_MULTIPLE` via `Intent.createChooser` | ✅ WinRT Share UI (`DataTransferManager`) | ✅ XDG portal "Open With" chooser (`OpenURI` / `OpenFile`), or its `SaveFiles` dialog for multi-item payloads; `xdg-open` fallback |
 | [`robius-speech`](crates/speech/) | ✅ `SFSpeechRecognizer` + `AVAudioEngine` | ✅ `SFSpeechRecognizer` + `AVAudioEngine` | ✅ `SpeechRecognizer` (needs an installed recognition service) | ✅ SAPI dictation (needs an installed speech language) | ❌ no OS-native speech-to-text service exists |
@@ -103,6 +107,7 @@ On Android, most crates support API Level 26 and up (Android 8.0), but we're alw
 | `robius-media-metadata` | 1.77 | None (24 for videos with non-square pixels) |
 | `robius-notifications` | 1.77 | 26 |
 | `robius-open` | 1.72 | None |
+| `robius-proxy` | 1.77 | None |
 | `robius-push` | 1.77 | 26 |
 | `robius-share` | 1.77 | 26 |
 | `robius-theme` | 1.77 | 26 |

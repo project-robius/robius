@@ -1,0 +1,47 @@
+[package]
+name = "robius-proxy"
+version.workspace = true
+edition.workspace = true
+rust-version = "1.77.0"
+authors.workspace = true
+description = "Rust abstractions for getting the proxy that the system's settings choose for a URL"
+documentation = "https://docs.rs/robius-proxy"
+homepage.workspace = true
+keywords = ["robius", "proxy", "socks", "pac", "network"]
+categories.workspace = true
+license.workspace = true
+repository.workspace = true
+readme = "README.md"
+
+[target.'cfg(target_os = "android")'.dependencies]
+jni.workspace = true
+robius-android-env.workspace = true
+
+[target.'cfg(any(target_os = "ios", target_os = "macos"))'.dependencies]
+objc2-core-foundation = { workspace = true, features = [
+    "CFArray",
+    "CFDate",
+    "CFDictionary",
+    "CFError",
+    "CFNumber",
+    "CFRunLoop",
+    "CFStream",
+    "CFString",
+    "CFURL",
+] }
+
+[target.'cfg(all(target_os = "linux", not(target_env = "ohos")))'.dependencies]
+zbus = { workspace = true, features = ["async-io", "blocking-api"] }
+
+[target.'cfg(target_os = "windows")'.dependencies]
+windows = { workspace = true, features = [
+    "Win32_Foundation",
+    "Win32_Networking_WinHttp",
+] }
+
+## The test changes the settings the way that proxy apps do.
+[target.'cfg(target_os = "windows")'.dev-dependencies]
+windows = { workspace = true, features = ["Win32_Networking_WinInet"] }
+
+[lints.rust]
+unsafe_op_in_unsafe_fn = "forbid"
