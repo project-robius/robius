@@ -41,9 +41,13 @@ block2.workspace = true
 dispatch2 = { workspace = true, features = ["objc2"] }
 objc2.workspace = true
 objc2-foundation = { workspace = true, features = [
+    "FoundationErrors",
     "NSArray",
     "NSBundle",
+    "NSData",
     "NSError",
+    "NSFileCoordinator",
+    "NSFilePresenter",
     "NSItemProvider",
     "NSEnumerator",
     "NSObject",
@@ -79,5 +83,15 @@ robius-directories = { version = "6.0", path = "../directories" }
 
 ## On macOS the native file panels must run on the main thread,
 ## which we accomplish via GCD (grand central dispatch).
+## The Foundation types are for the bookmarks that sandboxed apps need.
 [target.'cfg(target_os = "macos")'.dependencies]
 dispatch2 = { workspace = true, features = ["objc2"] }
+objc2.workspace = true
+objc2-foundation = { workspace = true, features = [
+    "FoundationErrors",
+    "NSArray",
+    "NSData",
+    "NSError",
+    "NSString",
+    "NSURL",
+] }

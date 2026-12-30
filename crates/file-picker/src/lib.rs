@@ -6,8 +6,8 @@
 //! so your app code doesn't need to deal with any of this, but here are some
 //! details about how things are implemented on a per-platform basis, in case you're curious.
 //! * **macOS**, **Linux**, **Windows**: desktop platforms are mostly a wrapper around [`rfd`].
-//! * **Android**: file pickers use the system document picker
-//!   (via//!   `ACTION_OPEN_DOCUMENT`/`ACTION_CREATE_DOCUMENT`).
+//! * **Android**: file and folder pickers use the system document picker
+//!   (via `ACTION_OPEN_DOCUMENT`/`ACTION_CREATE_DOCUMENT`/`ACTION_OPEN_DOCUMENT_TREE`).
 //!   * Media picking uses the system Photo Picker when available,
 //!     otherwise it falls back to the document picker above.
 //!   * On Android 10 and up, it saves directly to Downloads via `MediaStore.Downloads`.
@@ -17,7 +17,7 @@
 //!     `InMemoryDexClassLoader`, which requires API 26. Newer features (the system
 //!     Photo Picker, `MediaStore.Downloads`) are used only when the device supports
 //!     them, so set `minSdk` to at least 26 in your app.
-//! * **iOS**: file picking use [`UIDocumentPickerViewController`], while
+//! * **iOS**: file and folder picking use [`UIDocumentPickerViewController`], while
 //!   media picking uses `PHPickerViewController`.
 //!   * Saving to Downloads puts files in the app's own `Documents/Downloads` folder,
 //!     which is shown in the Files app if the app's `Info.plist` allows it;
@@ -29,6 +29,16 @@
 //! existing real filesystem path or streaming the URI's content into a temp file
 //! in the app's cache dir and then returning that.
 //! Thus, you can always get the file as a regular path.
+//!
+//! ## Using a file or folder again after a restart
+//!
+//! A path or URI alone isn't always enough to access a picked file or folder again later: iOS and
+//! sandboxed macOS apps also need the permission that came with it. So store the string that
+//! [`PickedFolder::to_bookmark`] or [`PickedFile::to_bookmark`] returns, and pass it to
+//! [`PickedFolder::from_bookmark`] or [`PickedFile::from_bookmark`] when you need it again.
+//!
+//! In a sandboxed macOS app, that needs the `com.apple.security.files.user-selected.read-write`
+//! and `com.apple.security.files.bookmarks.app-scope` entitlements.
 //!
 //! ## Callbacks and thread contexts
 //!
@@ -50,6 +60,9 @@ mod error;
 mod sys;
 
 use std::{
+    fmt,
+    fs::File,
+    io::Write,
     path::{Path, PathBuf},
     sync::{atomic::{AtomicU64, Ordering}, Arc},
 };
@@ -58,6 +71,7 @@ pub use error::{Error, Result};
 use robius_common::FileLocation;
 pub(crate) type DialogCallback = Box<dyn FnOnce(Result<Option<PickedFile>>) + Send + 'static>;
 pub(crate) type DialogData = Box<dyn AsRef<[u8]> + Send + 'static>;
+pub(crate) type GetDialogData = Box<dyn FnOnce() -> Result<DialogData> + Send + 'static>;
 
 
 /// The image file extensions that [`pick_image`](FileDialog::pick_image) (and
@@ -179,6 +193,17 @@ impl FileDialog {
         self
     }
 
+    /// Starts the dialog in the given folder, where supported.
+    ///
+    /// Unlike [`set_directory`](Self::set_directory), this also works on Android and iOS.
+    /// If that folder is gone, the dialog starts in the
+    /// [start location](Self::set_start_location), or wherever the OS wants it to.
+    #[must_use]
+    pub fn set_start_folder(mut self, folder: &PickedFolder) -> Self {
+        self.options.start_folder = Some(folder.clone());
+        self
+    }
+
     /// Sets the suggested file name, where supported.
     #[must_use]
     pub fn set_file_name(mut self, file_name: impl Into<String>) -> Self {
@@ -214,6 +239,23 @@ impl FileDialog {
         F: FnOnce(Result<Option<PickedFile>>) + Send + 'static,
     {
         sys::pick_file(self.options, Box::new(on_completion))
+    }
+
+    /// Shows a native dialog for choosing a folder.
+    ///
+    /// The callback is called with `Ok(None)` if the user cancels the dialog.
+    /// Returns [`Error::AlreadyOpen`] if a dialog is already being shown.
+    ///
+    /// Since Android 11, users can't choose the Downloads folder itself or the top level
+    /// of the storage, only folders within those.
+    pub fn pick_folder<F>(self, on_completion: F) -> Result<()>
+    where
+        F: FnOnce(Result<Option<PickedFolder>>) + Send + 'static,
+    {
+        sys::pick_folder(
+            self.options,
+            Box::new(|result| on_completion(result.map(|folder| folder.map(PickedFolder)))),
+        )
     }
 
     /// Shows the platform's native image picker.
@@ -274,13 +316,79 @@ impl FileDialog {
     ///
     /// You should first set a file name via [`FileDialog::set_file_name`],
     /// otherwise this will return [`Error::InvalidFileName`].
-    /// Returns [`Error::AlreadyOpen`] if a dialow is already being shown.
+    /// Returns [`Error::AlreadyOpen`] if a dialog is already being shown,
+    /// except on iOS, which shows this one once the other is closed.
     pub fn save_data<D, F>(self, data: D, on_completion: F) -> Result<()>
     where
         D: AsRef<[u8]> + Send + 'static,
         F: FnOnce(Result<Option<PickedFile>>) + Send + 'static,
     {
-        sys::save_data(self.options, Box::new(data), Box::new(on_completion))
+        self.save_data_with(move || Ok(data), on_completion)
+    }
+
+    /// Like [`save_data`](Self::save_data), but for data that isn't ready yet, e.g., because it's
+    /// still being downloaded. The user can already choose where to save it in the meantime.
+    ///
+    /// This calls `get_data` on a background thread, so it can block until the data is ready.
+    /// If it returns an error, nothing is saved, and the callback is called with that error.
+    ///
+    /// * Desktop and Android: this shows the dialog right away, and calls `get_data`
+    ///   after the user has chosen a location. If they cancel, `get_data` is never called.
+    /// * iOS: the system's picker needs the finished file, so this calls `get_data` first.
+    pub fn save_data_with<G, D, F>(self, get_data: G, on_completion: F) -> Result<()>
+    where
+        G: FnOnce() -> std::io::Result<D> + Send + 'static,
+        D: AsRef<[u8]> + Send + 'static,
+        F: FnOnce(Result<Option<PickedFile>>) + Send + 'static,
+    {
+        sys::save_data(
+            self.options,
+            Box::new(|| Ok(Box::new(get_data()?))),
+            Box::new(on_completion),
+        )
+    }
+
+    /// Copies the file at `source_path` into the given folder, without asking the user.
+    ///
+    /// The copy is named after [`FileDialog::set_file_name`] if set, otherwise after the source file.
+    /// See [`save_data_to_folder`](Self::save_data_to_folder) for more.
+    pub fn save_to_folder<P, F>(
+        self,
+        source_path: P,
+        folder: &PickedFolder,
+        on_completion: F,
+    ) -> Result<()>
+    where
+        P: AsRef<Path>,
+        F: FnOnce(Result<Option<PickedFile>>) + Send + 'static,
+    {
+        let file_name = self.options.output_file_name(source_path.as_ref())?;
+        let source = SaveSource::File(source_path.as_ref().to_owned());
+        sys::save_to_folder(self.options, file_name, source, folder.clone(), Box::new(on_completion))
+    }
+
+    /// Saves the given `data` bytes as a new file in the given folder, without asking the user.
+    ///
+    /// You should first set a file name via [`FileDialog::set_file_name`],
+    /// otherwise this will return [`Error::InvalidFileName`].
+    /// If a file with that name already exists, the data is saved under a unique name instead,
+    /// e.g., `photo (1).jpg`. Use [`PickedFile::file_name`] to get the name it was saved as.
+    ///
+    /// If the folder is gone, the callback gets an [`Error::Io`] of the kind `NotFound`,
+    /// and if the app may no longer access it, one of the kind `PermissionDenied`.
+    pub fn save_data_to_folder<D, F>(
+        self,
+        data: D,
+        folder: &PickedFolder,
+        on_completion: F,
+    ) -> Result<()>
+    where
+        D: AsRef<[u8]> + Send + 'static,
+        F: FnOnce(Result<Option<PickedFile>>) + Send + 'static,
+    {
+        let file_name = self.options.output_file_name_only()?;
+        let source = SaveSource::Data(Box::new(data));
+        sys::save_to_folder(self.options, file_name, source, folder.clone(), Box::new(on_completion))
     }
 
     /// Copies the file at `source_path` into the user's Downloads directory.
@@ -395,6 +503,7 @@ pub(crate) struct FileFilter {
 pub(crate) struct DialogOptions {
     pub(crate) filters: Vec<FileFilter>,
     pub(crate) directory: Option<PathBuf>,
+    pub(crate) start_folder: Option<PickedFolder>,
     pub(crate) start_location: Option<StartLocation>,
     pub(crate) file_name: Option<String>,
     pub(crate) title: Option<String>,
@@ -427,6 +536,24 @@ impl DialogOptions {
     }
 }
 
+/// What to save as a new file.
+pub(crate) enum SaveSource {
+    Data(DialogData),
+    /// A copy of the file at this path.
+    File(PathBuf),
+}
+
+impl SaveSource {
+    /// Writes this source's contents to `file`.
+    #[allow(dead_code)]
+    pub(crate) fn write_to(&self, file: &mut File) -> std::io::Result<()> {
+        match self {
+            Self::Data(data) => file.write_all((**data).as_ref()),
+            Self::File(path) => std::io::copy(&mut File::open(path)?, file).map(drop),
+        }
+    }
+}
+
 fn file_name_component(file_name: &str) -> Option<&str> {
     Path::new(file_name)
         .file_name()
@@ -445,41 +572,35 @@ pub struct PickedFile {
     display_name: Option<String>,
     mime_type: Option<String>,
     size: Option<u64>,
+    access: Access,
 }
 
 impl PickedFile {
-    #[allow(dead_code)]
-    pub(crate) fn from_path(path: PathBuf) -> Self {
+    fn new(location: FileLocation, access: Access) -> Self {
         Self {
-            location: FileLocation::from_path(path),
+            location,
             owned_temp: false,
             display_name: None,
             mime_type: None,
             size: None,
+            access,
         }
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn from_path(path: PathBuf) -> Self {
+        Self::new(FileLocation::from_path(path), Access::Allowed)
     }
 
     /// Like [`PickedFile::from_path`], but for a temporary file created by this library.
     #[allow(dead_code)]
     pub(crate) fn from_owned_temp_path(path: PathBuf) -> Self {
-        Self {
-            location: FileLocation::from_path(path),
-            owned_temp: true,
-            display_name: None,
-            mime_type: None,
-            size: None,
-        }
+        Self { owned_temp: true, ..Self::from_path(path) }
     }
 
     #[allow(dead_code)]
     pub(crate) fn from_uri(uri: String) -> Self {
-        Self {
-            location: FileLocation::from_uri(uri),
-            owned_temp: false,
-            display_name: None,
-            mime_type: None,
-            size: None,
-        }
+        Self::new(FileLocation::from_uri(uri), Access::Allowed)
     }
 
     /// Builds a URI-backed file with metadata (mostly for Android).
@@ -491,11 +612,10 @@ impl PickedFile {
         size: Option<u64>,
     ) -> Self {
         Self {
-            location: FileLocation::from_uri(uri),
-            owned_temp: false,
             display_name: display_name.filter(|s| !s.is_empty()),
             mime_type: mime_type.filter(|s| !s.is_empty()),
             size,
+            ..Self::from_uri(uri)
         }
     }
 
@@ -553,6 +673,23 @@ impl PickedFile {
         }
     }
 
+    /// Returns a string with which [`PickedFile::from_bookmark`] can restore this file later,
+    /// even after the app was restarted.
+    ///
+    /// It's meant to be stored as is: what it contains depends on the platform, and it's only
+    /// useful to the same app on the same device. It fails if the app can't access the file.
+    pub fn to_bookmark(&self) -> Result<String> {
+        sys::to_bookmark(self)
+    }
+
+    /// Restores a file from the string that [`PickedFile::to_bookmark`] returned.
+    ///
+    /// This might be slow, e.g., for a file that's stored on a network, so don't call it on the
+    /// main UI thread. If the file is gone, either this or using the file fails.
+    pub fn from_bookmark(bookmark: &str) -> Result<Self> {
+        sys::from_bookmark(bookmark)
+    }
+
     /// Reads the file's contents into memory.
     ///
     /// This buffers the whole file; generally you should use [`PickedFile::into_local_file`]
@@ -593,6 +730,7 @@ impl PickedFile {
             display_name,
             mime_type,
             size,
+            access,
         } = self;
         match location {
             FileLocation::Path(path) => Ok(LocalFile {
@@ -601,6 +739,7 @@ impl PickedFile {
                 display_name,
                 mime_type,
                 size,
+                _access: access,
             }),
             FileLocation::Uri(uri) => {
                 let file_name = display_name
@@ -618,8 +757,80 @@ impl PickedFile {
                     display_name,
                     mime_type,
                     size,
+                    _access: access,
                 })
             }
+        }
+    }
+}
+
+/// Whether the app can access a picked file or folder.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum Access {
+    /// The app can access it through its path or URI.
+    Allowed,
+    /// The app can access it as long as this exists.
+    #[cfg(any(target_os = "ios", target_os = "macos"))]
+    Scoped(Arc<sys::ScopedAccess>),
+}
+
+/// A folder chosen by the user in [`FileDialog::pick_folder`].
+///
+/// You can save files in it with [`FileDialog::save_data_to_folder`] and
+/// [`FileDialog::save_to_folder`]. To do so again after a restart, store the string from
+/// [`PickedFolder::to_bookmark`], and restore the folder with [`PickedFolder::from_bookmark`].
+///
+/// Under the hood, this is a filesystem path, or a `content://` URI on Android.
+/// iOS and sandboxed macOS apps can access the folder only as long as this or a clone of it exists.
+///
+/// Its [`Display`](fmt::Display) implementation is for showing the folder to users:
+/// it writes the full path on desktop, and the folder's name on mobile.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PickedFolder(PickedFile);
+
+impl PickedFolder {
+    /// Returns this folder as a filesystem path, if the platform returned one.
+    pub fn path(&self) -> Option<&Path> {
+        self.0.path()
+    }
+
+    /// Returns this folder as a platform URI, if the platform returned one.
+    pub fn uri(&self) -> Option<&str> {
+        self.0.uri()
+    }
+
+    /// Returns the folder's name, without the folders that it's in.
+    pub fn name(&self) -> Option<&str> {
+        self.0.file_name()
+    }
+
+    /// Returns a string with which [`PickedFolder::from_bookmark`] can restore this folder later,
+    /// even after the app was restarted.
+    ///
+    /// It's meant to be stored as is: what it contains depends on the platform, and it's only
+    /// useful to the same app on the same device.
+    ///
+    /// For a restored folder, this returns the string it was restored from, unless the OS wants
+    /// you to store a new one, e.g., because the folder was moved.
+    pub fn to_bookmark(&self) -> Result<String> {
+        self.0.to_bookmark()
+    }
+
+    /// Restores a folder from the string that [`PickedFolder::to_bookmark`] returned.
+    ///
+    /// This might be slow, e.g., for a folder that's stored on a network, so don't call it on the
+    /// main UI thread. If the folder is gone, either this or saving a file in it fails.
+    pub fn from_bookmark(bookmark: &str) -> Result<Self> {
+        PickedFile::from_bookmark(bookmark).map(Self)
+    }
+}
+
+impl fmt::Display for PickedFolder {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self.path() {
+            // Users of iOS never see paths, which are long and cryptic there.
+            Some(path) if !cfg!(target_os = "ios") => path.display().fmt(f),
+            _ => f.write_str(self.name().unwrap_or_default()),
         }
     }
 }
@@ -641,6 +852,8 @@ pub struct LocalFile {
     // If `Some`, there is a temp file to clean up.
     // If `None, the `path` points to the original real file and shouldn't be touched.
     cleanup: Option<Arc<TempPathCleanup>>,
+    // Keeps the original file accessible.
+    _access: Access,
 }
 
 impl LocalFile {

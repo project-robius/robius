@@ -77,7 +77,7 @@ unsafe extern "C" fn rust_callback<'a>(
     std::thread::spawn(move || callback(result));
 }
 
-fn optional_jstring(env: &mut JNIEnv<'_>, value: &JString<'_>) -> Option<String> {
+pub(super) fn optional_jstring(env: &mut JNIEnv<'_>, value: &JString<'_>) -> Option<String> {
     if value.as_raw().is_null() {
         return None;
     }

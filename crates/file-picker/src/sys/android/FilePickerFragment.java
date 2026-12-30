@@ -29,6 +29,7 @@ import android.webkit.MimeTypeMap;
 
 import java.io.File;
 import java.io.FileInputStream;
+import java.io.FileNotFoundException;
 import java.io.FileOutputStream;
 import java.io.InputStream;
 import java.io.IOException;
@@ -38,6 +39,10 @@ import java.util.Locale;
 public class FilePickerFragment extends Fragment {
     private static final int REQUEST_CODE = 0x526f;
     private static final int RESULT_ERROR = -2;
+    // These must be kept in sync with the same constants in `mod.rs`.
+    private static final int KIND_OPEN = 0;
+    private static final int KIND_CREATE = 1;
+    private static final int KIND_OPEN_FOLDER = 2;
     private static final int MEDIA_KIND_NONE = 0;
     private static final int MEDIA_KIND_PHOTO = 1;
     private static final int MEDIA_KIND_VIDEO = 2;
@@ -54,14 +59,13 @@ public class FilePickerFragment extends Fragment {
     private static final String EXTERNAL_STORAGE_AUTHORITY = "com.android.externalstorage.documents";
 
     private long callbackPtr;
-    private boolean save;
+    private int kind;
     private String title;
     private String fileName;
     private String sourcePath;
-    private byte[] sourceData;
     private String mimeType;
     private String[] mimeTypes;
-    private String initialLocationDir;
+    private String initialLocation;
     private int mediaKind;
     private boolean launched;
     // The plain framework fragment that this picker is a child of (see `addFragment`).
@@ -90,72 +94,52 @@ public class FilePickerFragment extends Fragment {
 
     public FilePickerFragment(
             long callbackPtr,
-            boolean save,
+            int kind,
             String title,
             String fileName,
             String sourcePath,
-            byte[] sourceData,
             String mimeType,
             String[] mimeTypes,
-            String initialLocationDir,
+            String initialLocation,
             int mediaKind) {
         this.callbackPtr = callbackPtr;
-        this.save = save;
+        this.kind = kind;
         this.title = title;
         this.fileName = fileName;
         this.sourcePath = sourcePath;
-        this.sourceData = sourceData;
         this.mimeType = mimeType;
         this.mimeTypes = mimeTypes;
-        this.initialLocationDir = initialLocationDir;
+        this.initialLocation = initialLocation;
         this.mediaKind = mediaKind;
         this.launched = false;
     }
 
+    /**
+     * Shows a document picker.
+     *
+     * For `KIND_CREATE`, this copies the file at `sourcePath` into the new file, if given.
+     * `initialLocation` is where the picker starts: a folder of the shared storage, like
+     * "Download", or the URI of a folder that the user picked before.
+     */
     public static boolean show(
             Activity activity,
             long callbackPtr,
-            boolean save,
+            int kind,
             String title,
             String fileName,
             String sourcePath,
             String mimeType,
             String[] mimeTypes,
-            String initialLocationDir) {
+            String initialLocation) {
         FilePickerFragment fragment = new FilePickerFragment(
                 callbackPtr,
-                save,
+                kind,
                 title,
                 fileName,
                 sourcePath,
-                null,
                 mimeType,
                 mimeTypes,
-                initialLocationDir,
-                MEDIA_KIND_NONE);
-
-        return showFragment(activity, fragment);
-    }
-
-    public static boolean saveData(
-            Activity activity,
-            long callbackPtr,
-            String fileName,
-            String mimeType,
-            String[] mimeTypes,
-            String title,
-            String initialLocationDir,
-            byte[] sourceData) {
-        FilePickerFragment fragment = new FilePickerFragment(
-                callbackPtr,
-                true,
-                title,
-                fileName,
-                null,
-                sourceData,
-                mimeType,
-                mimeTypes,
-                initialLocationDir,
+                initialLocation,
                 MEDIA_KIND_NONE);
 
         return showFragment(activity, fragment);
@@ -168,9 +152,8 @@ public class FilePickerFragment extends Fragment {
             String title) {
         FilePickerFragment fragment = new FilePickerFragment(
                 callbackPtr,
-                false,
+                KIND_OPEN,
                 title,
-                null,
                 null,
                 null,
                 null,
@@ -189,7 +172,7 @@ public class FilePickerFragment extends Fragment {
             String sourcePath) {
         if (!canWriteDownloadsDirectly(activity)) {
             // Let the user choose where to save it, starting in the Downloads folder.
-            return show(activity, callbackPtr, true, null, fileName, sourcePath, mimeType, null, "Download");
+            return show(activity, callbackPtr, KIND_CREATE, null, fileName, sourcePath, mimeType, null, "Download");
         }
 
         new Thread(() -> {
@@ -359,7 +342,7 @@ public class FilePickerFragment extends Fragment {
         final int okCode = resultCode;
         final String uriString = dataUri.toString();
 
-        if (save) {
+        if (sourcePath != null) {
             // If the user picked a save destination already, don't cancel even if
             // this fragment gets randomly destroyed for some reason.
             final long callback = claimCallback();
@@ -384,6 +367,8 @@ public class FilePickerFragment extends Fragment {
                 },
                 "robius-file-picker-save"
             ).start();
+        } else if (kind == KIND_OPEN_FOLDER) {
+            finish(okCode, uriString, queryDisplayName(resolver, folderDocument(dataUri)), null, -1);
         } else {
             // For a picked file, report the provider's display name, MIME type,
             // and size so the caller doesn't have to guess.
@@ -400,28 +385,35 @@ public class FilePickerFragment extends Fragment {
             return;
         }
 
-        Intent intent = new Intent(
-                save ? Intent.ACTION_CREATE_DOCUMENT : Intent.ACTION_OPEN_DOCUMENT);
-        intent.addCategory(Intent.CATEGORY_OPENABLE);
+        Intent intent;
+        if (kind == KIND_OPEN_FOLDER) {
+            intent = new Intent(Intent.ACTION_OPEN_DOCUMENT_TREE);
+        } else {
+            boolean create = kind == KIND_CREATE;
+            intent = new Intent(create ? Intent.ACTION_CREATE_DOCUMENT : Intent.ACTION_OPEN_DOCUMENT);
+            intent.addCategory(Intent.CATEGORY_OPENABLE);
+            String type = create ? newFileMimeType(fileName, mimeType) : mimeType;
+            intent.setType(type != null && !type.isEmpty() ? type : "*/*");
+
+            if (mimeTypes != null && mimeTypes.length > 0) {
+                intent.putExtra(Intent.EXTRA_MIME_TYPES, mimeTypes);
+            }
+
+            if (create && fileName != null && !fileName.isEmpty()) {
+                intent.putExtra(Intent.EXTRA_TITLE, fileName);
+            }
+        }
         intent.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION
                 | Intent.FLAG_GRANT_WRITE_URI_PERMISSION
                 | Intent.FLAG_GRANT_PERSISTABLE_URI_PERMISSION);
-        String type = save ? newFileMimeType(fileName, mimeType) : mimeType;
-        intent.setType(type != null && !type.isEmpty() ? type : "*/*");
-
-        if (mimeTypes != null && mimeTypes.length > 0) {
-            intent.putExtra(Intent.EXTRA_MIME_TYPES, mimeTypes);
-        }
-
-        if (save && fileName != null && !fileName.isEmpty()) {
-            intent.putExtra(Intent.EXTRA_TITLE, fileName);
-        }
 
         // Hint the initial folder (e.g. Downloads). EXTRA_INITIAL_URI is honored
         // from API 26+; older systems and some providers simply ignore it.
-        if (initialLocationDir != null && !initialLocationDir.isEmpty()) {
-            Uri initialUri = DocumentsContract.buildDocumentUri(
-                    EXTERNAL_STORAGE_AUTHORITY, "primary:" + initialLocationDir);
+        if (initialLocation != null && !initialLocation.isEmpty()) {
+            Uri initialUri = initialLocation.startsWith("content:")
+                    ? folderDocument(Uri.parse(initialLocation))
+                    : DocumentsContract.buildDocumentUri(
+                            EXTERNAL_STORAGE_AUTHORITY, "primary:" + initialLocation);
             intent.putExtra(DocumentsContract.EXTRA_INITIAL_URI, initialUri);
         }
 
@@ -560,6 +552,55 @@ public class FilePickerFragment extends Fragment {
         }
     }
 
+    /**
+     * Returns the URI with which to use a folder that the user picked. A picked folder's own URI
+     * only stands for the permission to access the folder and everything in it.
+     */
+    private static Uri folderDocument(Uri folder) {
+        return DocumentsContract.buildDocumentUriUsingTree(
+                folder, DocumentsContract.getTreeDocumentId(folder));
+    }
+
+    /**
+     * Returns the name of a file or folder that the user picked before.
+     * This throws if it's gone, or if the app may no longer access it.
+     */
+    public static String pickedName(Context context, String uriString) throws IOException {
+        Uri uri = Uri.parse(uriString);
+        // The URI of a file in a picked folder contains the folder's, so it's also a tree URI.
+        if (DocumentsContract.isTreeUri(uri) && !DocumentsContract.isDocumentUri(context, uri)) {
+            uri = folderDocument(uri);
+        }
+        String[] projection = { OpenableColumns.DISPLAY_NAME };
+        try (Cursor cursor = context.getContentResolver().query(uri, projection, null, null, null)) {
+            if (cursor == null || !cursor.moveToFirst()) {
+                throw new FileNotFoundException(uriString);
+            }
+            return cursor.getString(0);
+        }
+    }
+
+    /**
+     * Creates an empty file in a folder that the user picked, and returns its URI and its name,
+     * which can differ from `fileName` if that name was already taken.
+     */
+    public static String[] createFileInFolder(
+            Context context,
+            String folderUri,
+            String fileName,
+            String mimeType) throws IOException {
+        ContentResolver resolver = context.getContentResolver();
+        Uri file = DocumentsContract.createDocument(
+                resolver,
+                folderDocument(Uri.parse(folderUri)),
+                newFileMimeType(fileName, mimeType),
+                fileName);
+        if (file == null) {
+            throw new IOException("could not create the file");
+        }
+        return new String[] { file.toString(), savedDisplayName(resolver, file, fileName) };
+    }
+
     private static String queryDisplayName(ContentResolver resolver, Uri uri) {
         return queryString(resolver, uri, OpenableColumns.DISPLAY_NAME);
     }
@@ -624,36 +665,11 @@ public class FilePickerFragment extends Fragment {
     }
 
     private boolean copySourceToUri(ContentResolver resolver, Uri uri) {
-        if (sourceData != null) {
-            try {
-                writeDataToUri(resolver, sourceData, uri);
-                return true;
-            } catch (Exception e) {
-                return false;
-            }
-        }
-
-        if (sourcePath == null || sourcePath.isEmpty()) {
-            return false;
-        }
-
         try {
             copyFileToUri(resolver, sourcePath, uri);
             return true;
         } catch (Exception e) {
             return false;
-        }
-    }
-
-    private static void writeDataToUri(
-            ContentResolver resolver,
-            byte[] data,
-            Uri uri) throws IOException {
-        try (OutputStream output = resolver.openOutputStream(uri, "w")) {
-            if (output == null) {
-                throw new IOException("could not open destination URI");
-            }
-            output.write(data);
         }
     }
 
@@ -771,8 +787,9 @@ public class FilePickerFragment extends Fragment {
             ContentResolver resolver,
             String sourcePath,
             Uri uri) throws IOException {
+        // Since Android 10, "w" alone keeps the rest of a longer file that this overwrites.
         try (InputStream input = new FileInputStream(sourcePath);
-             OutputStream output = resolver.openOutputStream(uri, "w")) {
+             OutputStream output = resolver.openOutputStream(uri, "wt")) {
             if (output == null) {
                 throw new IOException("could not open destination URI");
             }

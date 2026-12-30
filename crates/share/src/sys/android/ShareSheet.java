@@ -317,6 +317,9 @@ public class ShareSheet {
             }
         } catch (FileNotFoundException e) {
             throw e;
+        } catch (IllegalArgumentException e) {
+            // This is thrown for a missing file in a folder that the user picked.
+            throw new FileNotFoundException(e.getMessage());
         } catch (IOException | RuntimeException ignored) {
         }
     }

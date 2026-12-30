@@ -214,7 +214,9 @@ fn file_exists(env: &mut JNIEnv<'_>, current_activity: &JObject<'_>, uri: &JObje
         Err(jni::errors::Error::JavaException) => {
             let exception = env.exception_occurred()?;
             env.exception_clear()?;
-            Ok(!env.is_instance_of(&exception, "java/io/FileNotFoundException")?)
+            // The latter is for a missing file in a folder that the user picked.
+            Ok(!env.is_instance_of(&exception, "java/io/FileNotFoundException")?
+                && !env.is_instance_of(&exception, "java/lang/IllegalArgumentException")?)
         }
         Err(other) => Err(Error::Java(other)),
     }

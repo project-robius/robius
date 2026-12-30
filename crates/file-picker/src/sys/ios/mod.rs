@@ -5,6 +5,7 @@ use std::{
     io::{self, Write},
     path::{Path, PathBuf},
     ptr,
+    time::Duration,
 };
 use block2::RcBlock;
 use dispatch2::{run_on_main, DispatchQueue};
@@ -12,11 +13,11 @@ use objc2::{
     define_class, extern_class, extern_conformance, extern_methods, extern_protocol, msg_send,
     rc::{Allocated, Retained},
     runtime::{AnyClass, ProtocolObject},
-    AnyThread, ClassType, DeclaredClass, MainThreadMarker, MainThreadOnly,
+    AnyThread, ClassType, DeclaredClass, MainThreadMarker, MainThreadOnly, Message,
 };
 use objc2_foundation::{
-    NSArray, NSBundle, NSError, NSItemProvider, NSNumber, NSObject, NSObjectProtocol, NSString,
-    NSURL,
+    NSArray, NSBundle, NSError, NSFileCoordinator, NSFileCoordinatorWritingOptions, NSItemProvider,
+    NSNumber, NSObject, NSObjectProtocol, NSString, NSURL,
 };
 use objc2_photos_ui::{
     PHPickerConfiguration, PHPickerConfigurationAssetRepresentationMode, PHPickerFilter,
@@ -27,14 +28,18 @@ use objc2_ui_kit::{
     UIDocumentPickerViewController, UIPresentationController, UIResponder, UIViewController,
     UIWindow,
 };
-use objc2_uniform_type_identifiers::{UTType, UTTypeImage, UTTypeItem, UTTypeMovie};
+use objc2_uniform_type_identifiers::{UTType, UTTypeFolder, UTTypeImage, UTTypeItem, UTTypeMovie};
 
 use crate::{
-    DialogCallback, DialogData, DialogOptions, Error, PickedFile, FileFilter, MediaKind,
-    MediaRepresentation, Result,
-    StartLocation, DEFAULT_IMAGE_EXTENSIONS, DEFAULT_VIDEO_EXTENSIONS,
+    Access, DialogCallback, DialogData, DialogOptions, Error, GetDialogData, PickedFile, FileFilter,
+    MediaKind, MediaRepresentation, Result, SaveSource, StartLocation, TempPathCleanup,
+    DEFAULT_IMAGE_EXTENSIONS, DEFAULT_VIDEO_EXTENSIONS,
 };
-use super::new_file::save_new_file;
+use super::{
+    new_file::save_new_file,
+    security_scope::{access_url, file_url, io_error},
+};
+pub(crate) use super::new_file::save_to_folder;
 
 extern_protocol!(
     pub unsafe trait PHPickerViewControllerDelegate:
@@ -111,17 +116,22 @@ pub(crate) fn pick_file(options: DialogOptions, on_completion: DialogCallback) -
     show(options, DialogKind::Open, on_completion)
 }
 
+pub(crate) fn pick_folder(options: DialogOptions, on_completion: DialogCallback) -> Result<()> {
+    show(options, DialogKind::OpenFolder, on_completion)
+}
+
 pub(crate) fn save_to_downloads(
     options: DialogOptions,
     source_path: PathBuf,
     on_completion: DialogCallback,
 ) -> Result<()> {
+    let file_name = options.output_file_name(&source_path)?;
     let Some(downloads) = files_app_downloads_dir() else {
-        return show(options, DialogKind::Save { source_path }, on_completion);
+        export(options, file_name, || Ok(SaveSource::File(source_path)), on_completion);
+        return Ok(());
     };
     std::thread::spawn(move || {
-        let result = options.output_file_name(&source_path).and_then(|file_name| {
-            let mut source = fs::File::open(&source_path)?;
+        let result = fs::File::open(&source_path).map_err(Error::from).and_then(|mut source| {
             save_new_file(&downloads, &file_name, |file| io::copy(&mut source, file).map(drop))
         });
         on_completion(result.map(Some));
@@ -131,28 +141,82 @@ pub(crate) fn save_to_downloads(
 
 pub(crate) fn save_data(
     options: DialogOptions,
-    data: DialogData,
+    get_data: GetDialogData,
     on_completion: DialogCallback,
 ) -> Result<()> {
     let file_name = options.output_file_name_only()?;
-    let temp_path = create_temporary_file(&file_name, (*data).as_ref())?;
-    // If showing the picker fails, our custom delegate will never take ownership
-    // of the temp file, so we clean it up here.
-    let temp_dir = temp_path.parent().map(Path::to_owned);
-    let result = run_on_main(move |mtm| {
-        show_inner(
-            mtm,
-            options,
-            DialogKind::SaveData { temp_path },
-            on_completion,
-        )
-    });
-    if result.is_err() {
-        if let Some(dir) = temp_dir {
-            let _ = fs::remove_dir_all(&dir);
+    export(options, file_name, || get_data().map(SaveSource::Data), on_completion);
+    Ok(())
+}
+
+/// Shows the export picker for a new file with the given name and contents.
+///
+/// That picker only takes finished files, so this calls `get_source` first, on a background thread.
+fn export(
+    options: DialogOptions,
+    file_name: String,
+    get_source: impl FnOnce() -> Result<SaveSource> + Send + 'static,
+    on_completion: DialogCallback,
+) {
+    std::thread::spawn(move || {
+        let temp_file = match get_source().and_then(|source| create_temp_file(&file_name, &source)) {
+            Ok(temp_file) => temp_file,
+            Err(error) => return on_completion(Err(error)),
+        };
+        let mut dialog = Some((options, DialogKind::Export { temp_file }));
+        let mut on_completion = Some(on_completion);
+        // By now, the user might have opened another picker, so we wait until that's closed.
+        let result = loop {
+            let shown = run_on_main(|mtm| {
+                if matches!(presenting_view_controller(mtm), Err(Error::AlreadyOpen)) {
+                    return None;
+                }
+                let (options, kind) = dialog.take()?;
+                Some(show_inner(mtm, options, kind, &mut on_completion))
+            });
+            match shown {
+                Some(result) => break result,
+                None => std::thread::sleep(Duration::from_millis(300)),
+            }
+        };
+        if let (Err(error), Some(on_completion)) = (result, on_completion) {
+            on_completion(Err(error));
         }
+    });
+}
+
+/// Writes to a new file in a folder that the user chose.
+///
+/// Another app might sync that folder, like iCloud Drive or Dropbox, so iOS wants us to coordinate
+/// this with it.
+pub(super) fn write_in_folder(
+    path: &Path,
+    write: impl FnOnce() -> io::Result<()>,
+) -> io::Result<()> {
+    let url = file_url(path).map_err(io::Error::other)?;
+    let coordinator = NSFileCoordinator::initWithFilePresenter(NSFileCoordinator::alloc(), None);
+    let write = Cell::new(Some(write));
+    let result = Cell::new(Ok(()));
+    let accessor = RcBlock::new(|_url| {
+        if let Some(write) = write.take() {
+            result.set(write());
+        }
+    });
+    let mut error = None;
+    // This waits until we may write to the file, and calls `accessor` before it returns.
+    coordinator.coordinateWritingItemAtURL_options_error_byAccessor(
+        &url,
+        NSFileCoordinatorWritingOptions::empty(),
+        Some(&mut error),
+        &accessor,
+    );
+    match error {
+        Some(error) => Err(match io_error(&error) {
+            Error::Io(error) => error,
+            error => io::Error::other(error),
+        }),
+        None => result.replace(Ok(())),
     }
-    result
 }
 
 pub(crate) fn save_data_to_downloads(
@@ -160,10 +224,11 @@ pub(crate) fn save_data_to_downloads(
     data: DialogData,
     on_completion: DialogCallback,
 ) -> Result<()> {
-    let Some(downloads) = files_app_downloads_dir() else {
-        return save_data(options, data, on_completion);
-    };
     let file_name = options.output_file_name_only()?;
+    let Some(downloads) = files_app_downloads_dir() else {
+        export(options, file_name, || Ok(SaveSource::Data(data)), on_completion);
+        return Ok(());
+    };
     std::thread::spawn(move || {
         let result = save_new_file(&downloads, &file_name, |file| file.write_all((*data).as_ref()));
         on_completion(result.map(Some));
@@ -207,17 +272,18 @@ pub(crate) fn pick_media(
 
 enum DialogKind {
     Open,
-    Save { source_path: PathBuf },
-    /// This is just like `Save`, but the source file was a temp file
-    /// created internally and must be cleaned up after the picker completes.
-    SaveData { temp_path: PathBuf },
+    OpenFolder,
+    /// Moves a temp file to where the user chooses.
+    Export { temp_file: TempPathCleanup },
 }
 
 struct PendingPicker {
     on_completion: Option<DialogCallback>,
+    /// Turns the URL that the picker returns into the file or folder at that URL.
+    from_url: fn(&NSURL) -> Result<PickedFile>,
     _picker: Retained<UIDocumentPickerViewController>,
     _delegate: Retained<RobiusDocumentPickerDelegate>,
-    temp_path: Option<PathBuf>,
+    _temp_file: Option<TempPathCleanup>,
 }
 
 struct PendingMediaPicker {
@@ -252,9 +318,11 @@ define_class!(
             urls: &NSArray<NSURL>,
         ) {
             let pending = self.ivars().pending.get();
-            let result_owns_temp = pending.is_null() || unsafe { (*pending).temp_path.is_none() };
+            if pending.is_null() { return; }
+            // SAFETY: only `finish()` frees the pending picker, after it cleared this pointer.
+            let from_url = unsafe { (*pending).from_url };
             let result = urls.iter().next()
-                .map(|url| Ok(Some(file_from_url(&url, result_owns_temp))))
+                .map(|url| from_url(&url).map(Some))
                 .unwrap_or(Err(Error::Unknown));
             self.finish(result);
         }
@@ -322,13 +390,6 @@ impl RobiusDocumentPickerDelegate {
         // SAFE: the pending picker was allocated using `Box::into_raw`
         // in `show_inner()`, and the delegate cleans it up.
         let mut pending = unsafe { Box::from_raw(pending) };
-
-        if let Some(temp_path) = pending.temp_path.take() {
-            let _ = fs::remove_file(&temp_path);
-            if let Some(parent) = temp_path.parent() {
-                let _ = fs::remove_dir(parent);
-            }
-        }
 
         if let Some(on_completion) = pending.on_completion.take() {
             // Run on a background thread so the callback can safely block
@@ -413,19 +474,26 @@ impl RobiusMediaPickerDelegate {
 }
 
 fn show(options: DialogOptions, kind: DialogKind, on_completion: DialogCallback) -> Result<()> {
-    run_on_main(move |mtm| show_inner(mtm, options, kind, on_completion))
+    run_on_main(move |mtm| show_inner(mtm, options, kind, &mut Some(on_completion)))
 }
 
+/// Shows a document picker, and takes `on_completion` unless this fails.
 fn show_inner(
     mtm: MainThreadMarker,
     options: DialogOptions,
     kind: DialogKind,
-    on_completion: DialogCallback,
+    on_completion: &mut Option<DialogCallback>,
 ) -> Result<()> {
     let presenter = presenting_view_controller(mtm)?;
     let delegate = RobiusDocumentPickerDelegate::new(mtm);
 
-    let (picker, temp_path) = match kind {
+    let from_url = match kind {
+        DialogKind::Open => |url: &NSURL| Ok(copied_file_from_url(url)),
+        DialogKind::OpenFolder | DialogKind::Export { .. } => {
+            |url: &NSURL| access_url(url.retain(), None)
+        }
+    };
+    let (picker, temp_file) = match kind {
         DialogKind::Open => {
             let content_types = content_types(&options);
             let picker = UIDocumentPickerViewController::initForOpeningContentTypes_asCopy(
@@ -435,26 +503,24 @@ fn show_inner(
             );
             (picker, None)
         }
-        DialogKind::Save { source_path } => {
-            let (export_path, temp_path) = export_source_path(&options, &source_path)?;
-            let url = file_url(&export_path)?;
-            let urls = NSArray::from_retained_slice(&[url]);
-            let picker = UIDocumentPickerViewController::initForExportingURLs_asCopy(
+        DialogKind::OpenFolder => {
+            let folder = retained_ut_type(unsafe { UTTypeFolder });
+            let picker = UIDocumentPickerViewController::initForOpeningContentTypes(
                 UIDocumentPickerViewController::alloc(mtm),
-                &urls,
-                true,
+                &NSArray::from_retained_slice(&[folder]),
             );
-            (picker, temp_path)
+            (picker, None)
         }
-        DialogKind::SaveData { temp_path } => {
-            let url = file_url(&temp_path)?;
-            let urls = NSArray::from_retained_slice(&[url]);
+        DialogKind::Export { temp_file } => {
+            let url = file_url(&temp_file.path)?;
+            // Moving the file gives the app access to it, unlike copying it. The user can still
+            // change its name, unless the Files app already shows the file where it is now.
             let picker = UIDocumentPickerViewController::initForExportingURLs_asCopy(
                 UIDocumentPickerViewController::alloc(mtm),
-                &urls,
-                true,
+                &NSArray::from_retained_slice(&[url]),
+                false,
             );
-            (picker, Some(temp_path))
+            (picker, Some(temp_file))
         }
     };
 
@@ -466,20 +532,27 @@ fn show_inner(
         picker.setTitle(Some(&NSString::from_str(title)));
     }
 
-    let initial_dir = options.directory.clone().or_else(
-        || options.start_location.and_then(resolve_start_location)
-    );
-    if let Some(directory) = initial_dir {
-        if let Ok(url) = file_url(&directory) {
-            picker.setDirectoryURL(Some(&url));
-        }
+    let initial_dir = match (&options.directory, &options.start_folder) {
+        (Some(directory), _) => file_url(directory).ok(),
+        // The URL with which we access the folder also lets the picker access it.
+        (None, Some(folder)) => match &folder.0.access {
+            Access::Scoped(access) => Some(access.url.clone()),
+            _ => folder.path().and_then(|path| file_url(path).ok()),
+        },
+        (None, None) => options.start_location
+            .and_then(resolve_start_location)
+            .and_then(|path| file_url(&path).ok()),
+    };
+    if let Some(url) = initial_dir {
+        picker.setDirectoryURL(Some(&url));
     }
 
     let pending = Box::new(PendingPicker {
-        on_completion: Some(on_completion),
+        on_completion: on_completion.take(),
+        from_url,
         _picker: picker.clone(),
         _delegate: delegate.clone(),
-        temp_path,
+        _temp_file: temp_file,
     });
     delegate.set_pending(Box::into_raw(pending));
 
@@ -505,7 +578,7 @@ fn show_media_inner(
             mtm,
             media_document_options(options, media_kind),
             DialogKind::Open,
-            on_completion,
+            &mut Some(on_completion),
         );
     }
 
@@ -833,19 +906,6 @@ fn retained_ut_type(ut_type: &'static UTType) -> Retained<UTType> {
     }
 }
 
-fn export_source_path(
-    options: &DialogOptions,
-    source_path: &Path,
-) -> Result<(PathBuf, Option<PathBuf>)> {
-    let file_name = options.output_file_name(source_path)?;
-    if source_path.file_name().and_then(|name| name.to_str()) == Some(file_name.as_str()) {
-        return Ok((source_path.to_owned(), None));
-    }
-
-    let temp_path = create_temporary_copy(&file_name, source_path)?;
-    Ok((temp_path.clone(), Some(temp_path)))
-}
-
 fn create_temporary_copy(file_name: &str, source_path: &Path) -> Result<PathBuf> {
     let directory = crate::unique_temp_dir()?;
     let path = directory.join(file_name);
@@ -898,27 +958,18 @@ fn file_type_priority(path: &Path) -> u8 {
     }
 }
 
-fn create_temporary_file(file_name: &str, data: &[u8]) -> Result<PathBuf> {
-    let directory = crate::unique_temp_dir()?;
-    let path = directory.join(file_name);
-    fs::write(&path, data)?;
-    Ok(path)
+/// Creates a temp file with the given name and contents, which is deleted when this is dropped.
+fn create_temp_file(file_name: &str, source: &SaveSource) -> Result<TempPathCleanup> {
+    let temp_file = TempPathCleanup { path: crate::unique_temp_dir()?.join(file_name) };
+    source.write_to(&mut fs::File::create(&temp_file.path)?)?;
+    Ok(temp_file)
 }
 
-fn file_url(path: &Path) -> Result<Retained<NSURL>> {
-    let path = path.to_str().ok_or(Error::InvalidFileName)?;
-    Ok(NSURL::fileURLWithPath(&NSString::from_str(path)))
-}
-
-fn file_from_url(url: &NSURL, owned_temp: bool) -> PickedFile {
+/// Returns the temporary copy of a file that the user picked.
+fn copied_file_from_url(url: &NSURL) -> PickedFile {
     if url.isFileURL() {
         if let Some(path) = url.path() {
-            let path = PathBuf::from(path.to_string());
-            return if owned_temp {
-                PickedFile::from_owned_temp_path(path)
-            } else {
-                PickedFile::from_path(path)
-            };
+            return PickedFile::from_owned_temp_path(PathBuf::from(path.to_string()));
         }
     }
 

@@ -1,11 +1,28 @@
 mod callback;
 
-use std::{collections::BTreeSet, fs, path::{Path, PathBuf}};
+use std::{
+    collections::BTreeSet,
+    fs::{self, File},
+    io::{self, Write},
+    mem::ManuallyDrop,
+    os::fd::FromRawFd,
+    path::{Path, PathBuf},
+};
 use jni::{objects::{JByteArray, JObject, JObjectArray, JString, JValueGen}, JNIEnv};
 use crate::{
-    DialogCallback, DialogData, DialogOptions, Error, MediaKind, Result, StartLocation,
-    TempPathCleanup,
+    DialogCallback, DialogData, DialogOptions, Error, GetDialogData, MediaKind, PickedFile,
+    PickedFolder, Result, SaveSource, StartLocation, TempPathCleanup,
 };
+
+/// Which document picker to show.
+///
+/// These must be kept in sync with the same constants in `FilePickerFragment.java`.
+#[derive(Clone, Copy)]
+enum PickerKind {
+    Open = 0,
+    Create = 1,
+    OpenFolder = 2,
+}
 
 /// Maps a well-known folder to its external-storage directory name.
 ///
@@ -24,6 +41,14 @@ fn android_start_location_dir(location: Option<StartLocation>) -> Option<&'stati
         // Android has no Desktop folder.
         StartLocation::Desktop => None,
     }
+}
+
+/// Returns where a picker should start, if the options say so:
+/// a folder that the user picked before, or one of the shared storage's folders.
+fn initial_location(options: &DialogOptions) -> Option<&str> {
+    options.start_folder.as_ref()
+        .and_then(|folder| folder.uri())
+        .or_else(|| android_start_location_dir(options.start_location))
 }
 
 /// Runs `f` with the JNI env and the current activity, which the pickers are shown in.
@@ -54,7 +79,34 @@ fn in_local_frame<T>(
 }
 
 pub(crate) fn pick_file(options: DialogOptions, on_completion: DialogCallback) -> Result<()> {
-    show(options, false, None, on_completion)
+    let mime_type = primary_mime_type(options.mime_type.as_deref(), &mime_types(&options));
+    show(PickerKind::Open, options, &mime_type, on_completion)
+}
+
+pub(crate) fn pick_folder(options: DialogOptions, on_completion: DialogCallback) -> Result<()> {
+    show(PickerKind::OpenFolder, options, "", on_completion)
+}
+
+/// A URI is all that's needed to access a file or folder again,
+/// as the picker's Java side already asked Android to keep the permission for it.
+pub(crate) fn to_bookmark(file: &PickedFile) -> Result<String> {
+    file.uri().map(str::to_owned).ok_or(Error::Unsupported)
+}
+
+pub(crate) fn from_bookmark(bookmark: &str) -> Result<PickedFile> {
+    let name = with_context(|env, context| {
+        let fragment_class = callback::get_fragment_class(env)?;
+        let uri = env.new_string(bookmark)?;
+        let name = env.call_static_method(
+            fragment_class,
+            "pickedName",
+            "(Landroid/content/Context;Ljava/lang/String;)Ljava/lang/String;",
+            &[JValueGen::Object(context), JValueGen::Object(uri.as_ref())],
+        );
+        let name = name.and_then(|name| name.l()).map_err(|error| io_error(env, error))?;
+        Ok(callback::optional_jstring(env, &name.into()))
+    })?;
+    Ok(PickedFile::from_uri_with_metadata(bookmark.to_owned(), name, None, None))
 }
 
 pub(crate) fn read_uri_bytes(uri: &str) -> Result<Vec<u8>> {
@@ -161,34 +213,195 @@ fn app_cache_dir_inner(env: &mut JNIEnv<'_>, context: &JObject<'_>) -> Result<Pa
 }
 
 pub(crate) fn save_data(
-    options: DialogOptions,
-    data: DialogData,
+    mut options: DialogOptions,
+    get_data: GetDialogData,
     on_completion: DialogCallback,
 ) -> Result<()> {
     let file_name = options.output_file_name_only()?;
     let mime_type = save_data_mime_type(&options, &file_name);
-    let mime_types = mime_types(&options);
+    options.file_name = Some(file_name);
 
-    let callback_ptr = Box::into_raw(Box::new(on_completion));
+    // The picker creates the file, and then calls this on a background thread.
+    let write_data = move |created: Result<Option<PickedFile>>| {
+        on_completion(created.and_then(|file| match file {
+            Some(file) => write_picked_file(file, get_data).map(Some),
+            None => Ok(None),
+        }))
+    };
+    show(PickerKind::Create, options, &mime_type, Box::new(write_data))
+}
 
-    let result = with_activity(|env, activity| {
-        save_data_inner(
-            env,
-            activity,
-            callback_ptr,
-            &file_name,
-            &mime_type,
-            &mime_types,
-            options.title.as_deref(),
-            android_start_location_dir(options.start_location),
-            (*data).as_ref(),
-        )
+/// Writes the data to a file that the user just created, or chose to overwrite.
+fn write_picked_file(file: PickedFile, get_data: GetDialogData) -> Result<PickedFile> {
+    let uri = file.uri().ok_or(Error::Unsupported)?;
+    let written = get_data().and_then(|data| {
+        let data = (*data).as_ref();
+        write_to_uri(uri, |file| file.write_all(data)).map(|()| data.len() as u64)
     });
-    if result.is_err() {
-        // SAFETY: Java will not receive this pointer if `save_data_inner` fails or never runs.
-        let _ = unsafe { Box::from_raw(callback_ptr) };
+    match written {
+        Ok(size) => Ok(PickedFile { size: Some(size), ..file }),
+        Err(error) => {
+            // We delete a new, still empty file, but not one that the user chose to overwrite.
+            if file.size() == Some(0) {
+                delete_document(uri);
+            }
+            Err(error)
+        }
     }
-    result
+}
+
+pub(crate) fn save_to_folder(
+    options: DialogOptions,
+    file_name: String,
+    source: SaveSource,
+    folder: PickedFolder,
+    on_completion: DialogCallback,
+) -> Result<()> {
+    std::thread::spawn(move || {
+        let mime_type = save_data_mime_type(&options, &file_name);
+        let result = folder.uri().ok_or(Error::Unsupported).and_then(|folder| {
+            let file = create_file_in_folder(folder, &file_name, &mime_type)?;
+            let uri = file.uri().ok_or(Error::Unsupported)?;
+            if let Err(error) = write_to_uri(uri, |file| source.write_to(file)) {
+                delete_document(uri);
+                return Err(error);
+            }
+            Ok(file)
+        });
+        on_completion(result.map(Some));
+    });
+    Ok(())
+}
+
+/// Creates an empty file in the given folder, with a unique name if `file_name` is already taken.
+fn create_file_in_folder(folder: &str, file_name: &str, mime_type: &str) -> Result<PickedFile> {
+    with_context(|env, context| {
+        let fragment_class = callback::get_fragment_class(env)?;
+        let folder = env.new_string(folder)?;
+        let file_name = env.new_string(file_name)?;
+        let mime_type = env.new_string(mime_type)?;
+        let file = env.call_static_method(
+            fragment_class,
+            "createFileInFolder",
+            "(Landroid/content/Context;Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;)[Ljava/lang/String;",
+            &[
+                JValueGen::Object(context),
+                JValueGen::Object(folder.as_ref()),
+                JValueGen::Object(file_name.as_ref()),
+                JValueGen::Object(mime_type.as_ref()),
+            ],
+        );
+        let file: JObjectArray<'_> = file.and_then(|file| file.l())
+            .map_err(|error| io_error(env, error))?
+            .into();
+        let uri = env.get_object_array_element(&file, 0)?.into();
+        let name = env.get_object_array_element(&file, 1)?.into();
+        let uri = callback::optional_jstring(env, &uri).ok_or(Error::Unknown)?;
+        let name = callback::optional_jstring(env, &name);
+        Ok(PickedFile::from_uri_with_metadata(uri, name, None, None))
+    })
+}
+
+/// Lets `write` replace the contents of the file at the given URI.
+///
+/// Writing from here means that we don't have to copy all of the data into a Java array,
+/// which the app's Java heap might be too small for.
+fn write_to_uri(uri: &str, write: impl FnOnce(&mut File) -> io::Result<()>) -> Result<()> {
+    with_context(|env, context| {
+        let resolver = content_resolver(env, context)?;
+        let uri = parse_uri(env, uri)?;
+        // Since Android 10, "w" alone keeps the rest of a longer file that this overwrites.
+        let mode = env.new_string("wt")?;
+        let descriptor = env.call_method(
+            &resolver,
+            "openFileDescriptor",
+            "(Landroid/net/Uri;Ljava/lang/String;)Landroid/os/ParcelFileDescriptor;",
+            &[JValueGen::Object(&uri), JValueGen::Object(mode.as_ref())],
+        );
+        let descriptor = descriptor.and_then(|descriptor| descriptor.l())
+            .map_err(|error| io_error(env, error))?;
+        if descriptor.is_null() {
+            return Err(io::Error::from(io::ErrorKind::NotFound).into());
+        }
+        let fd = env.call_method(&descriptor, "getFd", "()I", &[])?.i()?;
+        // SAFETY: `descriptor` is open until we close it below, and this never closes it.
+        let mut file = ManuallyDrop::new(unsafe { File::from_raw_fd(fd) });
+        let written = write(&mut file);
+
+        // The app that provides the file might only save it once we close it like this.
+        let closed = match &written {
+            Ok(()) => env.call_method(&descriptor, "close", "()V", &[]),
+            Err(error) => {
+                let message = env.new_string(error.to_string())?;
+                env.call_method(
+                    &descriptor,
+                    "closeWithError",
+                    "(Ljava/lang/String;)V",
+                    &[JValueGen::Object(message.as_ref())],
+                )
+            }
+        };
+        written?;
+        closed.map(drop).map_err(|error| io_error(env, error))
+    })
+}
+
+/// Deletes a file that couldn't be written, as far as that's possible.
+fn delete_document(uri: &str) {
+    let _ = with_context(|env, context| {
+        let resolver = content_resolver(env, context)?;
+        let uri = parse_uri(env, uri)?;
+        env.call_static_method(
+            "android/provider/DocumentsContract",
+            "deleteDocument",
+            "(Landroid/content/ContentResolver;Landroid/net/Uri;)Z",
+            &[JValueGen::Object(&resolver), JValueGen::Object(&uri)],
+        )?;
+        Ok(())
+    });
+}
+
+fn content_resolver<'a>(env: &mut JNIEnv<'a>, context: &JObject<'_>) -> Result<JObject<'a>> {
+    Ok(env.call_method(
+        context,
+        "getContentResolver",
+        "()Landroid/content/ContentResolver;",
+        &[],
+    )?.l()?)
+}
+
+fn parse_uri<'a>(env: &mut JNIEnv<'a>, uri: &str) -> Result<JObject<'a>> {
+    let uri = env.new_string(uri)?;
+    Ok(env.call_static_method(
+        "android/net/Uri",
+        "parse",
+        "(Ljava/lang/String;)Landroid/net/Uri;",
+        &[JValueGen::Object(uri.as_ref())],
+    )?.l()?)
+}
+
+/// Turns the exception that a Java method threw for a file into the matching I/O error.
+fn io_error(env: &mut JNIEnv<'_>, error: jni::errors::Error) -> Error {
+    let exception = match env.exception_occurred() {
+        Ok(exception) if !exception.is_null() => exception,
+        _ => return error.into(),
+    };
+    let _ = env.exception_clear();
+    let mut is_a = |class: &str| env.is_instance_of(&exception, class).unwrap_or(false);
+    // An `IllegalArgumentException` is thrown for a missing file in a folder that the user picked.
+    let kind = if is_a("java/io/FileNotFoundException") || is_a("java/lang/IllegalArgumentException") {
+        io::ErrorKind::NotFound
+    } else if is_a("java/lang/SecurityException") {
+        io::ErrorKind::PermissionDenied
+    } else {
+        io::ErrorKind::Other
+    };
+    let message = env.call_method(&exception, "toString", "()Ljava/lang/String;", &[])
+        .and_then(|message| message.l())
+        .ok()
+        .and_then(|message| callback::optional_jstring(env, &message.into()))
+        .unwrap_or_else(|| error.to_string());
+    io::Error::new(kind, message).into()
 }
 
 pub(crate) fn pick_media(
@@ -289,15 +502,15 @@ fn start_save_to_downloads(
 }
 
 fn show(
+    kind: PickerKind,
     options: DialogOptions,
-    save: bool,
-    source_path: Option<PathBuf>,
+    mime_type: &str,
     on_completion: DialogCallback,
 ) -> Result<()> {
     let callback_ptr = Box::into_raw(Box::new(on_completion));
 
     let result = with_activity(|env, activity| {
-        show_inner(env, activity, options, save, source_path, callback_ptr)
+        show_inner(env, activity, kind, options, mime_type, callback_ptr)
     });
     if result.is_err() {
         // SAFETY: Java will not receive this pointer if `show_inner` fails or never runs.
@@ -309,55 +522,33 @@ fn show(
 fn show_inner(
     env: &mut JNIEnv<'_>,
     activity: &JObject<'_>,
+    kind: PickerKind,
     options: DialogOptions,
-    save: bool,
-    source_path: Option<PathBuf>,
+    mime_type: &str,
     callback_ptr: *mut DialogCallback,
 ) -> Result<()> {
     let fragment_class = callback::get_fragment_class(env)?;
-    let mime_types = mime_types(&options);
-    let mime_type = source_path
-        .as_deref()
-        .map(|source_path| save_mime_type(&options, source_path))
-        .unwrap_or_else(|| primary_mime_type(options.mime_type.as_deref(), &mime_types));
-    let file_name = if save {
-        let source_path = source_path.as_deref().ok_or(Error::InvalidFileName)?;
-        Some(options.output_file_name(source_path)?)
-    } else {
-        options.file_name.clone()
-    };
-    let source_path = source_path
-        .as_deref()
-        .map(|path| path.to_str().ok_or(Error::InvalidFileName))
-        .transpose()?;
-
     let null = JObject::null();
     let title = options
         .title
         .as_deref()
         .map(|title| env.new_string(title))
         .transpose()?;
-    let file_name = file_name
+    let file_name = options
+        .file_name
         .as_deref()
         .map(|file_name| env.new_string(file_name))
         .transpose()?;
-    let source_path = source_path
-        .map(|source_path| env.new_string(source_path))
-        .transpose()?;
     let mime_type = env.new_string(mime_type)?;
-    let mime_types = string_array(env, &mime_types)?;
-    let initial_location = android_start_location_dir(options.start_location)
-        .map(|dir| env.new_string(dir))
+    let mime_types = string_array(env, &mime_types(&options))?;
+    let initial_location = initial_location(&options)
+        .map(|location| env.new_string(location))
         .transpose()?;
 
     let title = title.as_ref().map(|title| title.as_ref()).unwrap_or(&null);
     let file_name = file_name
         .as_ref()
         .map(|file_name| file_name.as_ref())
-        .unwrap_or(&null);
-    let source_path = source_path
-        .as_ref()
-        .map(|source_path| source_path.as_ref())
         .unwrap_or(&null);
     let mime_types = mime_types
         .as_ref()
@@ -371,14 +562,14 @@ fn show_inner(
     let shown = env.call_static_method(
         fragment_class,
         "show",
-        "(Landroid/app/Activity;JZLjava/lang/String;Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;[Ljava/lang/String;Ljava/lang/String;)Z",
+        "(Landroid/app/Activity;JILjava/lang/String;Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;[Ljava/lang/String;Ljava/lang/String;)Z",
         &[
             JValueGen::Object(activity),
             JValueGen::Long(callback_ptr as i64),
-            JValueGen::Bool(if save { 1 } else { 0 }),
+            JValueGen::Int(kind as i32),
             JValueGen::Object(title),
             JValueGen::Object(file_name),
-            JValueGen::Object(source_path),
+            JValueGen::Object(&null),
             JValueGen::Object(mime_type.as_ref()),
             JValueGen::Object(mime_types),
             JValueGen::Object(initial_location),
@@ -415,65 +606,6 @@ fn save_to_downloads_inner(
     )?.z()?;
 
     accepted.then_some(()).ok_or(Error::AlreadyOpen)
-}
-
-#[allow(clippy::too_many_arguments)]
-fn save_data_inner(
-    env: &mut JNIEnv<'_>,
-    activity: &JObject<'_>,
-    callback_ptr: *mut DialogCallback,
-    file_name: &str,
-    mime_type: &str,
-    mime_types: &[String],
-    title: Option<&str>,
-    initial_location: Option<&str>,
-    data: &[u8],
-) -> Result<()> {
-    let fragment_class = callback::get_fragment_class(env)?;
-
-    let file_name = env.new_string(file_name)?;
-    let mime_type = env.new_string(mime_type)?;
-    let mime_types = string_array(env, mime_types)?;
-    let title = title.map(|title| env.new_string(title)).transpose()?;
-    let initial_location = initial_location
-        .map(|loc| env.new_string(loc))
-        .transpose()?;
-
-    let data_array: JByteArray<'_> = env.new_byte_array(data.len() as i32)?;
-    // SAFE: `data` is a valid slice for the lifetime of this call,
-    // and `data.len()` matches the byte array's length.
-    env.set_byte_array_region(&data_array, 0, unsafe {
-        std::slice::from_raw_parts(data.as_ptr() as *const i8, data.len())
-    })?;
-
-    let null = JObject::null();
-    let title = title.as_ref().map(|title| title.as_ref()).unwrap_or(&null);
-    let mime_types = mime_types
-        .as_ref()
-        .map(|mime_types| mime_types.as_ref())
-        .unwrap_or(&null);
-    let initial_location = initial_location
-        .as_ref()
-        .map(|loc| loc.as_ref())
-        .unwrap_or(&null);
-
-    let shown = env.call_static_method(
-        fragment_class,
-        "saveData",
-        "(Landroid/app/Activity;JLjava/lang/String;Ljava/lang/String;[Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;[B)Z",
-        &[
-            JValueGen::Object(activity),
-            JValueGen::Long(callback_ptr as i64),
-            JValueGen::Object(file_name.as_ref()),
-            JValueGen::Object(mime_type.as_ref()),
-            JValueGen::Object(mime_types),
-            JValueGen::Object(title),
-            JValueGen::Object(initial_location),
-            JValueGen::Object(&data_array.into()),
-        ],
-    )?.z()?;
-
-    shown.then_some(()).ok_or(Error::AlreadyOpen)
 }
 
 fn pick_media_inner(
