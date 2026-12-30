@@ -20,6 +20,9 @@ There's also a [status table](#platform-status-table-for-each-crate) that shows 
 * [`robius-authentication`](crates/authentication/): asks the OS to show a native authentication prompt to verify the user.
   * TouchID & FaceID on Apple, Windows Hello on Windows, a BiometricPrompt on Android, and a `polkit` prompt on Linux.
   * Can also fall back to password entry on most platforms, if the OS permits it.
+* [`robius-device-info`](crates/device-info/): gets the name of the device's model, e.g., "iPhone 17 Pro" or "Samsung Galaxy S25", and the name and version of its operating system.
+  * This uses the I/O Registry on macOS, the system's own list of Apple's devices on iOS, system properties and settings on Android, and what the PC's firmware says on Windows and Linux.
+  * It doesn't get anything that identifies one particular device or its owner.
 * [`robius-directories`](crates/directories/): provides the canonical directory location where each platform wants your app to store its config, cache, data, downloads, etc.
   * This uses XDG defaults on Linux, Known Folders on Windows, Standard Directories on macOS/iOS, and `Context.getFilesDir()` on Android.
   * Basically just a fork of the now-archived `directories` crate, with Android support added (using our [`robius-android-env`] crate). Note that only `ProjectDirs` is implemented on Android, which is really the only thing your app probably needs.
@@ -65,6 +68,7 @@ Symbol legend: ✅ fully supported · ⚠️ partial, or has issues · 🚧 unde
 | Crate | macOS | iOS | Android | Windows | Linux |
 | --- | --- | --- | --- | --- | --- |
 | [`robius-authentication`](crates/authentication/) | ✅ `LAContext` (LocalAuthentication): TouchID + username/password | ✅ `LAContext` (LocalAuthentication): TouchID / FaceID / PIN | ✅ `BiometricPrompt` + screen lock | ✅ `UserConsentVerifier` (WinRT) for Windows Hello, with username/password fallback | ✅ `polkit` prompt via the desktop's auth agent (needs a `.policy` file) |
+| [`robius-device-info`](crates/device-info/) | ✅ I/O Registry (`product-name`), or `hw.model` on Intel Macs | ✅ `hw.machine` + the system's list of Apple's devices (`UTTypeCopyDescription`) | ✅ system properties (`ro.product.model` and those of each maker) + `Settings.Global` | ✅ registry (`HARDWARE\DESCRIPTION\System\BIOS`) + `RtlGetVersion` | ✅ DMI (`/sys/class/dmi/id`) or the device tree + `os-release` |
 | [`robius-directories`](crates/directories/) | ✅ Apple Standard Directories (`~/Library/...`) | ✅ Apple Standard Directories (in app sandbox) | ✅ `Context.getFilesDir()`, `getCacheDir()` etc. via [`robius-android-env`] | ✅ Known Folders API | ✅ XDG Base Directory / User Directory |
 | [`robius-file-picker`](crates/file-picker/) | ✅ `NSOpenPanel`, `NSSavePanel` (via [`rfd`]) | ✅ `UIDocumentPickerViewController`, `PHPickerViewController` | ✅ `ACTION_OPEN_DOCUMENT`, `ACTION_CREATE_DOCUMENT`, system Photo Picker, `MediaStore.Downloads` | ✅ `IFileDialog` (via [`rfd`]) | ✅ XDG portal `FileChooser` (via [`rfd`]) |
 | [`robius-haptics`](crates/haptics/) | ✅ `NSHapticFeedbackManager` (Force Touch trackpads) | ✅ `UIImpactFeedbackGenerator`, `UISelectionFeedbackGenerator`, `UINotificationFeedbackGenerator`, and Core Haptics (`CHHapticEngine`), or the system's vibration before iOS 13 and on older iPhones, for vibrations | ✅ `View.performHapticFeedback`, and `Vibrator` for vibrations and weaker feedback | ✅ `InputHapticsManager` (Windows 11 24H2+, with its 2026 updates) for haptic touchpads, mice, and pens; nothing for touchscreens | ✅ feedbackd (D-Bus) on Linux phones, or hfd-service (D-Bus) on Ubuntu Touch, without vibrations; no haptics API for desktop apps |
@@ -91,6 +95,7 @@ On Android, most crates support API Level 26 and up (Android 8.0), but we're alw
 | Crate | MSRV | Android API Level |
 | --- | --- | --- |
 | `robius-authentication` | 1.77 | 28 for biometrics, 29 for password fallback |
+| `robius-device-info` | 1.77 | None |
 | `robius-directories` | 1.64 | None |
 | `robius-file-picker` | 1.88 | 26 |
 | `robius-haptics` | 1.77 | None (30 for weaker feedback) |

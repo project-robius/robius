@@ -1407,6 +1407,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "robius-device-info"
+version = "0.3.1"
+dependencies = [
+ "cfg-if",
+ "jni",
+ "objc2",
+ "objc2-foundation",
+ "robius-android-env",
+]
+
+[[package]]
 name = "robius-directories"
 version = "6.0.2"
 dependencies = [
