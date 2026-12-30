@@ -128,6 +128,8 @@ impl CompletionInner {
         false
     }
 
+    pub(crate) fn on_expiring(&self, _f: Box<dyn FnOnce() + Send>) {}
+
     /// The app keeps running, so the notice never has to show.
     pub(crate) fn set_unfinished_notice(&self, _notice: NotificationOptions) {}
 

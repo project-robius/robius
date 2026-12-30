@@ -204,6 +204,8 @@ impl CompletionInner {
         false
     }
 
+    pub(crate) fn on_expiring(&self, _f: Box<dyn FnOnce() + Send>) {}
+
     pub(crate) fn set_unfinished_notice(&self, _notice: NotificationOptions) {}
 
     pub(crate) fn clear_unfinished_notice(&self) {}

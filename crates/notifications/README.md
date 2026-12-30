@@ -396,6 +396,13 @@ second, so on a slow device a notice cleared, or a `Completion` dropped, just
 before can still show, and a notice can show beside its id's message
 notifications instead of replacing them.
 
+`Completion::on_expiring` runs a callback when the OS takes the time back, for
+what the app itself has to do by then. For example, iOS kills an app that it
+suspends in the middle of writing to a database in an app group's container, so
+an app that shares one with its extension has to stop writing there. The
+callback usually runs on the main thread, and iOS suspends the app only once it
+returns, which mustn't take longer than a few seconds.
+
 After a quick reply, call `update_after_reply` (or show or cancel that id) once
 there's news, since Android keeps the reply spinner going until the
 notification changes. Android puts the reply on the notification ("You: …")

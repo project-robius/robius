@@ -11,7 +11,7 @@ use robius_android_env::{JobHandle, KeepAliveHandle};
 use super::{
     build_optional_string, call, class, job, prepare_post, take_exception, with_java, ContextKind,
 };
-use crate::{lock, notification::NotificationOptions};
+use crate::{lazy_thread::run_caught, lock, notification::NotificationOptions};
 
 /// What a `Completion` holds here; dropping it releases the hold.
 pub(crate) struct CompletionInner {
@@ -101,6 +101,16 @@ impl CompletionInner {
 
     pub(crate) fn has_expired(&self) -> bool {
         lock(&self.expiry.0).has_expired
+    }
+
+    pub(crate) fn on_expiring(&self, f: Box<dyn FnOnce() + Send>) {
+        let mut state = lock(&self.expiry.0);
+        if state.has_expired {
+            drop(state);
+            run_caught(f);
+        } else {
+            state.on_expiring.push(f);
+        }
     }
 
     /// On the OS thread: builds `notice` now, so the OS taking the time back only has to queue it.
@@ -196,6 +206,8 @@ struct ExpiryState {
     /// The notification the interaction came from, once its intent was read.
     notification_id: Option<String>,
     notice: Option<Notice>,
+    /// What runs once the OS takes the time back.
+    on_expiring: Vec<Box<dyn FnOnce() + Send>>,
     has_expired: bool,
     /// The app dropped its `Completion`, so the notice mustn't show any more.
     is_done: bool,
@@ -214,19 +226,27 @@ impl Expiry {
         }
     }
 
-    /// The OS is taking the app's time back: the notice shows, if one is waiting. This runs on the
-    /// main thread, so it only queues what the OS thread built.
+    /// The OS is taking the app's time back: the notice shows, if one is waiting, and then the
+    /// app's own callbacks run. This runs on the main thread, so it only queues what the OS thread
+    /// built.
     pub(super) fn expire(&self) {
-        let (id, notice) = {
+        let (id, notice, on_expiring) = {
             let mut state = lock(&self.0);
             if state.is_done || state.has_expired {
                 return;
             }
             state.has_expired = true;
-            (state.notification_id.clone(), state.notice.take())
+            (
+                state.notification_id.clone(),
+                state.notice.take(),
+                std::mem::take(&mut state.on_expiring),
+            )
         };
         if let Some(notice) = notice {
             show_notice(id, notice);
+        }
+        for f in on_expiring {
+            run_caught(f);
         }
     }
 }
