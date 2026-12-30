@@ -1,9 +1,10 @@
 use std::{fs, io::{self, Write}, path::{Path, PathBuf}};
 use crate::{
-    DialogCallback, DialogData, DialogOptions, Error, PickedFile, MediaKind, Result, StartLocation,
-    DEFAULT_IMAGE_EXTENSIONS, DEFAULT_VIDEO_EXTENSIONS,
+    DialogCallback, DialogData, DialogOptions, Error, GetDialogData, PickedFile, MediaKind, Result,
+    StartLocation, DEFAULT_IMAGE_EXTENSIONS, DEFAULT_VIDEO_EXTENSIONS,
 };
 use super::new_file::save_new_file;
+pub(crate) use super::new_file::save_to_folder;
 
 // Desktop dialogs always return filesystem paths, so most of these are no-ops.
 
@@ -54,9 +55,17 @@ pub(crate) fn pick_file(options: DialogOptions, on_completion: DialogCallback) -
     Ok(())
 }
 
+pub(crate) fn pick_folder(options: DialogOptions, on_completion: DialogCallback) -> Result<()> {
+    run_dialog_then(
+        move || dialog(options).pick_folder().map(PickedFile::from_path),
+        move |folder| on_completion(Ok(folder)),
+    );
+    Ok(())
+}
+
 pub(crate) fn save_data(
     options: DialogOptions,
-    data: DialogData,
+    get_data: GetDialogData,
     on_completion: DialogCallback,
 ) -> Result<()> {
     let _ = options.output_file_name_only()?;
@@ -64,6 +73,7 @@ pub(crate) fn save_data(
         move || dialog(options).save_file(),
         move |chosen| {
             let result = chosen.map(|path| {
+                let data = get_data()?;
                 fs::write(&path, (*data).as_ref())?;
                 Ok(PickedFile::from_path(path))
             });
@@ -71,6 +81,26 @@ pub(crate) fn save_data(
         },
     );
     Ok(())
+}
+
+/// Writes to a new file in a folder that the user chose.
+pub(super) fn write_in_folder(
+    _path: &Path,
+    write: impl FnOnce() -> io::Result<()>,
+) -> io::Result<()> {
+    write()
+}
+
+/// On Windows and Linux, a file's path is all that's needed to access it again.
+#[cfg(not(target_os = "macos"))]
+pub(crate) fn to_bookmark(file: &PickedFile) -> Result<String> {
+    let path = file.path().and_then(Path::to_str).ok_or(Error::InvalidFileName)?;
+    Ok(path.to_owned())
+}
+
+#[cfg(not(target_os = "macos"))]
+pub(crate) fn from_bookmark(bookmark: &str) -> Result<PickedFile> {
+    Ok(PickedFile::from_path(bookmark.into()))
 }
 
 pub(crate) fn pick_media(
@@ -143,9 +173,9 @@ fn dialog(options: DialogOptions) -> rfd::FileDialog {
         dialog = dialog.add_filter(filter.name, &filter.extensions);
     }
     // An explicit directory wins; otherwise fall back to the well-known-folder hint.
-    let initial_dir = options.directory.or_else(
-        || options.start_location.and_then(resolve_start_location)
-    );
+    let initial_dir = options.directory
+        .or_else(|| options.start_folder?.0.into_path().filter(|folder| folder.is_dir()))
+        .or_else(|| options.start_location.and_then(resolve_start_location));
     if let Some(directory) = initial_dir {
         dialog = dialog.set_directory(directory);
     }

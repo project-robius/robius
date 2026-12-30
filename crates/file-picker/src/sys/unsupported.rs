@@ -1,6 +1,9 @@
 use std::path::PathBuf;
 
-use crate::{DialogCallback, DialogData, DialogOptions, Error, MediaKind, Result};
+use crate::{
+    DialogCallback, DialogData, DialogOptions, Error, GetDialogData, MediaKind, PickedFile,
+    PickedFolder, Result, SaveSource,
+};
 
 pub(crate) fn read_uri_bytes(_: &str) -> Result<Vec<u8>> {
     Err(Error::Unsupported)
@@ -19,12 +22,34 @@ pub(crate) fn pick_file(_: DialogOptions, on_completion: DialogCallback) -> Resu
     Err(Error::Unsupported)
 }
 
+pub(crate) fn pick_folder(_: DialogOptions, _: DialogCallback) -> Result<()> {
+    Err(Error::Unsupported)
+}
+
 pub(crate) fn save_data(
     _: DialogOptions,
-    _: DialogData,
+    _: GetDialogData,
     on_completion: DialogCallback,
 ) -> Result<()> {
     on_completion(Err(Error::Unsupported));
+    Err(Error::Unsupported)
+}
+
+pub(crate) fn save_to_folder(
+    _: DialogOptions,
+    _: String,
+    _: SaveSource,
+    _: PickedFolder,
+    _: DialogCallback,
+) -> Result<()> {
+    Err(Error::Unsupported)
+}
+
+pub(crate) fn to_bookmark(_: &PickedFile) -> Result<String> {
+    Err(Error::Unsupported)
+}
+
+pub(crate) fn from_bookmark(_: &str) -> Result<PickedFile> {
     Err(Error::Unsupported)
 }
 

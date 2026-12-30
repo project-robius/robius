@@ -1,10 +1,11 @@
 # `robius-file-picker`
 
-Rust abstractions for native file picker dialogs, including dedicated image and video pickers on mobile.
+Rust abstractions for native file and folder picker dialogs, including dedicated image and video pickers on mobile.
 
 ## Platform behavior:
-* macOS, Linux, Windows: desktop platforms are effectively a thin wrapper aroun [`rfd`](https://crates.io/crates/rfd).
-* Android: file pickers use the system document picker (via `ACTION_OPEN_DOCUMENT`/`ACTION_CREATE_DOCUMENT`)
+* macOS, Linux, Windows: desktop platforms are effectively a thin wrapper around [`rfd`](https://crates.io/crates/rfd).
+* Android: file and folder pickers use the system document picker
+  (via `ACTION_OPEN_DOCUMENT`/`ACTION_CREATE_DOCUMENT`/`ACTION_OPEN_DOCUMENT_TREE`)
    * Android media picking uses the system photo picker when available, falling back to the above doc picker.
    * On Android 10 and up, it can save directly to "Downloads" via `MediaStore.Downloads`.
    * On Android 8 an 9, it writes directly to storage when the legacy external storage write permission
@@ -147,6 +148,54 @@ The `save_data` function is a clean abstraction that behaves differently under t
    * This design is out of necessity and due to iOS's limitations, there's really not much else we can do there.
 
 You don't really need to worry about those details, they're just here to explain why the function signature is the way it is. 
+
+If the data isn't ready yet, e.g., because it's still being downloaded, use `save_data_with`.
+It takes a function that may block until the data is ready, so the user can choose a location in the meantime.
+
+```rust
+use robius_file_picker::FileDialog;
+
+FileDialog::new()
+    .set_file_name("report.pdf")
+    .save_data_with(
+        // Runs on a background thread. If this returns an error, nothing is saved.
+        || std::fs::read("/slow/network/drive/report.pdf"),
+        |result| println!("result: {result:?}"),
+    )
+    .expect("failed to show save dialog");
+```
+
+You can also let the user pick a folder, and then save files in it without showing a dialog each time.
+To keep using that folder after the app was restarted, store the string from `PickedFolder::to_bookmark()`:
+a path alone isn't enough on iOS and in sandboxed macOS apps, as it doesn't include the permission to access the folder.
+
+```rust
+use robius_file_picker::{FileDialog, PickedFolder};
+
+FileDialog::new()
+    .pick_folder(|result| {
+        if let Ok(Some(folder)) = result {
+            println!("the user picked {folder}");
+            let bookmark = folder.to_bookmark().expect("failed to create a bookmark");
+            // Now store `bookmark` along with your app's other settings.
+        }
+    })
+    .expect("failed to show folder dialog");
+
+// Restoring a folder might be slow, so do this on a background thread.
+fn save_report(bookmark: &str) -> robius_file_picker::Result<()> {
+    let folder = PickedFolder::from_bookmark(bookmark)?;
+    FileDialog::new()
+        .set_file_name("report.txt")
+        .save_data_to_folder(b"report contents", &folder, |result| {
+            println!("saved in the folder: {result:?}");
+        })
+}
+```
+
+`PickedFile` has the same functions, for accessing a picked or saved file again later.
+In a sandboxed macOS app, bookmarks need the `com.apple.security.files.user-selected.read-write`
+and `com.apple.security.files.bookmarks.app-scope` entitlements.
 
 Finally, there are convenience functions for saving directly to the user's Downloads directory
 without showing a dialog: `save_data_to_downloads` saves bytes, and `save_to_downloads` copies an existing file.
