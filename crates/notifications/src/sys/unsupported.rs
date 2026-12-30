@@ -169,6 +169,10 @@ impl CompletionInner {
         false
     }
 
+    /// Adds what runs if the OS takes the time back before this dropped, or runs it now if it
+    /// already did.
+    pub(crate) fn on_expiring(&self, _f: Box<dyn FnOnce() + Send>) {}
+
     /// On the OS thread: prepares `notice`, to show if this hold expires before it drops.
     pub(crate) fn set_unfinished_notice(&self, _notice: NotificationOptions) {}
 

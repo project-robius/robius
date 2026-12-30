@@ -83,6 +83,20 @@ impl Completion {
             .is_some_and(|inner| inner.has_expired())
     }
 
+    /// Runs `f` once if the OS takes the app's running time back before this drops, or right away
+    /// if it already did. That's the last chance to stop what mustn't go on while the app is
+    /// suspended: for example, iOS kills an app that it suspends in the middle of writing to a
+    /// database in an app group's container.
+    ///
+    /// It runs on the thread the OS calls in on, usually the main thread. iOS suspends the app only
+    /// once it returns, but kills an app that takes longer than a few seconds for that. On desktop,
+    /// the OS never takes the time back, so it never runs.
+    pub fn on_expiring(&self, f: impl FnOnce() + Send + 'static) {
+        if let Some(inner) = self.hold.as_ref().and_then(|hold| hold.0.as_ref()) {
+            inner.on_expiring(Box::new(f));
+        }
+    }
+
     /// Takes back the notice `set_unfinished_notice` set, e.g. once what it warned about is done
     /// while other work goes on.
     pub fn clear_unfinished_notice(&self) {

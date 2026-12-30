@@ -30,7 +30,7 @@ use objc2_ui_kit::{UIBackgroundTaskIdentifier, UIBackgroundTaskInvalid};
 use objc2_user_notifications::{UNNotificationRequest, UNTimeIntervalNotificationTrigger};
 
 #[cfg(target_os = "ios")]
-use crate::{dispatch, split};
+use crate::{dispatch, lazy_thread::run_caught, split};
 use crate::{interaction::InteractionKind, lock, notification::NotificationOptions};
 
 /// How long after iOS stops the app its unfinished notice shows.
@@ -39,7 +39,8 @@ const NOTICE_DELAY: Duration = Duration::from_secs(10);
 /// How often work that's still running pushes its notice back.
 #[cfg(target_os = "ios")]
 const NOTICE_PUSH_BACK_INTERVAL: Duration = Duration::from_secs(5);
-/// The most an expiration handler waits on UN, since iOS gives the handler only a second or so.
+/// The most an expiration handler waits on UN, since iOS kills an app whose handler takes a few
+/// seconds, and the app's own callbacks may need most of them.
 #[cfg(target_os = "ios")]
 const EXPIRY_WAIT_BUDGET: Duration = Duration::from_millis(500);
 
@@ -70,6 +71,9 @@ struct State {
     /// Counts the notices set, so a replaced notice's push-backs stop.
     #[cfg(target_os = "ios")]
     notice_count: u64,
+    /// What runs once iOS takes the time back.
+    #[cfg(target_os = "ios")]
+    on_expiring: Vec<Box<dyn FnOnce() + Send>>,
     /// The app dropped its `Completion`, so the notice mustn't show any more.
     #[cfg(target_os = "ios")]
     is_notice_stopped: bool,
@@ -101,6 +105,9 @@ impl CompletionInner {
     pub(crate) fn has_expired(&self) -> bool {
         false
     }
+
+    #[cfg(not(target_os = "ios"))]
+    pub(crate) fn on_expiring(&self, _f: Box<dyn FnOnce() + Send>) {}
 
     // Desktop apps keep running, so the notice never shows.
     #[cfg(not(target_os = "ios"))]
@@ -221,6 +228,16 @@ impl CompletionInner {
         lock(&self.state).is_expired
     }
 
+    pub(crate) fn on_expiring(&self, f: Box<dyn FnOnce() + Send>) {
+        let mut state = lock(&self.state);
+        if state.is_expired {
+            drop(state);
+            run_caught(f);
+        } else {
+            state.on_expiring.push(f);
+        }
+    }
+
     /// Asks iOS for time to finish, since it suspends the app as soon as UN's handler runs, or a
     /// few seconds after the user leaves it.
     fn begin_background_task(&self) {
@@ -238,6 +255,9 @@ impl CompletionInner {
             Some(&on_expiry),
         );
         if id == unsafe { UIBackgroundTaskInvalid } {
+            // iOS has no more time to give, except for as long as it waits for UN's handler.
+            let mut state = lock(&self.state);
+            state.is_expired = state.response_handler.is_none();
             return;
         }
         let mut state = lock(&self.state);
@@ -366,12 +386,16 @@ fn expire(state: &Mutex<State>) {
             let deadline = Instant::now() + EXPIRY_WAIT_BUDGET;
             // The hold ends last, even if a step below panics.
             let _end_hold = EndHoldOnDrop(state);
-            let (shown_id, was_notice_set, has_task) = {
+            let (shown_id, was_notice_set, has_task, on_expiring) = {
                 let mut guard = lock(state);
                 let was_finished = std::mem::replace(&mut guard.is_finished, true);
                 let mut shown_id = None;
+                let mut on_expiring = Vec::new();
                 if !was_finished {
                     guard.is_expired = true;
+                    if !guard.is_notice_stopped {
+                        on_expiring = std::mem::take(&mut guard.on_expiring);
+                    }
                     if let (Some(notice), Ok(center)) =
                         (guard.notice.take(), super::get_notification_center())
                     {
@@ -384,6 +408,7 @@ fn expire(state: &Mutex<State>) {
                     shown_id,
                     guard.notice_count > 0,
                     !was_finished && guard.pending_work_task.is_some(),
+                    on_expiring,
                 )
             };
             // Like a combined show of its id, the notice replaces that id's message notifications,
@@ -418,6 +443,10 @@ fn expire(state: &Mutex<State>) {
             // Not queued on the OS thread, since iOS must have the request before the hold ends.
             if has_task {
                 update_pending_work_request();
+            }
+            // Last, since these can take the longest.
+            for f in on_expiring {
+                run_caught(f);
             }
         })
     }));
