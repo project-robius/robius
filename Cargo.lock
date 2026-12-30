@@ -1623,6 +1623,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "robius-tray"
+version = "0.3.1"
+dependencies = [
+ "cfg-if",
+ "dispatch2",
+ "log",
+ "objc2",
+ "objc2-app-kit",
+ "objc2-foundation",
+ "windows 0.56.0",
+ "zbus",
+]
+
+[[package]]
 name = "robius-url-handler"
 version = "0.3.1"
 dependencies = [
