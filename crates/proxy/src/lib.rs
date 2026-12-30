@@ -189,6 +189,8 @@ fn in_background(run: impl FnOnce() + Send + 'static) -> std::io::Result<()> {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::atomic::{AtomicU16, Ordering};
+
     use super::*;
 
     fn target(url: &str) -> Target {
@@ -209,29 +211,41 @@ mod tests {
     #[test]
     fn waits_only_once_for_a_slow_answer() {
         static LATEST: Mutex<Option<Answer>> = Mutex::new(None);
+        static LOOKUPS: AtomicU16 = AtomicU16::new(0);
+        // The port tells which lookup the answer is from.
         let ask = |host: &str| {
-            let started_at = Instant::now();
-            let route = latest_or_new(&LATEST, target(&format!("https://{host}")), |target| {
-                // The first answer for a host is slow, and the later ones are different.
-                static ASKED: Mutex<Vec<String>> = Mutex::new(Vec::new());
-                let is_first = !ASKED.lock().unwrap().contains(&target.host);
-                ASKED.lock().unwrap().push(target.host.clone());
-                if is_first {
-                    std::thread::sleep(Duration::from_secs(1));
-                }
-                Ok(vec![Some(proxy(if is_first { "10.0.0.1:1" } else { "10.0.0.2:2" }))])
+            let route = latest_or_new(&LATEST, target(&format!("https://{host}")), |_| {
+                let port = LOOKUPS.fetch_add(1, Ordering::Relaxed) + 1;
+                Ok(vec![Some(proxy(&format!("10.0.0.1:{port}")))])
             });
-            (route.unwrap().unwrap().port, started_at.elapsed() >= Duration::from_secs(1))
+            route.unwrap().unwrap().port
         };
-        assert_eq!(ask("slow"), (1, true));
-        assert_eq!(ask("slow"), (1, false));
+        // Pretends that the latest answer took five seconds, and that we got it this long ago.
+        let set_age = |seconds| {
+            let mut latest = LATEST.lock().unwrap();
+            let answer = latest.as_mut().unwrap();
+            answer.took = Duration::from_secs(5);
+            answer.given_at = SystemTime::now() - Duration::from_secs(seconds);
+        };
+
+        assert_eq!(ask("slow"), 1);
+        set_age(1);
+        assert_eq!(ask("slow"), 1);
         // The answer is too old now, so this one also gets a new one for next time.
-        std::thread::sleep(Duration::from_millis(2100));
-        assert_eq!(ask("slow"), (1, false));
-        std::thread::sleep(Duration::from_millis(500));
-        assert_eq!(ask("slow"), (2, false));
+        set_age(60);
+        assert_eq!(ask("slow"), 1);
+        assert!((0..1000).any(|_| {
+            std::thread::sleep(Duration::from_millis(10));
+            LATEST.lock().unwrap().as_ref().unwrap().route != Ok(Some(proxy("10.0.0.1:1")))
+        }));
+        set_age(1);
+        assert_eq!(ask("slow"), 2);
+        // After such a long time, the old answer isn't good enough anymore.
+        set_age(3600);
+        assert_eq!(ask("slow"), 3);
         // Each host has its own answer.
-        assert_eq!(ask("other"), (1, true));
+        set_age(1);
+        assert_eq!(ask("other"), 4);
     }
 
     #[test]
