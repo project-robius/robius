@@ -5,10 +5,10 @@
 //! Most watchers say that there's a host even if there's none, e.g., KDE's in a GNOME session, so
 //! the icon only counts as visible once a host has read it, and until that host is gone.
 //!
-//! One thread, `robius-tray`, owns the connection. It takes one message after the other, so the
-//! activation token that a desktop sends right before a click is there in time. zbus is only used
-//! inside `zbus::block_on` on that thread, and the app's handler is only called between two such
-//! calls, which works the same with zbus on async-io or on Tokio.
+//! One thread, `robius-system-tray`, owns the connection. It takes one message after the other, so
+//! the activation token that a desktop sends right before a click is there in time. zbus is only
+//! used inside `zbus::block_on` on that thread, and the app's handler is only called between two
+//! such calls, which works the same with zbus on async-io or on Tokio.
 
 mod menu;
 
@@ -70,7 +70,7 @@ impl TrayIcon {
         let shared = Arc::new(Shared::default());
         let worker_shared = shared.clone();
         thread::Builder::new()
-            .name("robius-tray".to_owned())
+            .name("robius-system-tray".to_owned())
             .spawn(
                 move || match zbus::block_on(Worker::connect(builder, worker_shared)) {
                     Ok(worker) => worker.run(&handler),
@@ -524,7 +524,7 @@ impl Worker {
                 shared.send(Request::EndWait(number));
             };
             match thread::Builder::new()
-                .name("robius-tray-wait".to_owned())
+                .name("robius-system-tray-wait".to_owned())
                 .spawn(end_wait)
             {
                 Ok(_) => self.wait = Some(number),

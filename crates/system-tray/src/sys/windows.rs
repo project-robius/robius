@@ -1,9 +1,9 @@
 //! Windows: an icon in the taskbar's notification area, through `Shell_NotifyIconW`.
 //!
-//! Each icon has its own thread, `robius-tray`, with a hidden window that hears of its clicks and
-//! opens its menu. That's a normal window, not a message-only one, which would miss the taskbar's
-//! `TaskbarCreated` broadcast. An icon has to be added again after it, e.g., when Explorer
-//! restarted.
+//! Each icon has its own thread, `robius-system-tray`, with a hidden window that hears of its clicks
+//! and opens its menu. That's a normal window, not a message-only one, which would miss the
+//! taskbar's `TaskbarCreated` broadcast. An icon has to be added again after it, e.g., when
+//! Explorer restarted.
 
 use std::{
     cell::{Cell, OnceCell},
@@ -57,7 +57,7 @@ use windows::{
 
 use crate::{menu::Kind, Handler, Icon, MenuItem, Result, TrayEvent, TrayIconBuilder};
 
-const CLASS: PCWSTR = w!("RobiusTray");
+const CLASS: PCWSTR = w!("RobiusSystemTray");
 
 /// The taskbar tells us what the user does with the icon.
 const ICON_EVENT: u32 = WM_APP;
@@ -96,7 +96,7 @@ impl TrayIcon {
         let worker_shared = shared.clone();
         let (sender, receiver) = mpsc::channel();
         thread::Builder::new()
-            .name("robius-tray".to_owned())
+            .name("robius-system-tray".to_owned())
             .spawn(move || {
                 use_real_pixels();
                 let window = create_window(&HSTRING::from(builder.title));

@@ -1610,20 +1610,7 @@ dependencies = [
 ]
 
 [[package]]
-name = "robius-theme"
-version = "0.3.1"
-dependencies = [
- "dispatch2",
- "jni",
- "objc2",
- "objc2-foundation",
- "objc2-ui-kit",
- "robius-android-env",
- "zbus",
-]
-
-[[package]]
-name = "robius-tray"
+name = "robius-system-tray"
 version = "0.3.1"
 dependencies = [
  "cfg-if",
@@ -1633,6 +1620,19 @@ dependencies = [
  "objc2-app-kit",
  "objc2-foundation",
  "windows 0.56.0",
+ "zbus",
+]
+
+[[package]]
+name = "robius-theme"
+version = "0.3.1"
+dependencies = [
+ "dispatch2",
+ "jni",
+ "objc2",
+ "objc2-foundation",
+ "objc2-ui-kit",
+ "robius-android-env",
  "zbus",
 ]
 

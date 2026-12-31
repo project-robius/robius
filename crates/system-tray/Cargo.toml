@@ -1,11 +1,11 @@
 [package]
-name = "robius-tray"
+name = "robius-system-tray"
 version.workspace = true
 edition.workspace = true
 rust-version = "1.77.0"
 authors.workspace = true
 description = "Rust abstractions for showing an icon in the system tray across multiple platforms"
-documentation = "https://docs.rs/robius-tray"
+documentation = "https://docs.rs/robius-system-tray"
 homepage.workspace = true
 keywords = ["robius", "tray", "systray", "status-icon", "menu-bar"]
 categories.workspace = true

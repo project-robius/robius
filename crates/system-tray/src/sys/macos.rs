@@ -186,7 +186,7 @@ define_class!(
     // SAFETY: `NSObject` asks nothing of its subclasses, and this has no `Drop`.
     #[unsafe(super(NSObject))]
     #[thread_kind = MainThreadOnly]
-    #[name = "RobiusTrayTarget"]
+    #[name = "RobiusSystemTrayTarget"]
     #[ivars = Events]
     struct Target;
 

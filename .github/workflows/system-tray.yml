@@ -1,4 +1,4 @@
-name: Tray
+name: System tray
 
 on:
   # Only on main: a branch pushed to this repo would otherwise also run every
@@ -6,20 +6,20 @@ on:
   push:
     branches: [main]
     paths:
-      - crates/tray/**
+      - crates/system-tray/**
       - Cargo.toml
       - Cargo.lock
-      - .github/workflows/tray.yml
+      - .github/workflows/system-tray.yml
   pull_request:
     paths:
-      - crates/tray/**
+      - crates/system-tray/**
       - Cargo.toml
       - Cargo.lock
-      - .github/workflows/tray.yml
+      - .github/workflows/system-tray.yml
 
 jobs:
   native:
-    name: Tray (${{ matrix.os }})
+    name: System tray (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
@@ -31,20 +31,20 @@ jobs:
         with:
           components: clippy
       - uses: Swatinem/rust-cache@v2
-      - run: cargo clippy -p robius-tray --all-targets --all-features -- -D warnings
-      - run: cargo test -p robius-tray
+      - run: cargo clippy -p robius-system-tray --all-targets --all-features -- -D warnings
+      - run: cargo test -p robius-system-tray
       - name: Compile for platforms without a tray
         if: runner.os == 'Linux'
         run: |
           rustup target add aarch64-linux-android wasm32-unknown-unknown aarch64-unknown-linux-ohos
-          cargo clippy -p robius-tray --all-features --target aarch64-linux-android -- -D warnings
-          cargo clippy -p robius-tray --all-features --target wasm32-unknown-unknown -- -D warnings
-          cargo clippy -p robius-tray --all-features --target aarch64-unknown-linux-ohos -- -D warnings
+          cargo clippy -p robius-system-tray --all-features --target aarch64-linux-android -- -D warnings
+          cargo clippy -p robius-system-tray --all-features --target wasm32-unknown-unknown -- -D warnings
+          cargo clippy -p robius-system-tray --all-features --target aarch64-unknown-linux-ohos -- -D warnings
       - name: Compile for iOS, which has no tray
         if: runner.os == 'macOS'
         run: |
           rustup target add aarch64-apple-ios
-          cargo clippy -p robius-tray --all-features --target aarch64-apple-ios -- -D warnings
+          cargo clippy -p robius-system-tray --all-features --target aarch64-apple-ios -- -D warnings
 
   msrv:
     name: MSRV (${{ matrix.os }})
@@ -57,4 +57,4 @@ jobs:
       - uses: actions/checkout@v5
       - uses: dtolnay/rust-toolchain@1.77
       - uses: Swatinem/rust-cache@v2
-      - run: cargo check -p robius-tray --locked
+      - run: cargo check -p robius-system-tray --locked

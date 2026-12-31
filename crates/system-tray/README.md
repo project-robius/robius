@@ -1,10 +1,10 @@
-# robius-tray
+# robius-system-tray
 
 Show your app's icon in the system tray (the menu bar on macOS), with a tooltip and a menu, from Rust without depending on a UI toolkit.
 It also tells you whether the user can see the icon, so an app that keeps running without a window can make sure that there's a way back to it.
 
 ```rust,no_run
-use robius_tray::{Icon, MenuItem, TrayEvent, TrayIcon};
+use robius_system_tray::{Icon, MenuItem, TrayEvent, TrayIcon};
 
 # let (width, height, pixels) = (1, 1, [0; 4]);
 let icon = Icon::from_rgba(width, height, pixels)?;
@@ -22,7 +22,7 @@ let tray = TrayIcon::builder("org.example.App", "Example", icon)
         _ => {}
     })?;
 // The icon shows until you drop it.
-# Ok::<(), robius_tray::Error>(())
+# Ok::<(), robius_system_tray::Error>(())
 ```
 
 You can change its picture, tooltip, and menu at any time and from any thread, e.g., to add a dot while there are unread messages.

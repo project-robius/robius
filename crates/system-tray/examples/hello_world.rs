@@ -1,8 +1,8 @@
 //! Shows an icon in the system tray, and prints what happens to it, until its menu quits it.
 
-use robius_tray::{Icon, MenuItem, TrayEvent, TrayIcon};
+use robius_system_tray::{Icon, MenuItem, TrayEvent, TrayIcon};
 
-fn main() -> robius_tray::Result<()> {
+fn main() -> robius_system_tray::Result<()> {
     let menu = [
         MenuItem::new("open", "Open Example"),
         MenuItem::separator(),
@@ -35,7 +35,7 @@ fn run() {
 }
 
 /// A blue disc.
-fn make_icon() -> robius_tray::Result<Icon> {
+fn make_icon() -> robius_system_tray::Result<Icon> {
     const SIZE: i32 = 128;
     let mut pixels = Vec::new();
     for y in 0..SIZE {
