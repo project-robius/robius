@@ -48,8 +48,8 @@ use windows::{
                 SetTimer, TrackPopupMenuEx, HICON, HMENU, MF_CHECKED, MF_GRAYED, MF_POPUP,
                 MF_SEPARATOR, MF_STRING, MSG, MSGFLT_ALLOW, MWMO_INPUTAVAILABLE, PM_REMOVE,
                 QS_ALLINPUT, SM_MENUDROPALIGNMENT, TPM_LEFTALIGN, TPM_RETURNCMD, TPM_RIGHTALIGN,
-                TPM_RIGHTBUTTON, WM_APP, WM_CLOSE, WM_CONTEXTMENU, WM_DESTROY, WM_NULL, WM_QUIT,
-                WM_TIMER, WNDCLASSEXW, WS_EX_TOOLWINDOW, WS_POPUP,
+                TPM_RIGHTBUTTON, WM_APP, WM_CLOSE, WM_CONTEXTMENU, WM_DESTROY, WM_DISPLAYCHANGE,
+                WM_NULL, WM_QUIT, WM_TIMER, WNDCLASSEXW, WS_EX_TOOLWINDOW, WS_POPUP,
             },
         },
     },
@@ -325,8 +325,14 @@ impl Worker {
             },
             UPDATE => self.show(),
             WM_TIMER if wparam.0 == RETRY_TIMER => self.show(),
-            // Explorer restarted, or the main display's scale changed.
+            // Explorer restarted, or, on Windows 10, the main display's scale changed.
             _ if message == self.taskbar_created => self.show(),
+            // On Windows 11, only this tells us about a new scale. The taskbar may also be about to
+            // move to another display, so give it a moment.
+            WM_DISPLAYCHANGE => {
+                // SAFETY: our own window's timer.
+                unsafe { SetTimer(self.window, RETRY_TIMER, RETRY_DELAY_MS, None) };
+            }
             // Only the app closes this window, not a `taskkill`, which closes all of its windows.
             WM_CLOSE => {}
             CLOSE => {
