@@ -69,7 +69,7 @@ On Android, Makepad apps need no setup, and other apps have to set up [`robius-a
 There are a few things to know:
 
 * **Windows**: we ignore the setting "Automatically detect settings", just like Firefox does by default. It's on unless the user turns it off, and it lets any device on the local network choose the proxy.
-* **Windows**: a script can only choose HTTP proxies, because Windows doesn't tell us about the SOCKS ones.
+* **Windows**: a script can only choose HTTP proxies, because `WinHttpGetProxyForUrl` doesn't include the SOCKS ones.
 * **macOS, iOS**: a script has to write `SOCKS` instead of `SOCKS5`, because Apple's own code ignores the latter.
 * **macOS, iOS**: if the proxy is on the local network, the system asks the user whether your app may access that network, and refuses your app's connections until they allow it (since macOS 15 and iOS 14). So explain why you need this in your app's `NSLocalNetworkUsageDescription`, and try again when your app becomes active.
 * **Android, Linux**: if the system can't download a script, it usually connects directly without telling us, so you get `None` instead of an error.
