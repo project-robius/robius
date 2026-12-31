@@ -18,7 +18,7 @@ use windows::{
     },
 };
 
-use crate::{target::Target, within_time_limit, Error, Proxy, ProxyKind, Result, Route};
+use crate::{target::Target, within_time_limit, without_script, Error, Proxy, ProxyKind, Result, Route};
 
 pub(crate) fn routes(target: &Target) -> Result<Vec<Route>> {
     let mut settings = WINHTTP_CURRENT_USER_IE_PROXY_CONFIG::default();
@@ -31,17 +31,19 @@ pub(crate) fn routes(target: &Target) -> Result<Vec<Route>> {
         }
         (take(settings.lpszAutoConfigUrl), take(settings.lpszProxy), take(settings.lpszProxyBypass))
     };
+    let mut failure = None;
     if !script.is_empty() {
         let url = target.url();
         // If the script can't be run, the other settings decide.
-        if let Ok(proxies) = within_time_limit(move || run(&script, &url).map_err(unavailable)) {
-            return Ok(separate(&proxies).map(|proxy| Proxy::parse(proxy, ProxyKind::Http)).collect());
+        match within_time_limit(move || run(&script, &url).map_err(unavailable)) {
+            Ok(proxies) => return Ok(separate(&proxies).map(|proxy| Proxy::parse(proxy, ProxyKind::Http)).collect()),
+            Err(error) => failure = Some(error),
         }
     }
     if separate(&exceptions).any(|entry| target.matches(entry)) {
         return Ok(Vec::new());
     }
-    Ok(vec![proxy_for(target, &proxies)])
+    without_script(failure, vec![proxy_for(target, &proxies)])
 }
 
 /// Finds the proxy for `target` in a list such as `127.0.0.1:8080`, which is for every URL,

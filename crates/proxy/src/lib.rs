@@ -51,7 +51,8 @@ pub enum Error {
     InvalidUrl,
     /// This platform has no proxy settings that we know how to read.
     Unsupported,
-    /// The system couldn't be asked right now. The message says why.
+    /// The system couldn't tell right now, e.g., because it can't download the script that chooses the proxy.
+    /// The message says why.
     Unavailable(String),
 }
 
@@ -60,7 +61,7 @@ impl fmt::Display for Error {
         match self {
             Self::InvalidUrl => f.write_str("a proxy can only be chosen for an http, https, ws, or wss URL with a host"),
             Self::Unsupported => f.write_str("the system's proxy settings are not supported on this platform"),
-            Self::Unavailable(reason) => write!(f, "the system's proxy settings are unavailable: {reason}"),
+            Self::Unavailable(reason) => write!(f, "the system's proxy could not be determined: {reason}"),
         }
     }
 }
@@ -93,6 +94,8 @@ struct Answer {
 ///   `HTTPS_PROXY`, `HTTP_PROXY`, `ALL_PROXY`, and `NO_PROXY`, in upper or lower case.
 /// * A URL on this very device, such as `http://localhost:8080`, never needs a proxy.
 /// * If the settings name several proxies for a URL, this returns the first one that can be reached.
+/// * If the settings refer to a script that can't be run, and name no other proxy, this returns an error.
+///   Browsers connect directly then.
 /// * Only the URL's scheme, host, and port are ever passed on to a script that chooses the proxy.
 ///
 /// Any thread can call this. It usually takes a few milliseconds at most, but it can take several
@@ -181,6 +184,17 @@ fn within_time_limit<T: Send + 'static>(ask: impl FnOnce() -> Result<T> + Send +
     thread.map_err(|error| Error::Unavailable(format!("could not start a thread: {error}")))?;
     let timed_out = |_| Err(Error::Unavailable("the system did not answer in time".into()));
     answer.recv_timeout(TIME_LIMIT).unwrap_or_else(timed_out)
+}
+
+/// What the settings say if their script failed: another proxy in them takes over, like in a browser.
+#[allow(dead_code)] // Not every platform tells us about it.
+fn without_script(failure: Option<Error>, others: Vec<Route>) -> Result<Vec<Route>> {
+    match failure {
+        Some(Error::Unavailable(reason)) if others.iter().all(Option::is_none) => {
+            Err(Error::Unavailable(format!("the script that chooses it failed: {reason}")))
+        }
+        _ => Ok(others),
+    }
 }
 
 fn in_background(run: impl FnOnce() + Send + 'static) -> std::io::Result<()> {
