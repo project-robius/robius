@@ -20,6 +20,7 @@ match robius_proxy::proxy_for_url("https://robius.rs/")? {
 * The environment variables that command line tools use come first: `HTTPS_PROXY`, `HTTP_PROXY`, `ALL_PROXY`, and `NO_PROXY`, in upper or lower case. `NO_PROXY` also applies to the system's proxies.
 * URLs on the device itself, like `http://localhost:8080`, never get a proxy.
 * If the settings name several proxies for a URL, you get the first one that accepts connections. A browser tries them one after another, but most HTTP clients only take one.
+* If the settings refer to a script that can't be downloaded or run, and don't name another proxy, you get an error. A browser connects directly then, and so can your app. If that doesn't work either, tell the user to check their proxy settings.
 * A script only gets to see the scheme, host, and port of your URLs. Their paths can contain secrets, so we leave them out.
 * You can log a `Proxy` without worrying: its `Display` and `Debug` output don't have the password in it.
 
@@ -40,7 +41,8 @@ let client = reqwest::Client::builder()
     .proxy(reqwest::Proxy::custom(|url| {
         // This can take a while, so let the thread's other tasks go on in the meantime.
         let proxy = tokio::task::block_in_place(|| robius_proxy::proxy_for_url(url.as_str()));
-        proxy.ok().flatten().map(|proxy| proxy.url())
+        // If there's an error, connect directly, like a browser does.
+        proxy.inspect_err(|error| log::warn!("{error}")).ok().flatten().map(|proxy| proxy.url())
     }))
     .build()?;
 ```
@@ -68,6 +70,8 @@ There are a few things to know:
 * **Windows**: we ignore the setting "Automatically detect settings", just like Firefox does by default. It's on unless the user turns it off, and it lets any device on the local network choose the proxy.
 * **Windows**: a script can only choose HTTP proxies, because Windows doesn't tell us about the SOCKS ones.
 * **macOS, iOS**: a script has to write `SOCKS` instead of `SOCKS5`, because Apple's own code ignores the latter.
+* **macOS, iOS**: if the proxy or its script is on the local network, the system asks the user whether your app may access that network, and refuses your app's connections until they allow it (since macOS 15 and iOS 14). So explain why you need this in your app's `NSLocalNetworkUsageDescription`, and try again when your app becomes active.
+* **Android, Linux**: if the system can't download a script, it usually connects directly without telling us, so you get `None` instead of an error.
 * **Linux**: most desktops keep their proxy settings in the same place as GNOME, so `gsettings` finds those, too. On older distributions, scripts may need an extra package, like `libproxy1-plugin-webkit` on Ubuntu 22.04.
 * Some proxies want a user name and password. `Proxy::credentials` has them if they're part of the settings, but many systems keep them to themselves.
 

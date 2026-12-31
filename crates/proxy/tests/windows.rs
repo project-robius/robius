@@ -58,18 +58,35 @@ fn follows_the_settings() {
     Settings::with_script(&script).apply();
     expect("https://matrix.org", Some(&http));
     expect("https://example.org", None);
+
+    // There's no such script, so the settings' other proxy takes over, or else we say what's wrong.
+    let missing = "http://127.0.0.1:9/proxy.pac";
+    Settings::with_script(missing).apply();
+    expect_error("https://matrix.org");
+    Settings { flags: PROXY_TYPE_DIRECT | PROXY_TYPE_PROXY | PROXY_TYPE_AUTO_PROXY_URL, proxies: address.into(), ..Settings::with_script(missing) }.apply();
+    expect("https://matrix.org", Some(&http));
 }
 
 /// Waits until `proxy_for_url` returns this proxy for this URL.
 #[track_caller]
 fn expect(url: &str, proxy: Option<&str>) {
+    wait_until(url, &format!("{proxy:?}"), |found| found.as_ref().is_ok_and(|found| found.as_deref() == proxy));
+}
+
+#[track_caller]
+fn expect_error(url: &str) {
+    wait_until(url, "an error", |found| matches!(found, Err(robius_proxy::Error::Unavailable(_))));
+}
+
+#[track_caller]
+fn wait_until(url: &str, wanted: &str, is_right: impl Fn(&robius_proxy::Result<Option<String>>) -> bool) {
     let started_at = Instant::now();
     loop {
         let found = robius_proxy::proxy_for_url(url).map(|proxy| proxy.map(|proxy| proxy.url()));
-        if found.as_ref().is_ok_and(|found| found.as_deref() == proxy) {
+        if is_right(&found) {
             return;
         }
-        assert!(started_at.elapsed() < TIMEOUT, "{url} should get {proxy:?}, but gets {found:?}");
+        assert!(started_at.elapsed() < TIMEOUT, "{url} should get {wanted}, but gets {found:?}");
         sleep(Duration::from_millis(50));
     }
 }
