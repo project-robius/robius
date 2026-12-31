@@ -44,7 +44,7 @@ An app that keeps running once its last window closes, e.g., to show notificatio
 So quit with the last window while the icon isn't visible, and open the window again if the icon goes away.
 
 * It takes a moment until the icon is visible, and it never is on a desktop without a tray. If one starts later, the icon shows up there.
-* When Windows Explorer or a Linux desktop's panel restarts, the icon comes back by itself, so it only counts as gone after 10 seconds without it.
+* When Windows Explorer or a Linux desktop's panel restarts, the icon comes back by itself, so it only counts as gone after 10 seconds without it. On Windows, that's 30 seconds while the taskbar is there but doesn't take icons yet.
 * An icon behind the tray's arrow counts as visible, too. Windows 11 puts new icons there until the user moves them, so tell the user that your app keeps running, e.g., with a notification.
 
 ## What differs between desktops

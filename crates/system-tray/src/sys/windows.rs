@@ -73,6 +73,9 @@ const NIN_KEYSELECT: u32 = NIN_SELECT | 1;
 const RETRY_DELAY_MS: u32 = 2_000;
 /// The failure at which the icon counts as gone, 10 seconds after the first. Explorer can restart.
 const FAILURES_UNTIL_GONE: u32 = 6;
+/// The same while there is a taskbar, 30 seconds after the first. When Explorer restarts, it can take
+/// 12 seconds from showing its taskbar until it takes icons.
+const FAILURES_UNTIL_GONE_WITH_TASKBAR: u32 = 16;
 /// The failure after which we only wait for the taskbar's broadcast, a minute after the first.
 const MAX_FAILURES: u32 = 31;
 const RETRY_TIMER: usize = 1;
@@ -344,8 +347,7 @@ impl Worker {
 
     /// Shows the icon and its tooltip as they are now.
     fn show(&self) {
-        // SAFETY: looks for the taskbar by its class.
-        let taskbar = unsafe { FindWindowW(w!("Shell_TrayWnd"), PCWSTR::null()) };
+        let taskbar = find_taskbar();
         let content = self.shared.lock();
         let icon = make_icon(&content.icon, get_icon_size(taskbar));
         let tooltip = make_tooltip(&content.tooltip);
@@ -383,7 +385,12 @@ impl Worker {
     fn retry_later(&self) {
         let failures = self.failures.get() + 1;
         self.failures.set(failures);
-        if failures == FAILURES_UNTIL_GONE {
+        let failures_until_gone = if find_taskbar().0 == 0 {
+            FAILURES_UNTIL_GONE
+        } else {
+            FAILURES_UNTIL_GONE_WITH_TASKBAR
+        };
+        if failures >= failures_until_gone {
             self.set_visible(false);
         }
         // SAFETY: our own window's timer.
@@ -507,6 +514,12 @@ fn make_data(window: HWND, number: u32) -> NOTIFYICONDATAW {
 fn notify(message: NOTIFY_ICON_MESSAGE, data: &NOTIFYICONDATAW) -> bool {
     // SAFETY: `data` is complete, and only read during the call.
     unsafe { Shell_NotifyIconW(message, data) }.as_bool()
+}
+
+/// The taskbar, or a null handle if there is none.
+fn find_taskbar() -> HWND {
+    // SAFETY: looks for the window by its class.
+    unsafe { FindWindowW(w!("Shell_TrayWnd"), PCWSTR::null()) }
 }
 
 /// The width and height of the icons in the taskbar, for its display's scale.
