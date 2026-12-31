@@ -562,7 +562,7 @@ const MENU_PROPERTIES: [&str; 4] = ["Version", "TextDirection", "Status", "IconT
 
 fn make_pixmaps(icon: &Icon) -> Pixmaps {
     let make = |size| {
-        let mut pixels = icon.scaled(size);
+        let mut pixels = icon.scaled_with_badge(size);
         // The desktop wants the opacity first.
         pixels
             .chunks_exact_mut(4)

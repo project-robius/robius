@@ -524,7 +524,7 @@ fn get_icon_size(taskbar: HWND) -> usize {
 }
 
 fn make_icon(icon: &Icon, size: usize) -> windows::core::Result<HICON> {
-    let mut pixels = icon.scaled(size);
+    let mut pixels = icon.scaled_with_badge(size);
     // A bit for each transparent pixel, in rows of whole 16-bit words.
     let row_len = size.div_ceil(16) * 2;
     let mut mask = vec![0u8; row_len * size];

@@ -20,9 +20,9 @@ use objc2::{
     MainThreadMarker, MainThreadOnly,
 };
 use objc2_app_kit::{
-    NSApplicationActivationPolicy, NSBitmapFormat, NSBitmapImageRep, NSColorSpace,
-    NSControlStateValueOn, NSDeviceRGBColorSpace, NSImage, NSMenu, NSMenuItem,
-    NSRunningApplication, NSSquareStatusItemLength, NSStatusBar, NSStatusItem,
+    NSApplicationActivationPolicy, NSAutoresizingMaskOptions, NSBitmapFormat, NSBitmapImageRep,
+    NSColorSpace, NSControlStateValueOn, NSDeviceRGBColorSpace, NSImage, NSImageView, NSMenu,
+    NSMenuItem, NSRunningApplication, NSSquareStatusItemLength, NSStatusBar, NSStatusItem,
 };
 use objc2_foundation::{
     ns_string, NSKeyValueObservingOptions, NSObject, NSObjectNSKeyValueObserverRegistration,
@@ -120,6 +120,9 @@ struct Events {
 struct Item {
     title: Retained<NSString>,
     item: Retained<NSStatusItem>,
+    /// Shows the icon's badge over the button's own picture, since AppKit draws all of a template
+    /// in one color.
+    badge: Retained<NSImageView>,
     /// AppKit doesn't keep it, so this has to.
     target: Retained<Target>,
 }
@@ -129,6 +132,7 @@ impl Item {
         let item = Self {
             title: NSString::from_str(&builder.title),
             item: NSStatusBar::systemStatusBar().statusItemWithLength(NSSquareStatusItemLength),
+            badge: NSImageView::new(mtm),
             target: Target::new(events, mtm),
         };
         // Keeps the place that the user gives it.
@@ -138,6 +142,13 @@ impl Item {
         item.set_tooltip(&builder.tooltip, mtm);
         item.set_menu(&builder.menu, mtm);
         if let Some(button) = item.item.button(mtm) {
+            // Both draw their picture in their middle.
+            item.badge.setFrame(button.bounds());
+            item.badge.setAutoresizingMask(
+                NSAutoresizingMaskOptions::ViewWidthSizable
+                    | NSAutoresizingMaskOptions::ViewHeightSizable,
+            );
+            button.addSubview(&item.badge);
             // SAFETY: the target has this method, and lives as long as the item.
             unsafe {
                 button.setTarget(Some(&item.target));
@@ -163,6 +174,8 @@ impl Item {
         if let Some(button) = self.item.button(mtm) {
             button.setImage(Some(&image));
         }
+        let badge = icon.badge.as_deref().map(make_image);
+        self.badge.setImage(badge.as_deref());
     }
 
     fn set_tooltip(&self, tooltip: &str, mtm: MainThreadMarker) {

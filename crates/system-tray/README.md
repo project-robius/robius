@@ -54,4 +54,4 @@ So quit with the last window while it says `false`, and open the window again if
 * On Linux, a click brings an activation token along. Under Wayland, a window can only come to the front with one.
 * On Linux, a Flatpak app needs `--talk-name=org.kde.StatusNotifierWatcher`.
 * On Windows, drop the icon before your app exits, or it can stay in the tray until the pointer moves over it.
-* On macOS, the picture can be a template, which the menu bar draws in its own color (`Icon::as_template()`). An app that only wants icons on Windows and Linux can leave macOS out with `TrayIconBuilder::show_on_macos()`.
+* On macOS, the picture can be a template, which the menu bar draws in its own color (`Icon::as_template()`). A dot that should stay red needs a picture of its own then (`Icon::with_badge()`), which works on every platform. An app that only wants icons on Windows and Linux can leave macOS out with `TrayIconBuilder::show_on_macos()`.
