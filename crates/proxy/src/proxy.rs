@@ -1,13 +1,11 @@
 use std::{
     fmt::{self, Write},
+    io,
     net::{TcpStream, ToSocketAddrs},
     time::Duration,
 };
 
 use crate::target::split_port;
-
-/// How long a proxy may take to accept a connection before the next one gets its chance.
-const CONNECT_TIMEOUT: Duration = Duration::from_secs(1);
 
 /// The protocol that a [`Proxy`] speaks.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -91,10 +89,20 @@ impl Proxy {
         (!host.is_empty()).then(|| Self { kind, host: host.to_owned(), port, credentials })
     }
 
-    /// Whether anything accepts connections there.
-    pub(crate) fn is_reachable(&self) -> bool {
-        let addresses = (self.host.as_str(), self.port).to_socket_addrs();
-        addresses.is_ok_and(|mut addresses| addresses.any(|address| TcpStream::connect_timeout(&address, CONNECT_TIMEOUT).is_ok()))
+    /// Connects to the proxy itself, which tells you whether your app can reach it, or else what the problem is.
+    ///
+    /// For example, on macOS and iOS, the error is `HostUnreachable` if the user doesn't let your app access their local network.
+    ///
+    /// The `timeout` is for each of the proxy's addresses. Don't call this on your UI thread, because it waits.
+    pub fn connect_timeout(&self, timeout: Duration) -> io::Result<TcpStream> {
+        let mut result = Err(io::ErrorKind::AddrNotAvailable.into());
+        for address in (self.host.as_str(), self.port).to_socket_addrs()? {
+            result = TcpStream::connect_timeout(&address, timeout);
+            if result.is_ok() {
+                break;
+            }
+        }
+        result
     }
 }
 
