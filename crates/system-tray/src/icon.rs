@@ -52,6 +52,12 @@ impl Icon {
         self
     }
 
+    /// Whether [`as_template`](Self::as_template) makes a difference on this platform, e.g., for an
+    /// app that lets the user choose between the two.
+    pub fn is_template_supported() -> bool {
+        cfg!(target_os = "macos")
+    }
+
     /// Like [`scaled`](Self::scaled), with the badge drawn over it.
     #[cfg_attr(not(any(target_os = "linux", target_os = "windows")), allow(dead_code))]
     pub(crate) fn scaled_with_badge(&self, size: usize) -> Vec<u8> {
