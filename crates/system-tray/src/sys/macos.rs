@@ -20,8 +20,9 @@ use objc2::{
     MainThreadMarker, MainThreadOnly,
 };
 use objc2_app_kit::{
-    NSBitmapFormat, NSBitmapImageRep, NSColorSpace, NSControlStateValueOn, NSDeviceRGBColorSpace,
-    NSImage, NSMenu, NSMenuItem, NSSquareStatusItemLength, NSStatusBar, NSStatusItem,
+    NSApplicationActivationPolicy, NSBitmapFormat, NSBitmapImageRep, NSColorSpace,
+    NSControlStateValueOn, NSDeviceRGBColorSpace, NSImage, NSMenu, NSMenuItem,
+    NSRunningApplication, NSSquareStatusItemLength, NSStatusBar, NSStatusItem,
 };
 use objc2_foundation::{
     ns_string, NSKeyValueObservingOptions, NSObject, NSObjectNSKeyValueObserverRegistration,
@@ -92,6 +93,12 @@ impl Drop for TrayIcon {
         let number = self.number;
         on_main(move |_| drop(ITEMS.with(|items| items.borrow_mut().remove(&number))));
     }
+}
+
+/// Whether the app shows in the Dock, where a click opens its window again.
+pub(crate) fn has_dock_icon() -> bool {
+    let policy = NSRunningApplication::currentApplication().activationPolicy();
+    policy == NSApplicationActivationPolicy::Regular
 }
 
 /// Runs this on the main thread, once the app's event loop gets to it. An app can't show an item

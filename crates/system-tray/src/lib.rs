@@ -100,12 +100,24 @@ impl TrayIcon {
 
     /// Whether the user can see the icon, or could if the tray weren't collapsed.
     ///
-    /// An app that keeps running without a window should only do so while this is `true`, or the
-    /// user can't get back to it. It starts out `false` until the desktop shows the icon, which
-    /// takes a moment, and stays `false` on a desktop without a tray, such as GNOME without its
-    /// AppIndicator extension. Each change sends a [`TrayEvent::VisibilityChanged`].
+    /// It starts out `false` until the desktop shows the icon, which takes a moment, and stays
+    /// `false` on a desktop without a tray, such as GNOME without its AppIndicator extension, and
+    /// on a Mac whose user hid the icon. Each change sends a [`TrayEvent::VisibilityChanged`].
     pub fn is_visible(&self) -> bool {
         self.0.is_visible()
+    }
+
+    /// Whether the user can get back to your app while it has no window: through this icon while
+    /// it's visible, or through the Dock on macOS, unless your app hides its icon there.
+    ///
+    /// An app should only keep running without a window while this is `true`. It can change along
+    /// with a [`TrayEvent::VisibilityChanged`].
+    pub fn can_run_without_window(&self) -> bool {
+        #[cfg(target_os = "macos")]
+        if sys::has_dock_icon() {
+            return true;
+        }
+        self.is_visible()
     }
 
     /// Replaces the picture.
