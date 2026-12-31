@@ -56,6 +56,8 @@ There's also a [status table](#platform-status-table-for-each-crate) that shows 
 * [`robius-speech`](crates/speech/): streams native speech-to-text results and microphone levels on macOS, iOS, Android, and Windows.
   * Provides recording sessions with partial/final transcripts, graceful stop, and cancellation, independently of the UI toolkit.
   * Linux doesn't offer any OS-provided speech-to-text functionality, so this crate can't do anything on Linux.
+* [`robius-system-tray`](crates/system-tray/): shows your app's icon with a menu in the system tray (the menu bar on macOS), and tells you whether the user can see it.
+  * On Linux, this needs a desktop that supports StatusNotifierItem, e.g., KDE, or GNOME with its AppIndicator extension.
 * [`robius-theme`](crates/theme/): gets the system's light or dark theme, and allows you to subscribe and receive a callback whenever it changes.
   * This reads the `AppleInterfaceStyle` preference on macOS, the main `UIScreen`'s traits on iOS, `Configuration.uiMode` on Android, the `AppsUseLightTheme` registry value on Windows, and the XDG Settings portal on Linux.
   * The system reports each change, so nothing is checked on a timer. On macOS and Windows it has no dependencies at all.
@@ -83,6 +85,7 @@ Symbol legend: ✅ fully supported · ⚠️ partial, or has issues · 🚧 unde
 | [`robius-push`](crates/push/) | ✅ APNs (`NSApplication.registerForRemoteNotifications`) | ✅ APNs (`UIApplication.registerForRemoteNotifications`), with silent pushes in the background | ✅ UnifiedPush distributors (AND_3.1.0), and Google Play services' Web Push through its Messenger IPC | 🚧 WNS (`PushNotificationChannelManager`), for apps with package identity | 🚧 UnifiedPush distributors over D-Bus (DBUS_0.3.0), with D-Bus activation |
 | [`robius-share`](crates/share/) | ✅ `NSSharingServicePicker` | ✅ `UIActivityViewController` | ✅ `ACTION_SEND` / `ACTION_SEND_MULTIPLE` via `Intent.createChooser` | ✅ WinRT Share UI (`DataTransferManager`) | ✅ XDG portal "Open With" chooser (`OpenURI` / `OpenFile`), or its `SaveFiles` dialog for multi-item payloads; `xdg-open` fallback |
 | [`robius-speech`](crates/speech/) | ✅ `SFSpeechRecognizer` + `AVAudioEngine` | ✅ `SFSpeechRecognizer` + `AVAudioEngine` | ✅ `SpeechRecognizer` (needs an installed recognition service) | ✅ SAPI dictation (needs an installed speech language) | ❌ no OS-native speech-to-text service exists |
+| [`robius-system-tray`](crates/system-tray/) | ✅ `NSStatusItem` | ❌ no system tray exists | ❌ no system tray exists | ✅ `Shell_NotifyIconW` | ✅ StatusNotifierItem and `com.canonical.dbusmenu` (D-Bus); GNOME needs its AppIndicator extension |
 | [`robius-theme`](crates/theme/) | ✅ `AppleInterfaceStyle` preference + `AppleInterfaceThemeChangedNotification` | ✅ `UIScreen` traits + `registerForTraitChanges` (`traitCollectionDidChange` before iOS 17) | ✅ `Configuration.uiMode` + `ComponentCallbacks` | ✅ `AppsUseLightTheme` registry value + `RegNotifyChangeKeyValue` | ✅ XDG Settings portal (`color-scheme`) |
 | [`robius-url-handler`](crates/url-handler/) | ✅ "get URL" Apple events (`NSAppleEventManager`), universal links via the app delegate | ✅ app delegate's `application:openURL:options:`, or the scene delegate's URL contexts, and universal links | ✅ `ACTION_VIEW` intents to the app's activity (with Makepad) | ✅ command-line arguments, passed to the running instance through a message window | ✅ command-line arguments, passed to the running instance through a socket |
 | [`robius-web-auth-session`](crates/web_auth_session/) | ❌ not supported | ✅ `ASWebAuthenticationSession` | 🚧 planned (custom chrome tabs) | ❌ not supported | ❌ not supported |
@@ -110,6 +113,7 @@ On Android, most crates support API Level 26 and up (Android 8.0), but we're alw
 | `robius-proxy` | 1.77 | None |
 | `robius-push` | 1.77 | 26 |
 | `robius-share` | 1.77 | 26 |
+| `robius-system-tray` | 1.77 | Unsupported |
 | `robius-theme` | 1.77 | 26 |
 | `robius-url-handler` | 1.77 | None |
 | `robius-web-auth-session` | 1.71 | Unsupported |

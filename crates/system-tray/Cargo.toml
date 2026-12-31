@@ -1,0 +1,78 @@
+[package]
+name = "robius-system-tray"
+version.workspace = true
+edition.workspace = true
+rust-version = "1.77.0"
+authors.workspace = true
+description = "Rust abstractions for showing an icon in the system tray across multiple platforms"
+documentation = "https://docs.rs/robius-system-tray"
+homepage.workspace = true
+keywords = ["robius", "tray", "systray", "status-icon", "menu-bar"]
+categories.workspace = true
+license.workspace = true
+repository.workspace = true
+readme = "README.md"
+
+
+[features]
+## Logs failures that no caller hears about, through the `log` crate.
+log = ["dep:log"]
+
+
+[dependencies]
+cfg-if.workspace = true
+log = { workspace = true, optional = true }
+
+
+[target.'cfg(target_os = "macos")'.dependencies]
+dispatch2.workspace = true
+objc2.workspace = true
+objc2-app-kit = { workspace = true, features = [
+    "NSBitmapImageRep",
+    "NSButton",
+    "NSCell",
+    "NSColorSpace",
+    "NSControl",
+    "NSGraphics",
+    "NSImage",
+    "NSImageRep",
+    "NSMenu",
+    "NSMenuItem",
+    "NSResponder",
+    "NSStatusBar",
+    "NSStatusBarButton",
+    "NSStatusItem",
+    "NSView",
+    "objc2-core-foundation",
+] }
+objc2-foundation = { workspace = true, features = [
+    "NSGeometry",
+    "NSKeyValueObserving",
+    "NSObject",
+    "NSString",
+    "objc2-core-foundation",
+] }
+
+
+## Only for the example, since macOS shows no icon of an app that doesn't run its event loop.
+[target.'cfg(target_os = "macos")'.dev-dependencies]
+objc2-app-kit = { workspace = true, features = ["NSApplication"] }
+
+
+## OHOS reports itself as Linux, but has no desktop's tray.
+[target.'cfg(all(target_os = "linux", not(target_env = "ohos")))'.dependencies]
+## Workspace zbus has default features off, so pick the executor we need.
+zbus = { workspace = true, features = ["async-io"] }
+
+
+[target.'cfg(target_os = "windows")'.dependencies]
+windows = { workspace = true, features = [
+    "Win32_Foundation",
+    "Win32_Graphics_Gdi",
+    "Win32_System_LibraryLoader",
+    "Win32_System_Threading",
+    "Win32_UI_HiDpi",
+    "Win32_UI_Input_KeyboardAndMouse",
+    "Win32_UI_Shell",
+    "Win32_UI_WindowsAndMessaging",
+] }
