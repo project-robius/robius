@@ -77,9 +77,13 @@ type Route = Option<Proxy>;
 #[allow(dead_code)] // Not every platform can take long.
 const TIME_LIMIT: Duration = Duration::from_secs(5);
 
+/// How long a proxy may take to accept a connection before the next one gets its chance.
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(1);
+
 struct Answer {
     target: Target,
-    route: Result<Route>,
+    /// The first one is the one to use.
+    routes: Result<Vec<Route>>,
     /// Not an `Instant`, since those can stop while the device sleeps.
     given_at: SystemTime,
     /// How long it took to get this answer.
@@ -103,12 +107,27 @@ struct Answer {
 /// Only the first call has to wait like that: the next ones return the previous answer, while we
 /// look for a new one in the background.
 pub fn proxy_for_url(url: &str) -> Result<Option<Proxy>> {
+    Ok(routes_for_url(url)?.into_iter().next().flatten())
+}
+
+/// Returns all the proxies that the settings name for `url`, even if they can't be reached.
+/// If [`proxy_for_url`] chooses one of them, it comes first.
+///
+/// If the settings allow a direct connection, too, [`proxy_for_url`] returns `None` when it can't reach the proxy.
+/// So if your app can't connect directly either, this tells you whether a proxy could be the reason,
+/// and [`Proxy::connect_timeout`] tells you what's wrong with it.
+pub fn proxies_for_url(url: &str) -> Result<Vec<Proxy>> {
+    Ok(routes_for_url(url)?.into_iter().flatten().collect())
+}
+
+/// Returns every way to reach `url`, starting with the one to use. If there's none, connect directly.
+fn routes_for_url(url: &str) -> Result<Vec<Route>> {
     let target = Target::parse(url).ok_or(Error::InvalidUrl)?;
     if target.is_this_device() {
-        return Ok(None);
+        return Ok(Vec::new());
     }
     if let Some(route) = from_environment(&target, |name| env::var(name).ok()) {
-        return Ok(route);
+        return Ok(vec![route]);
     }
     /// This also keeps two threads from asking at the same time.
     static LATEST: Mutex<Option<Answer>> = Mutex::new(None);
@@ -116,11 +135,15 @@ pub fn proxy_for_url(url: &str) -> Result<Option<Proxy>> {
 }
 
 /// Returns the latest answer if it's still good enough, or else asks for a new one.
-fn latest_or_new(latest: &'static Mutex<Option<Answer>>, target: Target, ask: fn(&Target) -> Result<Vec<Route>>) -> Result<Route> {
+fn latest_or_new(
+    latest: &'static Mutex<Option<Answer>>,
+    target: Target,
+    ask: fn(&Target) -> Result<Vec<Route>>,
+) -> Result<Vec<Route>> {
     let new = move |target: Target| {
         let started_at = Instant::now();
-        let route = ask(&target).map(first_reachable);
-        Answer { target, route, given_at: SystemTime::now(), took: started_at.elapsed() }
+        let routes = ask(&target).map(reachable_first);
+        Answer { target, routes, given_at: SystemTime::now(), took: started_at.elapsed() }
     };
     let mut answer = latest.lock().unwrap_or_else(PoisonError::into_inner);
     if let Some(answer) = answer.as_mut().filter(|answer| answer.target == target) {
@@ -136,16 +159,16 @@ fn latest_or_new(latest: &'static Mutex<Option<Answer>>, target: Target, ask: fn
                 let new = new(target);
                 *latest.lock().unwrap_or_else(PoisonError::into_inner) = Some(new);
             });
-            return answer.route.clone();
+            return answer.routes.clone();
         }
         if is_fresh {
-            return answer.route.clone();
+            return answer.routes.clone();
         }
     }
     let new = new(target);
-    let route = new.route.clone();
+    let routes = new.routes.clone();
     *answer = Some(new);
-    route
+    routes
 }
 
 /// What the environment variables say about `target`, if anything.
@@ -162,16 +185,21 @@ fn from_environment(target: &Target, var: impl Fn(&str) -> Option<String>) -> Op
     Proxy::parse(&proxy, ProxyKind::Http).map(Some)
 }
 
-/// Chooses between several routes the way a browser does, because an HTTP client only takes one.
-fn first_reachable(mut routes: Vec<Route>) -> Route {
+/// Moves the route that a browser would use to the front, because an HTTP client only takes one.
+/// The ones before it can't be reached, so they go to the end.
+fn reachable_first(mut routes: Vec<Route>) -> Vec<Route> {
     // One server often speaks both HTTP and SOCKS. There's no choice to make between those two.
     routes.dedup_by(|route, previous| match (route, previous) {
         (Some(proxy), Some(previous)) => proxy.host == previous.host && proxy.port == previous.port,
         (route, previous) => route == previous,
     });
-    let last = routes.pop()?;
-    let is_reachable = |route: &Route| route.as_ref().map_or(true, Proxy::is_reachable);
-    routes.into_iter().find(is_reachable).unwrap_or(last)
+    let Some((_, all_but_last)) = routes.split_last() else {
+        return routes;
+    };
+    let is_reachable = |route: &Route| route.as_ref().map_or(true, |proxy| proxy.connect_timeout(CONNECT_TIMEOUT).is_ok());
+    let first = all_but_last.iter().position(is_reachable).unwrap_or(all_but_last.len());
+    routes.rotate_left(first);
+    routes
 }
 
 /// Runs `ask` on a thread of its own, so that it can't hold up the caller for too long.
@@ -228,11 +256,11 @@ mod tests {
         static LOOKUPS: AtomicU16 = AtomicU16::new(0);
         // The port tells which lookup the answer is from.
         let ask = |host: &str| {
-            let route = latest_or_new(&LATEST, target(&format!("https://{host}")), |_| {
+            let routes = latest_or_new(&LATEST, target(&format!("https://{host}")), |_| {
                 let port = LOOKUPS.fetch_add(1, Ordering::Relaxed) + 1;
                 Ok(vec![Some(proxy(&format!("10.0.0.1:{port}")))])
             });
-            route.unwrap().unwrap().port
+            routes.unwrap()[0].as_ref().unwrap().port
         };
         // Pretends that the latest answer took five seconds, and that we got it this long ago.
         let set_age = |seconds| {
@@ -250,7 +278,7 @@ mod tests {
         assert_eq!(ask("slow"), 1);
         assert!((0..1000).any(|_| {
             std::thread::sleep(Duration::from_millis(10));
-            LATEST.lock().unwrap().as_ref().unwrap().route != Ok(Some(proxy("10.0.0.1:1")))
+            LATEST.lock().unwrap().as_ref().unwrap().routes != Ok(vec![Some(proxy("10.0.0.1:1"))])
         }));
         set_age(1);
         assert_eq!(ask("slow"), 2);
@@ -299,14 +327,16 @@ mod tests {
         // Nothing listens on this port anymore once its listener is dropped.
         let stopped = proxy(&std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().to_string());
 
-        assert_eq!(first_reachable(vec![]), None);
-        assert_eq!(first_reachable(vec![None, Some(running.clone())]), None);
-        assert_eq!(first_reachable(vec![Some(stopped.clone()), Some(running.clone()), None]), Some(running));
-        assert_eq!(first_reachable(vec![Some(stopped.clone()), None]), None);
+        let (running, stopped) = (Some(running), Some(stopped));
+        assert_eq!(reachable_first(vec![]), []);
+        assert_eq!(reachable_first(vec![None, running.clone()]), [None, running.clone()]);
+        assert_eq!(reachable_first(vec![stopped.clone(), running.clone(), None]), [running, None, stopped.clone()]);
+        assert_eq!(reachable_first(vec![stopped.clone(), None]), [None, stopped.clone()]);
         // A single proxy is the answer even if it doesn't run: connecting directly would go against the settings.
-        let socks = Proxy { kind: ProxyKind::Socks5, ..stopped.clone() };
-        assert_eq!(first_reachable(vec![Some(stopped.clone())]), Some(stopped.clone()));
-        assert_eq!(first_reachable(vec![Some(stopped.clone()), Some(socks)]), Some(stopped));
+        let socks = stopped.clone().map(|proxy| Proxy { kind: ProxyKind::Socks5, ..proxy });
+        for routes in [vec![stopped.clone()], vec![stopped.clone(), socks]] {
+            assert_eq!(reachable_first(routes), std::slice::from_ref(&stopped));
+        }
     }
 
     #[test]
