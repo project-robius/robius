@@ -1,0 +1,62 @@
+[package]
+name = "robius-autostart"
+version.workspace = true
+edition.workspace = true
+rust-version = "1.77.0"
+authors.workspace = true
+description = "Rust abstractions for starting an app when the user logs in, across multiple platforms"
+documentation = "https://docs.rs/robius-autostart"
+homepage.workspace = true
+keywords = ["robius", "autostart", "login-item", "startup", "launch-at-login"]
+categories.workspace = true
+license.workspace = true
+repository.workspace = true
+readme = "README.md"
+
+
+[features]
+## Logs failures that no caller hears about, through the `log` crate.
+log = ["dep:log"]
+
+
+[dependencies]
+cfg-if.workspace = true
+log = { workspace = true, optional = true }
+
+
+[target.'cfg(target_os = "macos")'.dependencies]
+block2.workspace = true
+objc2.workspace = true
+objc2-app-kit = { workspace = true, features = ["NSApplication"] }
+objc2-foundation = { workspace = true, features = [
+    "NSAppleEventDescriptor",
+    "NSAppleEventManager",
+    "NSBundle",
+    "NSError",
+    "NSNotification",
+    "NSObject",
+    "NSOperation",
+    "NSPathUtilities",
+    "NSString",
+    "NSURL",
+    "block2",
+] }
+
+
+## OHOS reports itself as Linux, but has no desktop that starts apps.
+[target.'cfg(all(target_os = "linux", not(target_env = "ohos")))'.dependencies]
+## Workspace zbus has default features off, so pick the executor we need.
+zbus = { workspace = true, features = ["async-io"] }
+
+
+[target.'cfg(target_os = "windows")'.dependencies]
+windows = { workspace = true, features = [
+    "ApplicationModel",
+    "ApplicationModel_Activation",
+    "Foundation",
+    "Win32_Foundation",
+    "Win32_Storage_Packaging_Appx",
+    "Win32_System_Registry",
+    "Win32_UI_Shell",
+    "Win32_UI_WindowsAndMessaging",
+] }

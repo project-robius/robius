@@ -35,6 +35,8 @@ use crate::{
 const ELECTION_WAIT: Duration = Duration::from_secs(30);
 /// A pause between hand-offs that didn't go through, and after a failed `accept`.
 const RETRY_DELAY: Duration = Duration::from_millis(100);
+/// The same for a background launch, which nobody waits for.
+const BACKGROUND_RETRY_DELAY: Duration = Duration::from_secs(1);
 /// How long the running instance waits for a launch that connected to send its hand-off.
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(5);
 /// How long a launch waits for the running instance's answer before it logs that it's waiting.
@@ -45,6 +47,7 @@ const MAX_TOKEN_LEN: usize = 1024;
 /// later versions can add their own.
 const REQUEST_HEADER: &str = "robius-notifications hand-off\n";
 const ACTIVATION_TOKEN_KEY: &str = "activation-token=";
+const BACKGROUND_LINE: &str = "background-launch=yes";
 const TAKEN: u8 = b'y';
 const REFUSED: u8 = b'n';
 
@@ -53,8 +56,8 @@ const REFUSED: u8 = b'n';
 static PAUSED: Mutex<bool> = Mutex::new(false);
 
 /// Decides whether this process runs, or hands its launch to the running instance, which makes
-/// it `Launch::Exit`.
-pub(super) fn elect(id: &str) -> Launch {
+/// it `Launch::Exit`. A background launch lets one without a UI finish instead, then runs.
+pub(super) fn elect(id: &str, is_background: bool) -> Launch {
     let Some(files) = InstanceFiles::find(id) else {
         log_warn!(
             "found no runtime folder for the instance election, so this launch starts normally"
@@ -87,11 +90,15 @@ pub(super) fn elect(id: &str) -> Launch {
         }
         // The running one may not listen yet, refuse while it has no UI handler or is exiting, or
         // have just exited.
-        let error = match hand_off(&files) {
+        let error = match hand_off(&files, is_background) {
             Ok(true) => return Launch::Exit,
             Ok(false) => None,
             Err(error) => Some(error),
         };
+        if is_background {
+            thread::sleep(BACKGROUND_RETRY_DELAY);
+            continue;
+        }
         let left = deadline.saturating_duration_since(Instant::now());
         if left.is_zero() {
             break error;
@@ -197,11 +204,15 @@ fn answer(stream: &UnixStream) {
     let _ = send_all(stream, &[answer]);
 }
 
-/// Delivers "open the app", unless hand-offs are paused or go to the next launch.
+/// Delivers "open the app", unless hand-offs are paused or go to the next launch. A background
+/// launch only needs to know whether this process has a UI.
 fn take(request: Request) -> bool {
     let paused = lock(&PAUSED);
     if *paused {
         return false;
+    }
+    if request.is_background {
+        return interaction::has_ui_handler();
     }
     let interaction = Interaction {
         notification_id: String::new(),
@@ -217,10 +228,11 @@ fn take(request: Request) -> bool {
 }
 
 /// Hands this launch to the running instance, and returns whether it took it.
-fn hand_off(files: &InstanceFiles) -> io::Result<bool> {
+fn hand_off(files: &InstanceFiles, is_background: bool) -> io::Result<bool> {
     let stream = files.with_socket_path(UnixStream::connect)?;
     let request = Request {
         activation_token: get_activation_token(),
+        is_background,
     };
     send_all(&stream, request.encode().as_bytes())?;
     stream.shutdown(Shutdown::Write)?;
@@ -268,6 +280,7 @@ fn get_activation_token() -> Option<String> {
 /// What a later launch hands over.
 struct Request {
     activation_token: Option<String>,
+    is_background: bool,
 }
 
 impl Request {
@@ -276,6 +289,10 @@ impl Request {
         if let Some(token) = &self.activation_token {
             request.push_str(ACTIVATION_TOKEN_KEY);
             request.push_str(token);
+            request.push('\n');
+        }
+        if self.is_background {
+            request.push_str(BACKGROUND_LINE);
             request.push('\n');
         }
         request
@@ -291,7 +308,10 @@ impl Request {
             .find_map(|line| line.strip_prefix(ACTIVATION_TOKEN_KEY))
             .filter(|token| !token.is_empty())
             .map(str::to_owned);
-        Some(Self { activation_token })
+        Some(Self {
+            activation_token,
+            is_background: fields.lines().any(|line| line == BACKGROUND_LINE),
+        })
     }
 }
 

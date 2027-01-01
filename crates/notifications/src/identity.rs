@@ -24,6 +24,7 @@ pub struct AppIdentity {
     pub(crate) display_name: String,
     pub(crate) status_icon: Option<&'static [u8]>,
     pub(crate) single_instance: bool,
+    pub(crate) background_launch: bool,
     pub(crate) activator_clsid: Option<String>,
 }
 
@@ -36,6 +37,7 @@ impl AppIdentity {
             display_name: display_name.into(),
             status_icon: None,
             single_instance: false,
+            background_launch: false,
             activator_clsid: None,
         }
     }
@@ -61,6 +63,17 @@ impl AppIdentity {
     #[must_use]
     pub fn set_single_instance(mut self, single_instance: bool) -> Self {
         self.single_instance = single_instance;
+        self
+    }
+
+    /// This launch stays in the background, e.g. since the login started it (see
+    /// `robius-autostart`). With a single instance, a running one that has a UI handler then hears
+    /// nothing of this launch, which gets `Launch::Exit`. One without a UI handler, e.g. one that
+    /// only handles a push, finishes first, however long that takes, and then this launch takes its
+    /// place. On Linux, a launch with `--background-launch` always is one (see `robius-push`).
+    #[must_use]
+    pub fn set_background_launch(mut self, background_launch: bool) -> Self {
+        self.background_launch = background_launch;
         self
     }
 
@@ -117,6 +130,7 @@ impl fmt::Debug for AppIdentity {
             .field("display_name", &self.display_name)
             .field("status_icon_len", &self.status_icon.map(<[u8]>::len))
             .field("single_instance", &self.single_instance)
+            .field("background_launch", &self.background_launch)
             .field("activator_clsid", &self.activator_clsid)
             .finish()
     }

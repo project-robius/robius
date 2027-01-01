@@ -65,6 +65,10 @@ const HAND_OFF_RETRY_DELAY: Duration = Duration::from_millis(100);
 /// What the app's processes pass for the AUMID when they hand clicks to one another. No real AUMID
 /// has a space, so a process can tell these from the shell's clicks.
 const HAND_OFF_AUMID: PCWSTR = w!("robius-notifications hand-off");
+/// The same for a background launch, which only asks whether the primary has a UI.
+const BACKGROUND_LAUNCH_AUMID: PCWSTR = w!("robius-notifications background launch");
+/// A pause before a background launch asks again, since nobody waits for it.
+const BACKGROUND_RETRY_DELAY: Duration = Duration::from_secs(1);
 
 /// Whether this process takes clicks, which `on_app_exit` waits to see end, the calls running
 /// right now, which pausing waits out, the references COM holds to our activator, which
@@ -217,6 +221,8 @@ pub(super) fn elect(
     }
     let outcome = if launch == Launch::Notification {
         contest_click(&clsid, instance, ready)
+    } else if identity.single_instance && identity.background_launch {
+        wait_for_ui_or_exit(&clsid, instance, ready)
     } else if identity.single_instance {
         // A normal launch hands the primary "open the app", or takes over if it exits.
         let deadline = Instant::now() + ELECTION_WAIT;
@@ -419,6 +425,40 @@ fn contest_click(clsid: &GUID, instance: HANDLE, ready: HANDLE) -> Outcome {
             }
         }
     }
+}
+
+/// A background launch while another process is primary. One with a UI makes it unnecessary, and
+/// one without, e.g. one that COM started for a quick reply, finishes before this one takes over.
+fn wait_for_ui_or_exit(clsid: &GUID, instance: HANDLE, ready: HANDLE) -> Outcome {
+    let mut deadline = None;
+    loop {
+        match wait_for_election(instance, ready, Instant::now() + ELECTION_WAIT) {
+            Wake::Primary => return Outcome::Primary(Vec::new()),
+            Wake::Ready => match ask_for_ui(clsid) {
+                Ok(()) => return Outcome::HandedOff,
+                Err(error) if error.code() == RPC_E_DISCONNECTED => deadline = None,
+                Err(error) => {
+                    let deadline = *deadline.get_or_insert_with(|| Instant::now() + ELECTION_WAIT);
+                    if Instant::now() >= deadline {
+                        log_warn!(
+                            "couldn't ask the running instance, so this launch ends: {error}"
+                        );
+                        return Outcome::HandedOff;
+                    }
+                }
+            },
+            // It doesn't take launches right now.
+            Wake::Timeout => {}
+        }
+        thread::sleep(BACKGROUND_RETRY_DELAY);
+    }
+}
+
+/// Succeeds if the primary has a UI, and fails with `RPC_E_DISCONNECTED` if it doesn't.
+fn ask_for_ui(clsid: &GUID) -> windows::core::Result<()> {
+    let target: INotificationActivationCallback =
+        unsafe { CoCreateInstance(clsid, None, CLSCTX_LOCAL_SERVER) }?;
+    unsafe { target.Activate(BACKGROUND_LAUNCH_AUMID, w!(""), &[]) }
 }
 
 /// Waits until this process owns the instance mutex or, before `deadline`, the primary is ready
@@ -747,6 +787,14 @@ unsafe extern "system" fn activate(
     };
     // COM calls this, so a panic mustn't unwind into it.
     let taken = catch_unwind(AssertUnwindSafe(|| {
+        let is_from = |sender: PCWSTR| !aumid.is_null() && aumid.as_wide() == sender.as_wide();
+        if is_from(BACKGROUND_LAUNCH_AUMID) {
+            return if interaction::has_ui_handler() {
+                S_OK
+            } else {
+                RPC_E_DISCONNECTED
+            };
+        }
         // COM only lends these for the call, so they're copied first.
         let inputs: &[NOTIFICATION_USER_INPUT_DATA] = if inputs.is_null() {
             &[]
@@ -769,8 +817,7 @@ unsafe extern "system" fn activate(
             }
             _ => {
                 drop(captured);
-                let is_hand_off = !aumid.is_null() && aumid.as_wide() == HAND_OFF_AUMID.as_wide();
-                deliver_or_pass_on(click, is_hand_off)
+                deliver_or_pass_on(click, is_from(HAND_OFF_AUMID))
             }
         }
     }));

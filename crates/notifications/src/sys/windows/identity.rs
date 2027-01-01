@@ -63,6 +63,7 @@ pub(super) struct Identity {
     /// Runs from an MSIX package, whose manifest names the app and its activator.
     pub(super) packaged: bool,
     pub(super) single_instance: bool,
+    pub(super) background_launch: bool,
     /// The thread that called `register_app`, which creates the app's windows.
     pub(super) ui_thread: Option<u32>,
     /// Derived from the executable, since the app never called `register_app`.
@@ -106,6 +107,7 @@ pub(super) fn register_app(app: &AppIdentity) -> Result<Launch> {
         clsid: Some(clsid),
         packaged,
         single_instance: app.single_instance,
+        background_launch: app.background_launch,
         ui_thread: Some(unsafe { GetCurrentThreadId() }),
         is_derived: false,
     };
@@ -147,6 +149,7 @@ pub(super) fn get_or_derive_identity() -> &'static Identity {
                 clsid: None,
                 packaged: true,
                 single_instance: false,
+                background_launch: false,
                 ui_thread: None,
                 is_derived: true,
             };
@@ -170,6 +173,7 @@ pub(super) fn get_or_derive_identity() -> &'static Identity {
             display_name: if stem.is_empty() { name } else { stem },
             packaged: false,
             single_instance: false,
+            background_launch: false,
             ui_thread: None,
             is_derived: true,
         }

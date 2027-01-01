@@ -7,6 +7,8 @@ mod bus;
 mod desktop_entry;
 mod instance;
 
+use std::env;
+
 use super::Scheduling;
 use crate::{
     callback::Callback,
@@ -30,6 +32,9 @@ pub(crate) const SCHEDULING: Scheduling = Scheduling::InProcess;
 pub(crate) const EXITS_WITH_UI: bool = true;
 pub(crate) const OPENS_SETTINGS: bool = false;
 
+/// What `robius-push` has D-Bus start the app with for a push, which is a background launch, too.
+const BACKGROUND_LAUNCH_ARG: &str = "--background-launch";
+
 /// A missing daemon only shows up once the OS thread calls it.
 pub(crate) fn get_unavailable_error() -> Option<Error> {
     None
@@ -46,7 +51,9 @@ pub(crate) fn register_app(identity: &AppIdentity) -> Result<Launch> {
     // After the only step that can fail, so a registration the app tries again can't find this
     // process holding the instance lock already.
     if identity.single_instance {
-        return Ok(instance::elect(&identity.id));
+        let is_background = identity.background_launch
+            || env::args_os().any(|argument| argument == BACKGROUND_LAUNCH_ARG);
+        return Ok(instance::elect(&identity.id, is_background));
     }
     Ok(Launch::Normal)
 }
