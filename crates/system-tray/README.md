@@ -40,12 +40,13 @@ A menu can have submenus, check marks, separators, and disabled entries.
 ## Running without a window
 
 An app that keeps running once its last window closes, e.g., to show notifications, needs a way back, or the user can neither open nor quit it.
-`TrayIcon::is_visible()` says whether the icon is one, and `TrayEvent::VisibilityChanged` says when that changes.
-So quit with the last window while the icon isn't visible, and open the window again if the icon goes away.
+`TrayIcon::can_run_without_window()` says whether there is one, which is the icon while the user can see it, or your app's icon in the Dock on macOS.
+So quit with the last window while it says `false`, and open the window again if it does after a `TrayEvent::VisibilityChanged`.
 
 * It takes a moment until the icon is visible, and it never is on a desktop without a tray. If one starts later, the icon shows up there.
 * When Windows Explorer or a Linux desktop's panel restarts, the icon comes back by itself, so it only counts as gone after 10 seconds without it. On Windows, that's 30 seconds while the taskbar is there but doesn't take icons yet.
-* An icon behind the tray's arrow counts as visible, too. Windows 11 puts new icons there until the user moves them, so tell the user that your app keeps running, e.g., with a notification.
+* On macOS, the user can hide each app's icon in the system settings. A click on your app in the Dock calls `applicationShouldHandleReopen:hasVisibleWindows:`, which has to open the window (Makepad does that itself).
+* An icon behind the tray's arrow, or behind the `«` in the menu bar of macOS 27, counts as visible, too. Windows 11 puts new icons there until the user moves them, so tell the user that your app keeps running, e.g., with a notification.
 
 ## What differs between desktops
 
@@ -53,4 +54,4 @@ So quit with the last window while the icon isn't visible, and open the window a
 * On Linux, a click brings an activation token along. Under Wayland, a window can only come to the front with one.
 * On Linux, a Flatpak app needs `--talk-name=org.kde.StatusNotifierWatcher`.
 * On Windows, drop the icon before your app exits, or it can stay in the tray until the pointer moves over it.
-* On macOS, the picture can be a template, which the menu bar draws in its own color (`Icon::as_template()`). An app that only wants icons on Windows and Linux can leave macOS out with `TrayIconBuilder::show_on_macos()`.
+* On macOS, the picture can be a template, which the menu bar draws in its own color (`Icon::as_template()`). A dot that should stay red needs a picture of its own then (`Icon::with_badge()`), which works on every platform. An app that only wants icons on Windows and Linux can leave macOS out with `TrayIconBuilder::show_on_macos()`.

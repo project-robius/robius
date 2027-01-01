@@ -12,6 +12,7 @@ pub struct Icon {
     height: usize,
     /// Red, green, blue, and opacity of each pixel, row by row.
     rgba: Vec<u8>,
+    pub(crate) badge: Option<Box<Icon>>,
     #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
     pub(crate) is_template: bool,
 }
@@ -32,8 +33,16 @@ impl Icon {
             width,
             height,
             rgba,
+            badge: None,
             is_template: false,
         })
+    }
+
+    /// Draws another picture over this one, at the same size, e.g., one that only has a dot in a
+    /// corner. It keeps its colors on macOS even if this one is a [template](Self::as_template).
+    pub fn with_badge(mut self, badge: Icon) -> Self {
+        self.badge = Some(Box::new(badge));
+        self
     }
 
     /// On macOS, draws the icon's shape in the menu bar's own color, black or white, like the
@@ -41,6 +50,25 @@ impl Icon {
     pub fn as_template(mut self) -> Self {
         self.is_template = true;
         self
+    }
+
+    /// Whether [`as_template`](Self::as_template) makes a difference on this platform, e.g., for an
+    /// app that lets the user choose between the two.
+    pub fn is_template_supported() -> bool {
+        cfg!(target_os = "macos")
+    }
+
+    /// Like [`scaled`](Self::scaled), with the badge drawn over it.
+    #[cfg_attr(not(any(target_os = "linux", target_os = "windows")), allow(dead_code))]
+    pub(crate) fn scaled_with_badge(&self, size: usize) -> Vec<u8> {
+        let mut pixels = self.scaled(size);
+        if let Some(badge) = &self.badge {
+            let badge = badge.scaled(size);
+            for (below, above) in pixels.chunks_exact_mut(4).zip(badge.chunks_exact(4)) {
+                draw_over(below, above);
+            }
+        }
+        pixels
     }
 
     /// Its pixels scaled to `size` x `size`, in the middle if it isn't square, where each new
@@ -92,6 +120,20 @@ fn covered(position: usize, scale: f64, offset: f64, len: usize) -> Vec<(usize, 
         .take_while(|&pixel| (pixel as f64) < end)
         .map(|pixel| (pixel, end.min((pixel + 1) as f64) - start.max(pixel as f64)))
         .collect()
+}
+
+/// Draws the pixel `above` over the one `below`.
+#[cfg_attr(not(any(target_os = "linux", target_os = "windows")), allow(dead_code))]
+fn draw_over(below: &mut [u8], above: &[u8]) {
+    let opacity = f64::from(above[3]) / 255.0;
+    let rest = f64::from(below[3]) / 255.0 * (1.0 - opacity);
+    if opacity > 0.0 {
+        for (below, above) in below[..3].iter_mut().zip(above) {
+            let color = f64::from(*above) * opacity + f64::from(*below) * rest;
+            *below = (color / (opacity + rest)).round() as u8;
+        }
+        below[3] = ((opacity + rest) * 255.0).round() as u8;
+    }
 }
 
 impl fmt::Debug for Icon {
