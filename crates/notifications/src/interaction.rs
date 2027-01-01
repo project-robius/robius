@@ -217,6 +217,18 @@ pub(crate) fn with_routing_locked<R>(f: impl FnOnce() -> R) -> R {
     f()
 }
 
+/// Whether a UI handler is set right now, so this process has a UI, even if it doesn't show it.
+#[cfg_attr(
+    not(any(
+        target_os = "windows",
+        all(target_os = "linux", not(target_env = "ohos"))
+    )),
+    allow(dead_code)
+)]
+pub(crate) fn has_ui_handler() -> bool {
+    lock(&ROUTING).ui.is_some()
+}
+
 /// Whether a UI handler was ever set, which means this process isn't a background launch.
 pub(crate) fn was_ui_handler_set() -> bool {
     UI_HANDLER_WAS_SET.load(SeqCst)

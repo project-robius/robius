@@ -587,6 +587,12 @@ if robius_notifications::register_app(identity)? == Launch::Exit {
   that it waits. `register_app` doesn't pass on the launch's arguments, so for
   a launch with URLs (deep links), call `robius-url-handler`'s `register`
   first, which does.
+- `set_background_launch(true)` is for a launch that stays in the background,
+  e.g. one that the login started (see `robius-autostart`'s
+  `was_started_at_login`). If an instance with a UI handler is running, that one
+  hears nothing of it, and the launch gets `Launch::Exit`. One without, e.g. a
+  background launch for a push, finishes first, and then this launch takes its
+  place. On Linux, a launch with `--background-launch` always is one.
 - On Windows the crate also takes the app's icon from the executable. An MSIX
   package's manifest names the app and its icon instead; pass its
   `ToastActivatorCLSID` to `set_activator_clsid` (see App packaging

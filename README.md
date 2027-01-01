@@ -20,6 +20,9 @@ There's also a [status table](#platform-status-table-for-each-crate) that shows 
 * [`robius-authentication`](crates/authentication/): asks the OS to show a native authentication prompt to verify the user.
   * TouchID & FaceID on Apple, Windows Hello on Windows, a BiometricPrompt on Android, and a `polkit` prompt on Linux.
   * Can also fall back to password entry on most platforms, if the OS permits it.
+* [`robius-autostart`](crates/autostart/): starts your app when the user logs in to the computer, and tells it so, e.g., so that it can start with just an icon in the system tray.
+  * This uses `SMAppService` or a launch agent on macOS, the registry's `Run` key on Windows, and an XDG autostart entry or the Background portal on Linux.
+  * It respects what the user chose in the system's settings.
 * [`robius-device-info`](crates/device-info/): gets the name of the device's model, e.g., "iPhone 17 Pro" or "Samsung Galaxy S25", and the name and version of its operating system.
   * This uses the I/O Registry on macOS, the system's own list of Apple's devices on iOS, system properties and settings on Android, and what the PC's firmware says on Windows and Linux.
   * It doesn't get anything that identifies one particular device or its owner.
@@ -73,6 +76,7 @@ Symbol legend: ✅ fully supported · ⚠️ partial, or has issues · 🚧 unde
 | Crate | macOS | iOS | Android | Windows | Linux |
 | --- | --- | --- | --- | --- | --- |
 | [`robius-authentication`](crates/authentication/) | ✅ `LAContext` (LocalAuthentication): TouchID + username/password | ✅ `LAContext` (LocalAuthentication): TouchID / FaceID / PIN | ✅ `BiometricPrompt` + screen lock | ✅ `UserConsentVerifier` (WinRT) for Windows Hello, with username/password fallback | ✅ `polkit` prompt via the desktop's auth agent (needs a `.policy` file) |
+| [`robius-autostart`](crates/autostart/) | ✅ `SMAppService` (macOS 13+), or a launch agent | ❌ no login to start apps at | ❌ no login to start apps at | ✅ registry (`CurrentVersion\Run`), or `StartupTask` in an MSIX package | ✅ XDG autostart entry, or the XDG Background portal in a Flatpak |
 | [`robius-device-info`](crates/device-info/) | ✅ I/O Registry (`product-name`), or `hw.model` on Intel Macs | ✅ `hw.machine` + the system's list of Apple's devices (`UTTypeCopyDescription`) | ✅ system properties (`ro.product.model` and those of each maker) + `Settings.Global` | ✅ registry (`HARDWARE\DESCRIPTION\System\BIOS`) + `RtlGetVersion` | ✅ DMI (`/sys/class/dmi/id`) or the device tree + `os-release` |
 | [`robius-directories`](crates/directories/) | ✅ Apple Standard Directories (`~/Library/...`) | ✅ Apple Standard Directories (in app sandbox) | ✅ `Context.getFilesDir()`, `getCacheDir()` etc. via [`robius-android-env`] | ✅ Known Folders API | ✅ XDG Base Directory / User Directory |
 | [`robius-file-picker`](crates/file-picker/) | ✅ `NSOpenPanel`, `NSSavePanel` (via [`rfd`]) | ✅ `UIDocumentPickerViewController`, `PHPickerViewController` | ✅ `ACTION_OPEN_DOCUMENT`, `ACTION_OPEN_DOCUMENT_TREE`, `ACTION_CREATE_DOCUMENT`, system Photo Picker, `MediaStore.Downloads` | ✅ `IFileDialog` (via [`rfd`]) | ✅ XDG portal `FileChooser` (via [`rfd`]) |
@@ -102,6 +106,7 @@ On Android, most crates support API Level 26 and up (Android 8.0), but we're alw
 | Crate | MSRV | Android API Level |
 | --- | --- | --- |
 | `robius-authentication` | 1.77 | 28 for biometrics, 29 for password fallback |
+| `robius-autostart` | 1.77 | Unsupported |
 | `robius-device-info` | 1.77 | None |
 | `robius-directories` | 1.64 | None |
 | `robius-file-picker` | 1.88 | 26 |
@@ -127,6 +132,7 @@ Any thread can call the functions in `robius` crates, though a few have rules of
 * `robius-notifications` runs its handlers and callbacks on a thread of its own, one at a time, so none may wait for another. Dropping its `UiHandlerGuard` on any other thread, such as the main thread, waits for a UI handler call in progress, so don't drop it on a thread that handler may be waiting for.
 * `robius-push`'s `init()` comes first, once per process, as early as possible (Makepad: in `AppMain::init_process`), since the OS may start the app just to deliver a push. Its handler runs on an arbitrary thread and must return quickly. Hand its messages and endpoint changes to the app's own thread or runtime rather than to the UI, which such a process may not have.
 * `robius-url-handler`'s `register()` comes first, once, before any window (on Apple platforms, before launch finishes), on the thread that will create the windows, and before `robius-notifications`' `register_app()`, since that one takes a later launch over without its URLs. Its handlers run on whatever thread a URL arrives on.
+* `robius-autostart`'s `init()` comes once, on the main thread, before the event loop (on Apple platforms, before launch finishes).
 * On Android and Windows, a `robius-location` `Manager` isn't `Send`, so it stays on the thread that created it.
 * On Linux, if any crate in the app turns on zbus's `tokio` feature, don't call `robius` crates, or wait for their callbacks, from a D-Bus method that zbus's blocking API serves: some calls, e.g., into `robius-haptics` or `robius-location`, can hang there.
 

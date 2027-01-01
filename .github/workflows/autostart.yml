@@ -1,0 +1,60 @@
+name: Autostart
+
+on:
+  # Only on main: a branch pushed to this repo would otherwise also run every
+  # job a second time through its pull request.
+  push:
+    branches: [main]
+    paths:
+      - crates/autostart/**
+      - Cargo.toml
+      - Cargo.lock
+      - .github/workflows/autostart.yml
+  pull_request:
+    paths:
+      - crates/autostart/**
+      - Cargo.toml
+      - Cargo.lock
+      - .github/workflows/autostart.yml
+
+jobs:
+  native:
+    name: Autostart (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-15, windows-2022, ubuntu-latest]
+    steps:
+      - uses: actions/checkout@v5
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo clippy -p robius-autostart --all-targets --all-features -- -D warnings
+      - run: cargo test -p robius-autostart
+      - name: Compile for platforms without autostart
+        if: runner.os == 'Linux'
+        run: |
+          rustup target add aarch64-linux-android wasm32-unknown-unknown aarch64-unknown-linux-ohos
+          cargo clippy -p robius-autostart --all-features --target aarch64-linux-android -- -D warnings
+          cargo clippy -p robius-autostart --all-features --target wasm32-unknown-unknown -- -D warnings
+          cargo clippy -p robius-autostart --all-features --target aarch64-unknown-linux-ohos -- -D warnings
+      - name: Compile for iOS, which has no autostart
+        if: runner.os == 'macOS'
+        run: |
+          rustup target add aarch64-apple-ios
+          cargo clippy -p robius-autostart --all-features --target aarch64-apple-ios -- -D warnings
+
+  msrv:
+    name: MSRV (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-15, windows-2022, ubuntu-latest]
+    steps:
+      - uses: actions/checkout@v5
+      - uses: dtolnay/rust-toolchain@1.77
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo check -p robius-autostart --locked
