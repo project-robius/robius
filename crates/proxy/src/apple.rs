@@ -13,7 +13,7 @@ use objc2_core_foundation::{
     CFURL,
 };
 
-use crate::{target::Target, Error, Proxy, ProxyKind, Result, Route, TIME_LIMIT};
+use crate::{target::Target, without_script, Error, Proxy, ProxyKind, Result, Route, TIME_LIMIT};
 
 /// `CFProxyAutoConfigurationResultCallback`. There's either an answer or an error.
 type OnAnswer = unsafe extern "C-unwind" fn(answer: *mut c_void, proxies: Option<&CFArray>, error: Option<&CFError>);
@@ -58,27 +58,29 @@ pub(crate) fn routes(target: &Target) -> Result<Vec<Route>> {
     };
     // SAFETY: these are the settings that the function is made for, and it passes its result's ownership on.
     let proxies = unsafe { CFNetworkCopyProxiesForURL(&url, &settings).map(|proxies| CFRetained::from_raw(proxies)) };
-    Ok(proxies.map_or_else(Vec::new, |proxies| routes_in(&proxies, &url)))
+    proxies.map_or_else(|| Ok(Vec::new()), |proxies| routes_in(&proxies, &url))
 }
 
 /// Reads one of CFNetwork's lists of proxies, and runs the script if there's one in it.
-fn routes_in(proxies: &CFArray, url: &CFURL) -> Vec<Route> {
+fn routes_in(proxies: &CFArray, url: &CFURL) -> Result<Vec<Route>> {
     // SAFETY: CFNetwork documents that its lists consist of dictionaries, whose keys are strings.
     let proxies = unsafe { proxies.cast_unchecked::<CFDictionary<CFString, CFType>>() };
     let mut routes = Vec::new();
+    let mut failure = None;
     for proxy in proxies {
         // SAFETY: these are constants.
         let (script_url_key, script_key) = unsafe { (kCFProxyAutoConfigurationURLKey, kCFProxyAutoConfigurationJavaScriptKey) };
         if let Some(script) = get(&proxy, script_url_key).map(Script::Url).or_else(|| get(&proxy, script_key).map(Script::Text)) {
             // The script decides. If it can't be run, the rest of this list does.
             match run(&script, url) {
-                Some(answer) => return answer,
-                None => continue,
+                Ok(answer) => return Ok(answer),
+                Err(error) => failure = Some(error),
             }
+            continue;
         }
         routes.extend(route(&proxy));
     }
-    routes
+    without_script(failure, routes)
 }
 
 /// Reads one entry of such a list. An entry that isn't for HTTP or HTTPS gives `None`.
@@ -116,19 +118,22 @@ enum Script {
     Text(CFRetained<CFString>),
 }
 
-/// Runs a script, which CFNetwork may have to download first. Returns `None` if that fails.
-fn run(script: &Script, url: &CFURL) -> Option<Vec<Route>> {
-    /// Empty until the script has run, and then `None` if that failed.
-    type Answer = RefCell<Option<Option<Vec<Route>>>>;
+/// Runs a script, which CFNetwork may have to download first.
+fn run(script: &Script, url: &CFURL) -> Result<Vec<Route>> {
+    /// Empty until the script has run.
+    type Answer = RefCell<Option<Result<Vec<Route>>>>;
 
-    unsafe extern "C-unwind" fn on_answer(answer: *mut c_void, proxies: Option<&CFArray>, _error: Option<&CFError>) {
+    unsafe extern "C-unwind" fn on_answer(answer: *mut c_void, proxies: Option<&CFArray>, error: Option<&CFError>) {
         // SAFETY: this is the `answer` below, which outlives the source that calls this.
         let answer = unsafe { &*answer.cast::<Answer>() };
         // SAFETY: as in `routes_in`. An answer never has another script in it.
         let proxies = proxies.map(|proxies| unsafe { proxies.cast_unchecked::<CFDictionary<CFString, CFType>>() });
-        answer.replace(Some(proxies.map(|proxies| proxies.iter().filter_map(|proxy| route(&proxy)).collect())));
+        let routes = proxies.map(|proxies| proxies.iter().filter_map(|proxy| route(&proxy)).collect());
+        let reason = || error.map_or("unknown error".into(), CFError::to_string);
+        answer.replace(Some(routes.ok_or_else(|| Error::Unavailable(reason()))));
     }
 
+    let failed = |reason: &str| Error::Unavailable(reason.into());
     let answer = Answer::default();
     let info = ptr::addr_of!(answer).cast_mut().cast();
     let mut context = CFStreamClientContext { version: 0, info, retain: None, release: None, copyDescription: None };
@@ -138,11 +143,12 @@ fn run(script: &Script, url: &CFURL) -> Option<Vec<Route>> {
             Script::Url(script) => CFNetworkExecuteProxyAutoConfigurationURL(script, url, on_answer, &mut context),
             Script::Text(script) => CFNetworkExecuteProxyAutoConfigurationScript(script, url, on_answer, &mut context),
         };
-        CFRetained::from_raw(source?)
+        CFRetained::from_raw(source.ok_or_else(|| failed("it could not be started"))?)
     };
     // The run loop has nothing else to do in a mode of our own, whatever this thread uses it for.
     let mode = CFString::from_static_str("rs.robius.proxy");
-    CFRunLoop::current()?.add_source(Some(&source), Some(&mode));
+    let run_loop = CFRunLoop::current().ok_or_else(|| failed("this thread has no run loop"))?;
+    run_loop.add_source(Some(&source), Some(&mode));
     let started_at = Instant::now();
     while answer.borrow().is_none() {
         let Some(time_left) = TIME_LIMIT.checked_sub(started_at.elapsed()) else {
@@ -152,5 +158,5 @@ fn run(script: &Script, url: &CFURL) -> Option<Vec<Route>> {
     }
     // This also stops a download. From here on, nothing calls `on_answer` anymore.
     source.invalidate();
-    answer.into_inner().flatten()
+    answer.into_inner().unwrap_or_else(|| Err(failed("it took too long")))
 }

@@ -10,7 +10,7 @@ use std::{
 
 use zbus::{blocking::connection, export::serde::Serialize, zvariant::DynamicType};
 
-use crate::{target::Target, within_time_limit, Proxy, ProxyKind, Result, Route, TIME_LIMIT};
+use crate::{target::Target, within_time_limit, without_script, Error, Proxy, ProxyKind, Result, Route, TIME_LIMIT};
 
 /// What a desktop's own settings say about a URL.
 #[derive(Debug, PartialEq, Eq)]
@@ -23,39 +23,46 @@ enum Settings {
 pub(crate) fn routes(target: &Target) -> Result<Vec<Route>> {
     let target = target.clone();
     // This also keeps zbus's blocking calls off the threads of an async runtime, on which they can panic.
-    within_time_limit(move || Ok(ask(&target)))
+    within_time_limit(move || ask(&target))
 }
 
-fn ask(target: &Target) -> Vec<Route> {
+fn ask(target: &Target) -> Result<Vec<Route>> {
     // Flatpak and Snap.
     let is_sandboxed = Path::new("/.flatpak-info").exists() || env::var_os("SNAP").is_some();
     let settings = if is_sandboxed { None } else { desktop_settings(target) };
-    let routes = match settings {
-        Some(Settings::Routes(routes)) => Some(routes),
+    match settings {
+        Some(Settings::Routes(routes)) => Ok(routes),
         // GNOME runs its scripts with this, too.
         Some(Settings::Script(script)) => {
             let runner = ("org.gtk.GLib.PACRunner", "/org/gtk/GLib/PACRunner", "org.gtk.GLib.PACRunner");
-            look_up(runner, &(script, target.url()), TIME_LIMIT)
+            let answer = look_up(runner, &(&script, target.url()), TIME_LIMIT);
+            // Most networks have no script that could be found automatically, so that's not a failure.
+            let failure = answer.as_ref().err().filter(|_| !script.is_empty());
+            without_script(failure.map(|error| Error::Unavailable(error.to_string())), answer.unwrap_or_default())
         }
         None => {
             let portal = ("org.freedesktop.portal.Desktop", "/org/freedesktop/portal/desktop", "org.freedesktop.portal.ProxyResolver");
             // Outside of a sandbox, the portal hardly ever knows more than we do, and it can hang if it isn't set up right.
-            look_up(portal, &target.url(), if is_sandboxed { TIME_LIMIT } else { Duration::from_secs(1) })
+            let time_limit = if is_sandboxed { TIME_LIMIT } else { Duration::from_secs(1) };
+            Ok(look_up(portal, &target.url(), time_limit).unwrap_or_default())
         }
-    };
-    routes.unwrap_or_default()
+    }
 }
 
 /// Calls the `Lookup` method of a D-Bus service, whose answer is a list of proxies as URLs.
-fn look_up((service, path, interface): (&str, &str, &str), arguments: &(impl Serialize + DynamicType), time_limit: Duration) -> Option<Vec<Route>> {
-    let connection = connection::Builder::session().ok()?.method_timeout(time_limit).build().ok()?;
-    let answer = connection.call_method(Some(service), path, Some(interface), "Lookup", arguments).ok()?;
-    let proxies = answer.body().deserialize::<Vec<String>>().ok()?;
+fn look_up(
+    (service, path, interface): (&str, &str, &str),
+    arguments: &(impl Serialize + DynamicType),
+    time_limit: Duration,
+) -> zbus::Result<Vec<Route>> {
+    let connection = connection::Builder::session()?.method_timeout(time_limit).build()?;
+    let answer = connection.call_method(Some(service), path, Some(interface), "Lookup", arguments)?;
+    let proxies = answer.body().deserialize::<Vec<String>>()?;
     let route = |proxy: &String| match proxy.as_str() {
         "direct://" => Some(None),
         proxy => Proxy::parse(proxy, ProxyKind::Http).map(Some),
     };
-    Some(proxies.iter().filter_map(route).collect())
+    Ok(proxies.iter().filter_map(route).collect())
 }
 
 fn desktop_settings(target: &Target) -> Option<Settings> {
