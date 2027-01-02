@@ -118,6 +118,9 @@ struct Capabilities {
     actions: bool,
     body_markup: bool,
     inline_reply: bool,
+    /// Whether one that timed out can stay hidden when it's replaced. KDE Plasma 6.4 and later keep
+    /// one with buttons in the history, without closing it.
+    can_hide_replaced: bool,
 }
 
 impl Capabilities {
@@ -127,6 +130,7 @@ impl Capabilities {
         actions: true,
         body_markup: true,
         inline_reply: true,
+        can_hide_replaced: false,
     };
 }
 
@@ -467,6 +471,7 @@ impl State {
             actions: has("actions"),
             body_markup: has("body-markup"),
             inline_reply: has("inline-reply"),
+            can_hide_replaced: names.iter().any(|name| name.starts_with("x-kde-")),
         };
         self.capabilities = Some(capabilities);
         self.capabilities_asked_at = Some(asked_at);
@@ -493,14 +498,13 @@ impl State {
         }
         // Only the daemon that showed it can replace it, and not once it has given up the name,
         // which the listener can know before this thread does.
-        let replaced = self
+        let mut replaced = self
             .tracked
             .server_ids
             .get(&options.id)
             .map(|&server_id| (server_id, self.tracked.get_owner(server_id)))
             .filter(|(_, owner)| self.has_name(owner.as_deref()));
-        let replaces_id = replaced.as_ref().map(|&(server_id, _)| server_id);
-        if replace_only && replaces_id.is_none() {
+        if replace_only && replaced.is_none() {
             return Ok(());
         }
         let connection = self.get_or_open_connection()?;
@@ -534,6 +538,15 @@ impl State {
             Some(capabilities) if escaped == body || is_recent => capabilities,
             _ => self.query_capabilities().unwrap_or(Capabilities::UNKNOWN),
         };
+        // One that should alert can't take the place of a hidden one, so it shows as a new one there,
+        // and then closes the earlier one.
+        let should_alert = !replace_only && !options.alerts_once();
+        let outdated = if should_alert && capabilities.can_hide_replaced {
+            replaced.take()
+        } else {
+            None
+        };
+        let replaces_id = replaced.as_ref().map(|&(server_id, _)| server_id);
         let body = if capabilities.body_markup {
             escaped
         } else {
@@ -717,7 +730,8 @@ impl State {
             return Ok(());
         }
         let shown_at = reply.recv_position();
-        if let Some(replaced_id) = replaces_id {
+        let outdated_id = outdated.as_ref().map(|&(server_id, _)| server_id);
+        if let Some(replaced_id) = replaces_id.or(outdated_id) {
             if let Some(replaced) = self
                 .tracked
                 .shown
@@ -778,6 +792,12 @@ impl State {
             replaced_at: None,
             options: (replaces_id == Some(server_id)).then(|| Box::new(options.clone())),
         });
+        // Only now, since KDE Plasma turns down the same text again within a second.
+        if let Some((outdated_id, owner)) = outdated {
+            if let Err(error) = self.close_server_id(owner.as_deref(), outdated_id) {
+                log_error!("couldn't close notification {outdated_id}: {error}");
+            }
+        }
         Ok(())
     }
 
