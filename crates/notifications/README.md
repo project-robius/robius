@@ -976,6 +976,9 @@ enabled, so Android 13 and newer never show the prompt.
   about a second, and the crate quietly drops the progress updates it refuses.
   On Plasma 6.8 and earlier, a show that replaces a notification just as it
   closes can end up not showing, though `show_then` reported `Ok`.
+- KDE Plasma 6.4 and later keep a notification with buttons in the history once
+  its popup times out, where replacing it shows no popup. So there, a show that
+  should alert again posts a new notification and then closes the earlier one.
 - `on_app_exit` closes this run's notifications, since their clicks can't reach
   a later run. After a crash, KDE, dunst and mako keep them; GNOME removes them
   once the app's connection is gone. That's why a launch that
